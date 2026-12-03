@@ -49,8 +49,8 @@ public class ShowCheck {
 	/**
 	 * The estimate errors (6.2): for each admitted buyer, the first estimate against the real wait
 	 * (admitted minus the later of arrival and doors open, in show time), waits that overlapped a
-	 * fast-forward apart. {@code percentile_disc} skips buyers without an estimate, who are counted
-	 * apart.
+	 * fast-forward apart. {@code percentile_disc} skips buyers without an estimate, whom
+	 * {@link #NO_ESTIMATE} counts.
 	 */
 	static final String ESTIMATE_ERRORS = """
 			WITH waits AS (
@@ -62,11 +62,21 @@ public class ShowCheck {
 			)
 			SELECT fast_forwarded,
 			       count(estimate_ms) AS buyers,
-			       count(*) - count(estimate_ms) AS no_estimate,
 			       percentile_disc(0.5) WITHIN GROUP (ORDER BY abs(estimate_ms - actual_ms)) AS median_abs_ms,
 			       percentile_disc(0.9) WITHIN GROUP (ORDER BY abs(estimate_ms - actual_ms)) AS p90_abs_ms
 			  FROM waits
 			 GROUP BY fast_forwarded""";
+
+	/**
+	 * {@code noEstimate} (6.2): the buyers who never got an estimate, that is, every buyer who joined
+	 * the queue (a place) without a first estimate, admitted or not: the rate was 0 when they joined,
+	 * and their row says {@code estimate_basis = 'none'}. Changed after M4's review: it counted admitted
+	 * buyers only, so a show whose gate stopped while buyers were told "Can't estimate right now", most
+	 * of them never admitted, reported 0.
+	 */
+	static final String NO_ESTIMATE = """
+			SELECT count(*) FROM buyers
+			 WHERE show_id = :showId AND place IS NOT NULL AND first_estimate_ms IS NULL""";
 
 	/**
 	 * Buyers passed over: never admitted, though a buyer with a later place was admitted while they
@@ -119,10 +129,13 @@ public class ShowCheck {
 
 	}
 
-	/** One group of estimate errors. */
-	record Errors(long buyers, long noEstimate, @Nullable Long medianAbsMs, @Nullable Long p90AbsMs) {
+	/**
+	 * One group of estimate errors.
+	 * @param buyers the admitted buyers of the group with an estimate, whose errors these are
+	 */
+	record Errors(long buyers, @Nullable Long medianAbsMs, @Nullable Long p90AbsMs) {
 
-		static final Errors NONE = new Errors(0, 0, null, null);
+		static final Errors NONE = new Errors(0, null, null);
 
 	}
 
@@ -186,7 +199,7 @@ public class ShowCheck {
 		apart.put("medianAbsMs", fastForwarded.medianAbsMs());
 		apart.put("p90AbsMs", fastForwarded.p90AbsMs());
 		errors.put("fastForwarded", apart);
-		errors.put("noEstimate", normal.noEstimate() + fastForwarded.noEstimate());
+		errors.put("noEstimate", noEstimate(showId));
 		result.put("estimateError", errors);
 		result.put("checkComplete", facts.checkComplete());
 		if (outOfOrder != 0) {
@@ -219,11 +232,16 @@ public class ShowCheck {
 		List<Map.Entry<Boolean, Errors>> rows = this.jdbc.sql(ESTIMATE_ERRORS)
 			.param("showId", showId)
 			.query((rs, row) -> Map.entry(rs.getBoolean("fast_forwarded"),
-					new Errors(rs.getLong("buyers"), rs.getLong("no_estimate"), rs.getObject("median_abs_ms", Long.class),
+					new Errors(rs.getLong("buyers"), rs.getObject("median_abs_ms", Long.class),
 							rs.getObject("p90_abs_ms", Long.class))))
 			.list();
 		rows.forEach((entry) -> groups.put(entry.getKey(), entry.getValue()));
 		return groups;
+	}
+
+	/** The buyers who joined the queue without an estimate, admitted or not ({@link #NO_ESTIMATE}). */
+	long noEstimate(UUID showId) {
+		return Objects.requireNonNull(this.jdbc.sql(NO_ESTIMATE).param("showId", showId).query(Long.class).single());
 	}
 
 	/** The visitor's estimate and real wait, or null if they were never admitted. */

@@ -2,8 +2,12 @@ package dev.seatrush.engine;
 
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 
 import dev.seatrush.engine.bank.PretendBankDatabase;
 import dev.seatrush.engine.bank.PretendBankSettings;
@@ -97,18 +101,47 @@ class ShippedSettingsTests {
 
 	/**
 	 * The virtual-thread scheduler's parallelism is set explicitly (ARCHITECTURE.md Section 8): the
-	 * engine sets 2 unless the JVM has its own, and the tests' JVM gets the same from Surefire, so the
-	 * shows and bots in the tests run on as many carrier threads as the engine's.
+	 * tests' JVM gets 2 from Surefire's {@code argLine}, the engine's own value, so the shows and bots
+	 * in the tests run on as many carrier threads as the engine's.
 	 */
 	@Test
-	void virtualThreadsRunOnTwoCarrierThreads() {
+	void theTestsVirtualThreadsRunOnTwoCarrierThreads() {
 		assertThat(EngineApplication.DEFAULT_PARALLELISM).isEqualTo("2");
 		assertThat(System.getProperty(EngineApplication.PARALLELISM)).isEqualTo(EngineApplication.DEFAULT_PARALLELISM);
 		assertThat(ManagementFactory.getPlatformMXBean(VirtualThreadSchedulerMXBean.class).getParallelism())
 			.isEqualTo(2);
-		// A parallelism the JVM was started with is kept.
-		EngineApplication.setVirtualThreadParallelism();
-		assertThat(System.getProperty(EngineApplication.PARALLELISM)).isEqualTo("2");
+	}
+
+	/**
+	 * The engine's own start, in JVMs of their own, started without Surefire's {@code argLine} and with
+	 * 4 processors (so the JDK's default would be 4): {@code main}'s first step, run before any virtual
+	 * thread, gives 2 carrier threads in a JVM started without a parallelism, and keeps the one a JVM
+	 * was started with (3 here). Changed after M4's review: the test ran only in the tests' JVM, which
+	 * Surefire starts with 2, the engine's own value, so a method that set 2 whatever the JVM had, or
+	 * set nothing, passed it.
+	 */
+	@Test
+	void theEngineRunsOnTwoCarrierThreadsUnlessTheJvmHasItsOwn() throws IOException, InterruptedException {
+		assertThat(parallelismInAJvmOfItsOwn()).isEqualTo("parallelism 2 2");
+		assertThat(parallelismInAJvmOfItsOwn("-D" + EngineApplication.PARALLELISM + "=3")).isEqualTo("parallelism 3 3");
+	}
+
+	/** Runs {@link ParallelismProbe} in a new JVM with 4 processors, and returns the line it prints. */
+	private static String parallelismInAJvmOfItsOwn(String... options) throws IOException, InterruptedException {
+		List<String> command = new ArrayList<>();
+		command.add(ProcessHandle.current().info().command().orElseThrow());
+		command.add("-XX:ActiveProcessorCount=4");
+		command.addAll(List.of(options));
+		command.addAll(List.of("-cp", System.getProperty("java.class.path"), ParallelismProbe.class.getName()));
+		Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+		String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+		assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
+		System.out.println("parallelism in a JVM of its own " + List.of(options) + ": " + output.strip());
+		assertThat(process.exitValue()).as(output).isZero();
+		return output.lines()
+			.filter((line) -> line.startsWith("parallelism "))
+			.reduce((first, last) -> last)
+			.orElse(output);
 	}
 
 }

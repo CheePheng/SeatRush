@@ -95,6 +95,19 @@ class LiveShowTests {
 		assertThat(result.fields()).containsEntry("endReason", "sold_out").containsEntry("checkComplete", true);
 		assertThat(result.count("sold")).isEqualTo(1);
 		assertThat(result.count("outOfOrderAdmissions")).isZero();
+		// noEstimate counts every buyer who never got an estimate, admitted or not: here the bots marked
+		// 'none', none of them admitted (since M4's review; it counted admitted buyers only, and said 0).
+		long markedNone = this.jdbc.sql("""
+				SELECT count(*) FROM buyers WHERE show_id = :showId AND place IS NOT NULL AND estimate_basis = 'none'""")
+			.param("showId", show.id())
+			.query(Long.class)
+			.single();
+		Object noEstimate = path(result.fields(), "estimateError", "noEstimate");
+		System.out.println("rate 0: " + markedNone + " buyers marked 'none' in the wait log; the result's noEstimate "
+				+ noEstimate);
+		assertThat(markedNone).isGreaterThanOrEqualTo(late.size());
+		assertThat(noEstimate).isInstanceOf(Number.class);
+		assertThat(((Number) noEstimate).longValue()).isEqualTo(markedNone);
 		assertThat(this.jdbc.sql("""
 				SELECT count(*) FROM buyers WHERE show_id = :showId AND kind = 'BOT' AND outcome = 'sold_out'""")
 			.param("showId", show.id())

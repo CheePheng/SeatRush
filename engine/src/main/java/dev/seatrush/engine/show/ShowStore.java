@@ -21,8 +21,10 @@ import org.springframework.stereotype.Repository;
  * connection in auto-commit). The admission's write in particular takes the buyer's row lock
  * ({@code FOR UPDATE}, since {@code admission_seq} is a column of a full unique constraint), so it
  * must not wait for a seat's lock or a payment's while it keeps it (6.3): it changes one buyer row
- * and nothing else, and the buyer it admits has not acted yet, so nothing of theirs holds a lock on
- * that row.
+ * and nothing else, and the buyer it admits has not held a seat or paid yet, so nothing of theirs
+ * holds a lock on that row. The show makes sure of that: a buyer's holds and payments wait until
+ * this write has committed (a bot's thread before it starts, the visitor's request in
+ * {@code LiveShow.awaitAdmissionWritten}, since M4's review).
  */
 @Repository
 public class ShowStore {

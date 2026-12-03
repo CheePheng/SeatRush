@@ -25,11 +25,11 @@ import dev.seatrush.engine.bots.BotPlan;
 import dev.seatrush.engine.payments.PaymentAnswer;
 import dev.seatrush.engine.payments.PaymentRequest;
 import dev.seatrush.engine.payments.PaymentService;
-import dev.seatrush.engine.payments.PaymentStatus;
 import dev.seatrush.engine.queue.ShowQueue;
 import dev.seatrush.engine.queue.WaitEstimate;
 import dev.seatrush.engine.seats.ExtendOutcome;
 import dev.seatrush.engine.seats.HoldOutcome;
+import dev.seatrush.engine.seats.HoldStanding;
 import dev.seatrush.engine.seats.LostAttempt;
 import dev.seatrush.engine.seats.OpenShows;
 import dev.seatrush.engine.seats.ReleaseOutcome;
@@ -50,17 +50,21 @@ import tools.jackson.databind.json.JsonMapper;
  *
  * <p>A conductor, one virtual thread per show, runs the queue on the show's clock (D7: the queue
  * lives in memory, owned by one thread, as 6.7 says): it opens the doors and shuffles the waiting
- * room, lets arrivals join the back, admits buyers through the gate, ends turns that ran out, sends
- * a visitor whose hold ran out back to choosing, keeps the bots' seat snapshot, stops the bots at
- * sell-out or 3:00 of wall time after the doors opened, and ends the show once the bots have stopped
- * and the visitor is done. Each bot is a virtual thread of its own ({@link Bot}); the visitor's
- * actions come in on the caller's thread (M5: the HTTP requests).
+ * room, lets arrivals join the back, admits buyers through the gate, ends turns that ran out, follows
+ * the visitor's hold as the database has it (a payment captured by a callback or the reconciler makes
+ * them done with a ticket; a hold whose time is up and that nothing can buy any more sends them back
+ * to choosing), keeps the bots' seat snapshot, stops the bots at sell-out or 3:00 of wall time after
+ * the doors opened, and ends the show once the bots have stopped and the visitor is done. Each bot is
+ * a virtual thread of its own ({@link Bot}); the visitor's actions come in on the caller's thread
+ * (M5: the HTTP requests).
  *
  * <p>Every buyer's step changes under one lock, the show's; nothing calls the database while it
- * holds that lock, except the count the gate reads, which is taken before. Seats and payments go
- * through {@link SeatService} and {@link PaymentService}, the same code for the visitor and the bots.
- * The queue's record goes into {@code buyers}: places and first estimates as buyers join, then each
- * admission, each in a short write of its own (see {@link ShowStore}).
+ * holds that lock: what the conductor reads (the seat counts, the visitor's hold) it reads before,
+ * and it checks again under the lock that nothing changed meanwhile. Seats and payments go through
+ * {@link SeatService} and {@link PaymentService}, the same code for the visitor and the bots. The
+ * queue's record goes into {@code buyers}: places and first estimates as buyers join, then each
+ * admission, each in a short write of its own (see {@link ShowStore}), which comes before any hold or
+ * payment of the buyer's.
  */
 public final class LiveShow implements Bot.Stage {
 
@@ -186,7 +190,10 @@ public final class LiveShow implements Bot.Stage {
 	/** The seat counts are read at least this often (show time), and whenever the gate may admit. */
 	static final long COUNTS_EVERY_MS = 250;
 
-	/** How often the conductor asks how the visitor's open payment stands, in show time. */
+	/**
+	 * How often the conductor asks how the visitor's hold stands while its payment is open ({@code 202})
+	 * and the hold has time left, in show time. Once the hold's time is up it asks at every look.
+	 */
 	static final long VISITOR_PAYMENT_EVERY_MS = 1_000;
 
 	/** Long before any show time, for "not done yet"; show times are never negative. */
@@ -221,6 +228,9 @@ public final class LiveShow implements Bot.Stage {
 
 	/** Serializes the writes of {@code shows.speed}, each of the clock's speed when it is written. */
 	private final ReentrantLock speedWrites = new ReentrantLock();
+
+	/** The speed {@code shows.speed} was last given (1, the column's default, at first). Guarded by speedWrites. */
+	private int recordedSpeed = ShowClock.NORMAL_SPEED;
 
 	private final Map<UUID, Buyer> buyers = new HashMap<>();
 
@@ -640,6 +650,7 @@ public final class LiveShow implements Bot.Stage {
 		}
 		HoldOutcome outcome = null;
 		try {
+			awaitAdmissionWritten(buyer);
 			outcome = this.services.seats().hold(this.seats, buyer.id, seatId, fallback);
 			return outcome;
 		}
@@ -685,6 +696,7 @@ public final class LiveShow implements Bot.Stage {
 		}
 		PaymentAnswer answer = null;
 		try {
+			awaitAdmissionWritten(buyer);
 			answer = this.services.payments()
 				.pay(this.seats, buyer.id, idempotencyKey, new PaymentRequest(holdId, amountCoins), staged);
 			return answer;
@@ -750,6 +762,23 @@ public final class LiveShow implements Bot.Stage {
 		}
 		JsonNode value = body.get(field);
 		return (value != null && value.isString()) ? value.stringValue() : null;
+	}
+
+	/**
+	 * Waits until the buyer's admission is written (6.2). A hold or a payment writes a row whose foreign
+	 * key locks the buyer's row ({@code FOR KEY SHARE}), and the admission's write locks that row
+	 * {@code FOR UPDATE}, so the buyer's holds and payments come after it, as {@link ShowStore}'s
+	 * admission assumes. A bot's thread waits for the write before it starts; the visitor sees their
+	 * turn as soon as the gate lets them in, and their first hold or payment waits here for the write,
+	 * one short statement. Added after M4's review: the visitor's hold could commit before it.
+	 * @throws ShowActionRefused {@code show_ended} if the show ended first, {@code not_your_turn} for
+	 * a buyer who left the queue without being admitted
+	 */
+	private void awaitAdmissionWritten(Buyer buyer) {
+		if (!buyer.admitted.join()) {
+			refuseIfEnding();
+			throw new ShowActionRefused("not_your_turn", buyer + " was never admitted");
+		}
 	}
 
 	/** Marks an action of the visitor's as started; refused once the show ends. */
@@ -830,14 +859,13 @@ public final class LiveShow implements Bot.Stage {
 	}
 
 	/**
-	 * One look at the show: arrivals, turns and holds that ran out, the seat counts, the bots' stop,
-	 * the gate, the snapshot, the visitor's open payment, the end.
+	 * One look at the show: arrivals, turns that ran out, the visitor's hold, the seat counts, the
+	 * bots' stop, the gate, the snapshot, the speed's record, the end.
 	 * @return the end reason, if the show ends now
 	 */
 	private @Nullable String tick(long now) {
 		List<ShowStore.PlacedRow> joined = new ArrayList<>();
 		List<Buyer> arrived = new ArrayList<>();
-		boolean gateMayAdmit;
 		this.lock.lock();
 		try {
 			while (!this.botsStopped && this.nextArrival < this.arrivals.size()
@@ -852,22 +880,25 @@ public final class LiveShow implements Bot.Stage {
 					done(buyer, BuyerOutcome.TURN_LOST);
 				}
 			}
-			if ((this.visitor.phase == Phase.HELD || this.visitor.phase == Phase.PAYING) && this.visitor.busy == 0
-					&& now >= this.visitor.heldUntilMs) {
-				// The visitor's hold ran out: back to choosing with a new turn (6.3). A bot's own thread
-				// learns it from its payment's answer.
-				this.holding.remove(this.visitor);
-				toTurn(this.visitor, now);
-			}
-			gateMayAdmit = this.queue.waiting() > 0 && this.queue.nextTokenAtMs(now) <= now
-					&& this.choosing.size() < this.settings.queue().choosingCap();
 		}
 		finally {
 			this.lock.unlock();
 		}
 		this.services.store().insertPlaced(this.id, joined);
 		arrived.forEach(this::startBot);
+		// Before the gate counts the buyers choosing: the visitor may go back to choosing now. A bot's
+		// own thread learns what became of its hold from its payment's answer.
+		checkVisitorHold(now);
 
+		boolean gateMayAdmit;
+		this.lock.lock();
+		try {
+			gateMayAdmit = this.queue.waiting() > 0 && this.queue.nextTokenAtMs(now) <= now
+					&& this.choosing.size() < this.settings.queue().choosingCap();
+		}
+		finally {
+			this.lock.unlock();
+		}
 		if (gateMayAdmit || now - this.countsAtMs >= COUNTS_EVERY_MS) {
 			this.counts = this.services.seats().counts(this.seats, now);
 			this.countsAtMs = now;
@@ -886,7 +917,8 @@ public final class LiveShow implements Bot.Stage {
 			this.snapshot = this.services.seats().freeSeats(this.seats, now);
 			this.snapshotAtMs = now;
 		}
-		checkVisitorPayment(now);
+		// A fast-forward may have ended outside a skip or an admission (the visitor done in the queue).
+		recordSpeed();
 
 		this.lock.lock();
 		try {
@@ -906,7 +938,14 @@ public final class LiveShow implements Bot.Stage {
 		return null;
 	}
 
-	/** When to look again: the next token, the next arrival, or one tick on. */
+	/**
+	 * When to look again: the gate's next token, the next arrival, or one tick on. A token the gate
+	 * has already and that this look did not use means the gate waits for seats, its only other rule;
+	 * the counts that tell when seats free up are read again at the next tick. (Changed after M4's
+	 * review: such a token made the next look come 1 ms later, so the conductor read the counts about
+	 * once a millisecond of show time for as long as the gate waited for seats, as it does in the last
+	 * seconds of every sold-out show.)
+	 */
 	private long nextLook(long now) {
 		long next = now + TICK_MS;
 		this.lock.lock();
@@ -915,7 +954,10 @@ public final class LiveShow implements Bot.Stage {
 				next = Math.min(next, this.arrivals.get(this.nextArrival).arrivalAtMs);
 			}
 			if (this.queue.waiting() > 0 && this.choosing.size() < this.settings.queue().choosingCap()) {
-				next = Math.min(next, this.queue.nextTokenAtMs(now));
+				long token = this.queue.nextTokenAtMs(now);
+				if (token > now) {
+					next = Math.min(next, token);
+				}
 			}
 		}
 		finally {
@@ -927,7 +969,6 @@ public final class LiveShow implements Bot.Stage {
 	/** The gate (6.2): admits the head of the queue if a token, the choosing cap and the free seats allow. */
 	private void admit(long now) {
 		ShowQueue.Admission<Buyer> admission;
-		boolean fastForwardEnded = false;
 		SeatCounts seen = this.counts;
 		this.lock.lock();
 		try {
@@ -942,7 +983,6 @@ public final class LiveShow implements Bot.Stage {
 			toTurn(buyer, now);
 			if (buyer == this.visitor && fastForwarding()) {
 				endFastForward(now);
-				fastForwardEnded = true;
 			}
 		}
 		finally {
@@ -950,58 +990,91 @@ public final class LiveShow implements Bot.Stage {
 		}
 		Buyer buyer = admission.buyer();
 		this.services.store().admit(this.id, buyer.id, admission.sequence(), now, buyer.overlappedSkip);
-		if (fastForwardEnded) {
-			recordSpeed();
-		}
+		recordSpeed();
 		// After the admission's write has committed: the buyer's own holds and payments, which lock
-		// its row for their foreign keys, come after it.
+		// its row for their foreign keys, wait for this (a bot's thread, and the visitor's hold or pay
+		// request: awaitAdmissionWritten).
 		buyer.admitted.complete(true);
 	}
 
 	/**
-	 * Writes the clock's speed now to {@code shows.speed}. Outside the show's lock, so two changes can
-	 * race to write; each write reads the speed under a lock of its own, so the last one written is
-	 * the clock's.
+	 * Writes the clock's speed to {@code shows.speed} if it changed since the last write. Outside the
+	 * show's lock, so two changes can race to write; each write reads the speed under a lock of its
+	 * own, so the last one written is the clock's. Called where the speed changes (a skip, the
+	 * visitor's admission, the bots' stop, the end) and at every look, so a fast-forward that ends
+	 * elsewhere is written within a look. (Changed after M4's review: only a skip and the visitor's
+	 * admission wrote it, so a fast-forward that ended with the visitor done in the queue, at a
+	 * sell-out, left 8 in the row until the show's end, after the wait for its payments.)
 	 */
 	private void recordSpeed() {
 		this.speedWrites.lock();
 		try {
-			this.services.store().speed(this.id, this.clock.speed());
+			int speed = this.clock.speed();
+			if (speed != this.recordedSpeed) {
+				this.services.store().speed(this.id, speed);
+				this.recordedSpeed = speed;
+			}
 		}
 		finally {
 			this.speedWrites.unlock();
 		}
 	}
 
-	/** The visitor's payment timed out: a callback or the reconciler may capture it without a retry. */
-	private void checkVisitorPayment(long now) {
-		UUID paymentId;
+	/**
+	 * The visitor's hold, as the database has it (6.1, 6.3, 6.4). Its time running out does not end it:
+	 * until its seat is swept or taken, a payment open for it can still buy the seat ({@code settle()},
+	 * 6.4 step 3), and on the callback and reconciler paths nothing tells the show. So once the hold's
+	 * time is up the conductor asks at every look, and sends the visitor back to choosing with a new turn
+	 * only when nothing can buy the seat with the hold any more (its seat swept, taken or released, or
+	 * no payment open for it); a seat sold with the hold, then or before, makes the visitor done with a
+	 * ticket. While the hold has time left and its payment is open ({@code paying}), it asks once a
+	 * second of show time, for a callback or the reconciler capturing the payment. Added after M4's
+	 * review: the conductor sent the visitor back to choosing as soon as the hold's time was up, before
+	 * it looked at the payment, so a payment captured in the second before (or until the sweep after)
+	 * left a visitor with a ticket choosing a seat again.
+	 */
+	private void checkVisitorHold(long now) {
+		UUID holdId;
+		int seatId;
+		boolean timeUp;
 		this.lock.lock();
 		try {
-			if (this.visitor.phase != Phase.PAYING || this.visitor.busy > 0 || this.visitor.paymentId == null
-					|| now - this.visitorPaymentAtMs < VISITOR_PAYMENT_EVERY_MS) {
+			Buyer buyer = this.visitor;
+			if ((buyer.phase != Phase.HELD && buyer.phase != Phase.PAYING) || buyer.busy > 0 || buyer.holdId == null) {
 				return;
 			}
-			paymentId = this.visitor.paymentId;
-			this.visitorPaymentAtMs = now;
+			timeUp = now >= buyer.heldUntilMs;
+			if (!timeUp) {
+				if (buyer.phase != Phase.PAYING || now - this.visitorPaymentAtMs < VISITOR_PAYMENT_EVERY_MS) {
+					return;
+				}
+				this.visitorPaymentAtMs = now;
+			}
+			holdId = buyer.holdId;
+			seatId = buyer.seatId;
 		}
 		finally {
 			this.lock.unlock();
 		}
-		boolean captured = this.services.payments()
-			.find(paymentId)
-			.map((payment) -> payment.status() == PaymentStatus.CAPTURED)
-			.orElse(false);
-		if (captured) {
-			this.lock.lock();
-			try {
-				if (this.visitor.phase == Phase.PAYING && paymentId.equals(this.visitor.paymentId)) {
-					done(this.visitor, BuyerOutcome.TICKET);
-				}
+		HoldStanding standing = this.services.seats().holdStanding(this.seats, seatId, holdId);
+		this.lock.lock();
+		try {
+			Buyer buyer = this.visitor;
+			// A request of the visitor's that came meanwhile says for itself what became of the hold.
+			if (!holdId.equals(buyer.holdId) || buyer.busy > 0
+					|| (buyer.phase != Phase.HELD && buyer.phase != Phase.PAYING)) {
+				return;
 			}
-			finally {
-				this.lock.unlock();
+			if (standing == HoldStanding.SOLD) {
+				done(buyer, BuyerOutcome.TICKET);
 			}
+			else if (timeUp && (standing == HoldStanding.HELD || standing == HoldStanding.GONE)) {
+				this.holding.remove(buyer);
+				toTurn(buyer, now);
+			}
+		}
+		finally {
+			this.lock.unlock();
 		}
 	}
 
@@ -1041,6 +1114,8 @@ public final class LiveShow implements Bot.Stage {
 			buyer.admitted.complete(false);
 		}
 		this.clock.wakeAll();
+		// The visitor done in the queue at a sell-out ends their fast-forward.
+		recordSpeed();
 		logger.info("Show {}: the bots stopped ({}) at {} ms of show time", this.id, why.endReason, now);
 	}
 
@@ -1070,6 +1145,9 @@ public final class LiveShow implements Bot.Stage {
 		this.buyers.values().forEach((buyer) -> buyer.admitted.complete(false));
 		this.clock.wakeAll();
 		try {
+			if (!this.abandoned) {
+				recordSpeed();
+			}
 			awaitThreads();
 			SeatSweeper running = this.sweeper;
 			if (running != null) {
@@ -1079,8 +1157,12 @@ public final class LiveShow implements Bot.Stage {
 				this.result.completeExceptionally(new IllegalStateException("Show " + this.id + " was abandoned"));
 				return;
 			}
-			List<Integer> released = this.services.seats().releaseOpenHolds(this.seats, 50);
+			List<Integer> released = new ArrayList<>(this.services.seats().releaseOpenHolds(this.seats, 50));
 			boolean settled = awaitPaymentsSettled();
+			// Again, once the payments are settled: a hold whose payment was open at the first release
+			// keeps its seat, and if that payment is then cancelled (the bank never saw it), nothing else
+			// frees the seat, the sweeper being closed. Added after M4's review.
+			released.addAll(this.services.seats().releaseOpenHolds(this.seats, 50));
 			ShowResult checked = this.services.check()
 				.run(new ShowCheck.Facts(this.id, this.seats, this.settings, reason, durationWallMs(),
 						this.saleEndShowMs - this.settings.queue().doorsOpenAtMs(), this.visitor.id, settled,

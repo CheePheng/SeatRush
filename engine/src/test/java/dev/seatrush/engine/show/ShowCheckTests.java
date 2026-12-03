@@ -91,7 +91,9 @@ class ShowCheckTests {
 	/**
 	 * Real waits run from the later of arrival and the doors (6.2). Here: errors of 100, 200, 300, 400
 	 * and 500 ms for waits that did not overlap a fast-forward; 1,000 and 3,000 ms for two that did;
-	 * one admitted buyer had no estimate, and one buyer never admitted is left out.
+	 * one buyer never admitted is left out. Two buyers never got an estimate (they joined with the rate
+	 * at 0): one admitted, one never admitted, and {@code noEstimate} counts both (since M4's review,
+	 * which found that it counted admitted buyers only).
 	 */
 	@Test
 	void theEstimateErrorsComeFromTheWaitLogWithFastForwardedWaitsApart() {
@@ -107,10 +109,13 @@ class ShowCheckTests {
 		buyer(show, 7, 7, 4_000L, 9_000L, true, 8_000L);
 		buyer(show, 8, 8, 4_000L, 9_000L, false, null);
 		buyer(show, 9, null, 5_000L, null, false, 1_000L);
+		buyer(show, 10, null, 5_000L, null, false, null);
 		Map<Boolean, ShowCheck.Errors> errors = this.check.estimateErrors(show);
-		System.out.println("checker-must-fail, estimates: " + errors);
-		assertThat(errors.get(false)).isEqualTo(new ShowCheck.Errors(5, 1, 300L, 500L));
-		assertThat(errors.get(true)).isEqualTo(new ShowCheck.Errors(2, 0, 1_000L, 3_000L));
+		long noEstimate = this.check.noEstimate(show);
+		System.out.println("checker-must-fail, estimates: " + errors + ", noEstimate=" + noEstimate);
+		assertThat(errors.get(false)).isEqualTo(new ShowCheck.Errors(5, 300L, 500L));
+		assertThat(errors.get(true)).isEqualTo(new ShowCheck.Errors(2, 1_000L, 3_000L));
+		assertThat(noEstimate).isEqualTo(2);
 	}
 
 	private UUID show() {

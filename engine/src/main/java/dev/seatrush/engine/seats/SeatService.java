@@ -198,6 +198,20 @@ public class SeatService {
 			  FROM seats
 			 WHERE show_id = :showId""";
 
+	/**
+	 * A hold as the database has it now (added after M4's review): its seat's status, whether the seat
+	 * is still this hold's, and whether a payment the bank may still charge is open for the hold. One
+	 * statement, so one snapshot: a sale changes the seat and the payment in one transaction, so this
+	 * sees both changes or neither.
+	 */
+	static final String HOLD_STANDING = """
+			SELECT s.status, coalesce(s.hold_id = :holdId, false) AS this_hold,
+			       EXISTS (SELECT 1 FROM payments p
+			                WHERE p.show_id = :showId AND p.hold_id = :holdId
+			                  AND p.status IN ('PENDING', 'UNKNOWN')) AS payment_open
+			  FROM seats s
+			 WHERE s.show_id = :showId AND s.seat_id = :seatId""";
+
 	/** The free seats now, best first: the bots' snapshot (6.5), up to a second old when they read it. */
 	static final String FREE_SEATS = """
 			SELECT seat_id FROM seats
@@ -484,6 +498,29 @@ public class SeatService {
 			.param("now", nowMs)
 			.query((rs, row) -> new SeatCounts(rs.getInt("free"), rs.getInt("held"), rs.getInt("sold")))
 			.single();
+	}
+
+	/**
+	 * The hold on this seat as the database has it now: sold with it, still held with a payment open,
+	 * still held without one, or gone (see {@link HoldStanding}). It reads; it changes nothing.
+	 */
+	public HoldStanding holdStanding(ShowSeats show, int seatId, UUID holdId) {
+		return this.jdbc.sql(HOLD_STANDING)
+			.param("showId", show.showId())
+			.param("seatId", seatId)
+			.param("holdId", holdId)
+			.query((rs, row) -> {
+				if (!rs.getBoolean("this_hold")) {
+					return HoldStanding.GONE;
+				}
+				return switch (SeatState.valueOf(rs.getString("status"))) {
+					case SOLD -> HoldStanding.SOLD;
+					case HELD -> rs.getBoolean("payment_open") ? HoldStanding.PAYING : HoldStanding.HELD;
+					case FREE -> HoldStanding.GONE;
+				};
+			})
+			.optional()
+			.orElse(HoldStanding.GONE);
 	}
 
 	/** The free seats at {@code nowMs} (a run-out hold counts), best first. */

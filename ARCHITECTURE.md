@@ -295,10 +295,13 @@ As built in M4 (`ShowCheck`; the HTTP answer is M5's): the numbers above are an 
 show's are in `TASKS.md` ("Verified in M4"). `endReason: "error"` was added in M4 (V6 widens the
 `CHECK` on `shows.end_reason`): a show whose conductor failed ends with it, for Appendix A's "The
 ticket server hit a problem and stopped this show." `yourWait` is null if the visitor was never
-admitted; `estimateError` covers admitted buyers only, and `noEstimate` counts those whose first
-estimate was `none`. `paymentsRetried` counts payments, each once, that a pay request retried: the
-key of an earlier request, or another key for a hold whose payment exists (a replay of a stored
-answer is not a retry). `outOfOrderAdmissions` has two parts since M4 (6.6).
+admitted; `estimateError`'s errors cover admitted buyers only (an error needs a real wait), and
+`noEstimate` counts every buyer who joined the queue without an estimate (first estimate `none`),
+admitted or not, as 6.2 says. (Changed after M4's review: it counted admitted buyers only, so the
+rate-0 show of `TASKS.md`, whose 19 such bots were never admitted, reported 0.) `paymentsRetried`
+counts payments, each once, that a pay request retried: the key of an earlier request, or another
+key for a hold whose payment exists (a replay of a stored answer is not a retry).
+`outOfOrderAdmissions` has two parts since M4 (6.6).
 
 `POST /payments` answers `201`:
 
@@ -452,27 +455,54 @@ limits, away and quiet are M5's):
   a bot that never arrives, because the show ended first, has no row.
 - One conductor per show, a virtual thread, runs the queue on the show's clock, as 6.7 proposes for
   the queue: it waits for the doors, shuffles the waiting room, lets arrivals join, admits through
-  the gate, ends turns that ran out, sends a visitor whose hold ran out back to choosing with a new
-  turn, keeps the bots' snapshot (6.5), stops the bots, and ends the show. It looks when the gate's
+  the gate, ends turns that ran out, follows the visitor's hold as the database has it (below),
+  keeps the bots' snapshot (6.5), stops the bots, and ends the show. It looks when the gate's
   next token or the next arrival is due, and at least every 50 ms of show time. Buyers' steps change
-  under one lock per show; no call to the database is made while holding it.
+  under one lock per show; no call to the database is made while holding it. A token the gate has
+  already, which a look did not use, means the gate waits for seats, and the next look comes a tick
+  later. (Changed after M4's review: such a token made the next look come 1 ms later, so while the
+  gate waited for seats, as it does in the last seconds of every sold-out show, the conductor read
+  the seat counts about once a millisecond of show time; 6.2 has the numbers.)
 - Skip: show time runs 8 times faster from the visitor's skip until the visitor is admitted (or
   leaves the queue), then normally again; `shows.speed` records it. Only a visitor waiting in the
-  queue can skip (`not_in_queue` otherwise).
+  queue can skip (`not_in_queue` otherwise). The row is written where the speed changes (the skip,
+  the visitor's admission, the bots' stop, the show's end) and checked at every look, so a
+  fast-forward that ends with the visitor done in the queue (a sell-out) or with the show is written
+  at once. (Changed after M4's review: only the skip and the admission wrote it, and in those two
+  cases the row said 8 until the show's end, after the wait for its payments.)
 - Turns: an admitted buyer has a turn of 2:00 to hold a seat, extendable by 2:00 up to 10 times; a
   turn that runs out ends the buyer's show (`turn_lost`). A hold ends the turn; a hold that runs
   out, a release, or a pay request answered `hold_expired` gives the visitor a new turn of 2:00 (a
   bot leaves instead). A hold asked for while holding reaches the seat service, which answers
   `already_holding` (or, if that hold has run out, frees it first, 6.3).
+- The visitor's hold, as the database has it. A hold whose time is up has not ended: until its seat
+  is swept or taken, a payment open for it can still buy the seat (6.4, step 3), and on the callback
+  and reconciler paths nothing tells the show. So once the visitor's hold's time is up, the
+  conductor reads at every look, in one statement (`SeatService.HOLD_STANDING`, one snapshot), the
+  seat and whether a payment is open for the hold, and sends the visitor back to choosing only when
+  nothing can buy the seat with the hold any more: its seat swept, taken or released, or no payment
+  open for it. Until then the visitor keeps their step (`paying` after a `202`, with `heldUntilMs`
+  in the past), for at most about a second of show time when the sweeper runs (or until the payment
+  settles). A seat sold with the hold, before or after its time was up, makes the visitor done with
+  a ticket; while the hold has time left and its payment answered `202`, the conductor reads the
+  same statement once a second of show time, for a callback or the reconciler capturing it. (Changed
+  after M4's review: the conductor sent the visitor back to choosing as soon as the hold's time was
+  up, before it looked at the payment, which it then no longer knew. A payment captured in the
+  second before, or after the time was up but before the sweep, left a visitor who had a ticket
+  choosing a seat again, with a new turn, and a second payment would have been charged, then
+  refunded (`buyer_has_ticket`); `ReviewCapturedBeforeHoldEndTests` and `VisitorHoldTests` show
+  both.)
 - The end: the bots stop at sell-out (every seat sold) or 3:00 of wall time after the doors opened;
   buyers still queued then leave (`sold_out`, or `stopped`), except the visitor at 3:00, who stays
   and is admitted in turn. The show ends once the bots have stopped and the visitor is done (a
   ticket, sold out, turn lost), or 30 minutes after it was created. Then it waits for its bot
   threads and the visitor's request in progress, closes its sweeper, releases the seats still held
   whose payment is not open (`SKIP LOCKED`, repeated, as 6.3 requires), waits up to 30 s for its
-  payments to be settled, runs the check of 6.6, writes each buyer's outcome (`ticket` from the
-  tickets themselves), the show's end and `show_results`, and leaves `OpenShows` if its payments
-  were settled.
+  payments to be settled, releases again what those payments left held, runs the check of 6.6,
+  writes each buyer's outcome (`ticket` from the tickets themselves), the show's end and
+  `show_results`, and leaves `OpenShows` if its payments were settled. (The second release was added
+  after M4's review: a payment cancelled during the wait, one the bank never saw, left its seat held
+  after the show, with the sweeper closed; `ShowEndReleaseTests`.)
 - The engine sets the virtual-thread scheduler's parallelism to 2 in `main` unless the JVM was
   started with one, and logs at start the processors, that parallelism, the maximum heap and the
   collectors (Section 14's M9 row). The tests' JVM gets the same 2 from Surefire's `argLine`.
@@ -527,17 +557,32 @@ As built in M4 (`dev.seatrush.engine.queue`: `ShowQueue`, `WaitEstimator`; resul
   that a conductor waking on whole milliseconds keeps the rate at 12 and not 11.9). The free seats
   it compares with the buyers choosing come from one statement (`SeatService.COUNTS`), in which a
   held seat whose hold has run out counts as free; it runs whenever the gate may admit, and at least
-  every 250 ms of show time. "Choosing" means admitted and holding no seat.
+  every 250 ms of show time. "Choosing" means admitted and holding no seat. While the gate has a
+  token and waits for seats, the statement runs at each look: every 50 ms of show time, and at each
+  arrival while the bots arrive (2,640 over 60 s). Fresh counts are what keep the gate from letting
+  in more buyers than seats, so it does not read them less often there. Changed after M4's review:
+  such a look came 1 ms after the last, so the statement ran about once a millisecond of show time.
+  On the seeded show without the visitor's skip, the review counted 7,295 runs, up to 797 in a
+  second of show time in the last 9 s before the sell-out; the fixed code, 819, at most 49 in a
+  second (`TASKS.md`, "Review of M4").
 - Each admission is written (`admission_seq`, `admitted_at_ms`, the fast-forward flag) in a short
-  write of its own, one buyer row, and only then is the buyer let go, so the buyer's own holds and
-  payments, whose foreign keys lock that row, come after it (6.3, "The buyer's row").
+  write of its own, one buyer row, and only then can the buyer hold a seat or pay, so the buyer's
+  own holds and payments, whose foreign keys lock that row, come after it (6.3, "The buyer's row").
+  A bot's thread waits for the write before it starts; the visitor sees the turn as soon as the gate
+  lets them in, and their first hold or payment waits for the write
+  (`LiveShow.awaitAdmissionWritten`). Changed after M4's review: the visitor's hold did not wait,
+  and one could commit before the admission's write. That was harmless (the write is one autocommit
+  statement that keeps no other lock, so it could only wait for the hold's short transaction), but
+  it broke this item's premise; `ReviewVisitorBeforeAdmissionWriteTests` shows it.
 - The estimate's window is the last 10 s of show time, or the time since the doors opened if that
   is shorter, both ends included (an admission at the moment the doors open counts). The first
   estimate goes into the buyer's row with its basis; `none` leaves `first_estimate_ms` empty, which
   is how the wait log marks the buyer. A wait overlapped a fast-forward if any fast-forward started
-  before the admission and ended after the wait began.
-- Measured on the seeded show here (`TASKS.md`): the estimates of waits that overlapped the
-  visitor's fast-forward were off by about 0.9 to 1.1 s at the median, against about 20 ms for
+  before the admission and ended after the wait began. "The number of buyers who never got an
+  estimate" (`noEstimate`) counts every buyer so marked, admitted or not (since M4's review; it
+  counted admitted buyers only, Section 5).
+- Measured on the seeded show here (`TASKS.md`, three runs): the estimates of waits that overlapped
+  the visitor's fast-forward were off by 833 to 1,048 ms at the median, against 20 to 25 ms for
   those that did not, as the item above predicts: at 8 times the speed, the conductor's database
   work in wall time is 8 times as much show time.
 
@@ -671,7 +716,8 @@ RETURNING seat_id;
   request read the hold without the lock failed that test alone, its release answering `Released`
   at once, and passed the other 158 (TASKS.md, "Review of M3").
 - A buyer whose hold ran out goes back to choosing with a new 2:00 turn. A buyer whose turn ran out
-  leaves the queue.
+  leaves the queue. (M4, after its review: the visitor goes back once nothing can buy the seat with
+  the hold any more, since until the sweep a payment open for it still can; 6.1, as built.)
 - The suggested seat: the "Take row F, seat 12" button sends `{ seatId, fallback: "next_best" }`.
   If that seat is gone, the same request holds the best free seat left, in one statement, and the
   answer says `fellBack: true`:
@@ -760,7 +806,10 @@ every one of them calls `settle()` (D36).
    ticket's show time is `:issuedAtMs` (6.3, the statement check).
 
 On the request paths (the answer and the retry) the outcome becomes the HTTP answer; on the
-callback and reconciler paths it reaches the visitor through the next poll of `/state`.
+callback and reconciler paths it reaches the visitor through the next poll of `/state`. (M4: the
+show's conductor reads the visitor's hold and its payment from the database once a second of show
+time while the payment is open, and at every look once the hold's time is up, so a capture on those
+paths makes the visitor done with a ticket; 6.1, "The visitor's hold".)
 
 `cancel(paymentId)` locks the payment the same way and moves `PENDING | UNKNOWN -> CANCELLED`,
 only after the bank has confirmed a void.
@@ -1048,17 +1097,25 @@ SELECT count(*) FROM (
   place among them. The visitor, alone in the queue after the bots stop at 3:00 and admitted after
   bots that left, is not counted against them. In a fair queue the buyers admitted by then hold
   places 1 to n and both parts are 0; with that mutation the show reported 1 ("1 passed over") and
-  its test failed. The engine logs the two parts apart.
+  its test failed. The engine logs the two parts apart. M5's `leave` must keep the first sentence
+  true (found by M4's review): a visitor who leaves the queue while later places are still admitted
+  would count as passed over, and the page would say the queue was out of order. Section 5 says
+  `leave` ends the show, so stopping the bots at the leave, as the sell-out does, keeps
+  `:admittedBeforeStop` right; a leave that lets the gate go on needs each buyer's own count of the
+  admissions made before they left (a column written when they leave), compared in place of
+  `:admittedBeforeStop`.
 
 - `refunds`, `triedTakenSeats`, `races`, `paymentsRetried`, the estimate errors (fast-forwarded
   waits apart), the visitor's wait, `durationWallMs` and `durationShowMs` (doors open to the end
   of the sale), and the end reason.
 - As built in M4 (`ShowCheck`): the estimate errors are `percentile_disc` (each a real error, no
   interpolation) over |first estimate - real wait| of the admitted buyers, by the fast-forward flag;
-  the end of the sale is the moment the conductor stopped the bots (the seat counts it stops on are
-  read at least every 250 ms of show time, so it can be up to that late after the last sale), or the
-  show's end if they had not stopped. `ShowCheckTests` plants buyer rows past the queue's code to
-  show that both parts of `outOfOrderAdmissions` and the estimate errors can be non-zero.
+  `noEstimate` counts every buyer who joined the queue without an estimate, admitted or not (since
+  M4's review, Section 5); the end of the sale is the moment the conductor stopped the bots (the
+  seat counts it stops on are read at least every 250 ms of show time, so it can be up to that late
+  after the last sale), or the show's end if they had not stopped. `ShowCheckTests` plants buyer
+  rows past the queue's code to show that both parts of `outOfOrderAdmissions`, the estimate errors
+  and `noEstimate` can be non-zero.
 
 The browser never computes a published number. If a check finds a problem, the page says so in
 the words of Appendix A, and the engine logs one line with the show id. Each published number
@@ -1177,8 +1234,9 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
   held when they read them (`botAttemptsOnHeldSeats`) and at the visitor's held seat
   (`botAttemptsOnYourSeat`), from the attempt's own read of the seat (6.3).
 - On the seeded show of `TASKS.md` ("Verified in M4"), at 12 admissions a second with snapshots up
-  to a second old, the bots met few taken seats (about 50 failed attempts per show) and no race; so
-  the engineer view's "at least {37} times two went for the same seat" will often read 0.
+  to a second old, the bots met few taken seats (45 to 52 failed attempts per show in three runs)
+  and no race; so the engineer view's "at least {37} times two went for the same seat" will often
+  read 0.
 
 ## 9. Start-up and cold start
 
@@ -1704,6 +1762,22 @@ carrier threads, as the engine does (Surefire's `argLine`; `ShippedSettingsTests
   row (status, flags, path, reason, `next_check_at` while open, settlement time), the bank's rows
   and its events; after the 30 steps the jobs settle what is left and the money and seat checks must
   be clean. Each sequence runs alone because the wall clock and the reconciler serve every show.
+- From M4's review (`TASKS.md`, "Review of M4"): the reviewer's `ReviewCapturedBeforeHoldEndTests`
+  (a payment the reconciler captures in the second before the hold's time is up must make the
+  visitor done with a ticket) and `ReviewConductorPollingTests` (while the gate waits for seats, at
+  most two reads of the counts per 50 ms of show time), kept as written; the reviewer's
+  `ReviewVisitorBeforeAdmissionWriteTests` (the visitor's hold must not commit before their
+  admission's write), changed so that its hold runs on a thread of its own: as written, the test
+  kept the lock the write needs until the hold returned, so a hold that waits for the write would
+  have waited for the test. Tests of the fixes: `VisitorHoldTests` (a capture after the hold's time
+  is up but before the sweep gives the ticket; the sweep freeing the seat first sends the visitor
+  back to choosing, and the payment is refunded; a hold without a payment sends them back at once),
+  `ShowSpeedTests` (a fast-forward that ends at a sell-out with the visitor in the queue, or with
+  the show at its ceiling, is written then, not at the show's end), `ShowEndReleaseTests` (a seat
+  whose payment is cancelled while the end waits for payments is released), `ShowCheckTests` and
+  `LiveShowTests` (`noEstimate` counts buyers never admitted), and `ShippedSettingsTests` (the
+  engine's parallelism in JVMs of their own, started without Surefire's and with 4 processors: 2,
+  or the 3 a JVM was started with).
 
 ### Load test (D33, D34)
 
