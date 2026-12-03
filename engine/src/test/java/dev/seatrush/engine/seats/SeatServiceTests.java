@@ -121,6 +121,74 @@ class SeatServiceTests {
 		assertThat(seat(show, 6).status()).isEqualTo(SeatState.FREE);
 	}
 
+	/**
+	 * A buyer who has a ticket holds no seat (added after M4's second review): the one-hold-per-buyer
+	 * index covers held seats only, so a buyer whose held seat had been sold could hold another, and a
+	 * payment for it was charged, then refunded. Whatever seat they ask for, free or taken, with the
+	 * fallback or not, the answer is {@code already_holding}, nothing changes, and nothing is counted.
+	 */
+	@Test
+	void aBuyerWhoHasATicketHoldsNoSeat() {
+		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 2);
+		HoldOutcome.Held bought = held(this.seats.hold(show.seats(), show.buyer(0), 5, false));
+		this.seats.sell(show.seats(), bought.holdId(), 5, show.buyer(0), payment(show, 0, bought.holdId(), 5));
+		held(this.seats.hold(show.seats(), show.buyer(1), 7, false));
+		// A free seat, with the fallback or not; a seat someone holds; the seat the buyer bought.
+		assertThat(this.seats.hold(show.seats(), show.buyer(0), 6, false)).isInstanceOf(HoldOutcome.AlreadyHolding.class);
+		assertThat(this.seats.hold(show.seats(), show.buyer(0), 6, true)).isInstanceOf(HoldOutcome.AlreadyHolding.class);
+		assertThat(this.seats.hold(show.seats(), show.buyer(0), 7, true)).isInstanceOf(HoldOutcome.AlreadyHolding.class);
+		assertThat(this.seats.hold(show.seats(), show.buyer(0), 5, false)).isInstanceOf(HoldOutcome.AlreadyHolding.class);
+		assertThat(seat(show, 6).status()).isEqualTo(SeatState.FREE);
+		assertThat(show.seats().triedTakenSeats()).isZero();
+		assertThat(show.seats().races()).isZero();
+		assertThat(show.seats().changes().since(0)).extracting(SeatChanges.Change::seatId, SeatChanges.Change::state)
+			.containsExactly(tuple(5, SeatState.HELD), tuple(5, SeatState.SOLD), tuple(7, SeatState.HELD));
+	}
+
+	/**
+	 * Why the seat service looks for the buyer's ticket after the hold's update, in its transaction,
+	 * and not before it (added after M4's second review). The buyer's held seat is being sold by a
+	 * transaction that has not committed (as a callback or the reconciler would sell it) while the
+	 * buyer asks for another seat: the hold's update takes the free seat, then waits in
+	 * {@code seats_one_hold_per_buyer} for the sale, since the buyer's seat it would clash with is being
+	 * changed. Once the sale commits, the sold seat no longer clashes, so the update goes on; only the
+	 * look that follows it, a statement of its own, sees the new ticket and rolls the hold back. A look
+	 * before the update would have found no ticket.
+	 */
+	@Test
+	void aSaleThatCommitsWhileTheHoldWaitsForItLeavesTheBuyerNoSecondSeat() throws Exception {
+		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 1);
+		HoldOutcome.Held first = held(this.seats.hold(show.seats(), show.buyer(0), 1, false));
+		UUID payment = payment(show, 0, first.holdId(), 1);
+		CountDownLatch sold = new CountDownLatch(1);
+		CountDownLatch commit = new CountDownLatch(1);
+		CompletableFuture<Void> sale = CompletableFuture.runAsync(() -> this.transactions.executeWithoutResult((status) -> {
+			assertThat(this.seats.sell(show.seats(), first.holdId(), 1, show.buyer(0), payment))
+				.isInstanceOf(Sale.Sold.class);
+			sold.countDown();
+			try {
+				assertThat(commit.await(30, TimeUnit.SECONDS)).isTrue();
+			}
+			catch (InterruptedException ex) {
+				throw new IllegalStateException(ex);
+			}
+		}), Thread::startVirtualThread);
+		assertThat(sold.await(30, TimeUnit.SECONDS)).isTrue();
+		CompletableFuture<HoldOutcome> second = CompletableFuture
+			.supplyAsync(() -> this.seats.hold(show.seats(), show.buyer(0), 2, false), Thread::startVirtualThread);
+		awaitAnUpdateWaitingForARowLock();
+		commit.countDown();
+		sale.get(30, TimeUnit.SECONDS);
+		HoldOutcome outcome = second.get(30, TimeUnit.SECONDS);
+		System.out.println("seat service: a hold that waited for the sale of the buyer's held seat: " + outcome
+				+ "; seat 2 " + seat(show, 2).status() + "; the buyer's tickets " + tickets(show).size());
+		assertThat(outcome).isInstanceOf(HoldOutcome.AlreadyHolding.class);
+		assertThat(seat(show, 2).status()).isEqualTo(SeatState.FREE);
+		assertThat(seat(show, 1).status()).isEqualTo(SeatState.SOLD);
+		assertThat(show.seats().changes().since(0)).extracting(SeatChanges.Change::seatId, SeatChanges.Change::state)
+			.containsExactly(tuple(1, SeatState.HELD), tuple(1, SeatState.SOLD));
+	}
+
 	@Test
 	void aBuyersOwnHoldThatHasRunOutIsFreedBeforeTheirNextHold() {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 1);
@@ -348,15 +416,20 @@ class SeatServiceTests {
 		assertThat(result.clean()).isFalse();
 	}
 
+	/**
+	 * Layer 2's {@code tickets_one_per_buyer}. Since M4's second review the seat service gives a buyer
+	 * who has a ticket no hold ({@link #aBuyerWhoHasATicketHoldsNoSeat}), so the second hold is planted
+	 * past it, as a failure of that check would leave it.
+	 */
 	@Test
 	void aBuyerGetsOneTicket() {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 1);
 		HoldOutcome.Held first = held(this.seats.hold(show.seats(), show.buyer(0), 1, false));
 		this.seats.sell(show.seats(), first.holdId(), 1, show.buyer(0), payment(show, 0, first.holdId(), 1));
-		HoldOutcome.Held second = held(this.seats.hold(show.seats(), show.buyer(0), 2, false));
-		UUID payment = payment(show, 0, second.holdId(), 2);
+		UUID second = plantHold(show, show.buyer(0), 2);
+		UUID payment = payment(show, 0, second, 2);
 		assertThatExceptionOfType(TicketRefusedException.class)
-			.isThrownBy(() -> this.seats.sell(show.seats(), second.holdId(), 2, show.buyer(0), payment))
+			.isThrownBy(() -> this.seats.sell(show.seats(), second, 2, show.buyer(0), payment))
 			.satisfies((ex) -> assertThat(ex.reason()).isEqualTo(TicketRefusedException.Reason.BUYER_HAS_TICKET));
 		assertThat(seat(show, 2).status()).isEqualTo(SeatState.HELD);
 		assertThat(show.seats().secondTicketsRefused()).isZero();
@@ -583,6 +656,24 @@ class SeatServiceTests {
 			.param("buyerId", buyerId)
 			.param("paymentId", TestShows.standInPayment(this.jdbc, show.id(), buyerId, null, seatId))
 			.update();
+	}
+
+	/** A hold written straight into a free seat's row, past the seat service: a layer-1 failure. */
+	private UUID plantHold(TestShow show, UUID buyerId, int seatId) {
+		UUID holdId = UUID.randomUUID();
+		int planted = this.jdbc.sql("""
+				UPDATE seats
+				   SET status = 'HELD', hold_id = :holdId, held_by = :buyerId,
+				       held_until_ms = :heldUntilMs, hold_extensions = 0
+				 WHERE show_id = :showId AND seat_id = :seatId AND status = 'FREE'""")
+			.param("holdId", holdId)
+			.param("buyerId", buyerId)
+			.param("heldUntilMs", show.seats().clock().nowMs() + HOLD_MS)
+			.param("showId", show.id())
+			.param("seatId", seatId)
+			.update();
+		assertThat(planted).isEqualTo(1);
+		return holdId;
 	}
 
 	/** A stand-in payment to sell with: since V3 a ticket refers to its payment. */

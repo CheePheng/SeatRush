@@ -361,7 +361,7 @@ Every error is RFC 9457 problem details, `Content-Type: application/problem+json
 | `show_not_found` | 404 | Unknown show, or the engine slept since |
 | `not_in_queue`, `not_your_turn` | 409 | Action not allowed in this phase |
 | `seat_taken` | 409 | The hold lost the race (no `fallback` asked, or no free seat left for it); carries `nextBest` |
-| `already_holding` | 409 | The buyer already holds a seat |
+| `already_holding` | 409 | The buyer already holds a seat, or has a ticket (since M4's second review, 6.3) |
 | `sold_out` | 409 | No free seats |
 | `hold_expired` | 409 | Pay or extend after the hold ran out; carries `refund.status` (`refunded` or `will_refund`) if a charge was made |
 | `payment_in_progress` | 409 | Release while a payment is `PENDING` or `UNKNOWN` |
@@ -473,8 +473,14 @@ limits, away and quiet are M5's):
 - Turns: an admitted buyer has a turn of 2:00 to hold a seat, extendable by 2:00 up to 10 times; a
   turn that runs out ends the buyer's show (`turn_lost`). A hold ends the turn; a hold that runs
   out, a release, or a pay request answered `hold_expired` gives the visitor a new turn of 2:00 (a
-  bot leaves instead). A hold asked for while holding reaches the seat service, which answers
-  `already_holding` (or, if that hold has run out, frees it first, 6.3).
+  bot leaves instead), unless every seat is sold (below, "The end"). A hold asked for while holding
+  reaches the seat service, which answers `already_holding` (or, if that hold has run out, frees it
+  first, 6.3); it answers the same for a buyer who has a ticket. (Changed after M4's second review:
+  the seat service's one-hold-per-buyer index covers held seats only, so once a callback or the
+  reconciler had sold the visitor's held seat, and before the conductor's next look at the payment
+  (up to a second of show time), a hold from the visitor was given a second seat, and a payment for
+  it was charged, then refunded (`buyer_has_ticket`); `ReviewHoldAfterCaptureTests` shows it. The
+  seat service now looks for the buyer's ticket in the hold's transaction, 6.3.)
 - The visitor's hold, as the database has it. A hold whose time is up has not ended: until its seat
   is swept or taken, a payment open for it can still buy the seat (6.4, step 3), and on the callback
   and reconciler paths nothing tells the show. So once the visitor's hold's time is up, the
@@ -493,9 +499,20 @@ limits, away and quiet are M5's):
   refunded (`buyer_has_ticket`); `ReviewCapturedBeforeHoldEndTests` and `VisitorHoldTests` show
   both.)
 - The end: the bots stop at sell-out (every seat sold) or 3:00 of wall time after the doors opened;
-  buyers still queued then leave (`sold_out`, or `stopped`), except the visitor at 3:00, who stays
-  and is admitted in turn. The show ends once the bots have stopped and the visitor is done (a
-  ticket, sold out, turn lost), or 30 minutes after it was created. Then it waits for its bot
+  buyers still queued or choosing then leave (`sold_out`, or `stopped`), except the visitor at 3:00,
+  who stays and is admitted in turn. A buyer whose request is running when the bots stop is passed
+  over, and the stop applies once the request has ended: a bot still choosing leaves, and at a
+  sell-out so does the visitor, who would otherwise get a new turn (`hold_expired`, a hold that ran
+  out) in a hall with no seat left. Once every seat is sold after the 3:00 stop (a payment still
+  running then can sell the last seats), the visitor, queued or choosing, is done (`sold_out`) too.
+  The show ends once the bots have stopped and the visitor is done (a ticket, sold out, turn lost),
+  or 30 minutes after it was created. (The passing over and the sell-out after 3:00 were added after
+  M4's second review. A visitor whose pay request answered `hold_expired` after the sell-out got a
+  new turn, so the show stayed open and kept its slot (D15) for the 2:00 turn, or up to 22 minutes
+  with extensions; a bot whose hold failed just after the 3:00 stop stayed choosing after its thread
+  had ended, and the gate counted it until its turn ran out; and a visitor still queued when a sale
+  after the 3:00 stop sold the last seat waited, never admitted, until the 30-minute ceiling.
+  `ReviewTurnAfterSellOutTests` and `BotsStopTests` show the three.) Then it waits for its bot
   threads and the visitor's request in progress, closes its sweeper, releases the seats still held
   whose payment is not open (`SKIP LOCKED`, repeated, as 6.3 requires), waits up to 30 s for its
   payments to be settled, releases again what those payments left held, runs the check of 6.6,
@@ -553,18 +570,33 @@ As built in M4 (`dev.seatrush.engine.queue`: `ShowQueue`, `WaitEstimator`; resul
   cannot get another. The visitor enters the waiting room first, then the bots; the shuffle is
   Fisher-Yates with the first stream split from the show's seed (the bots' plans come from the
   second).
-- The gate's tokens: 12 a second of show time, at most one waiting (plus a millisecond's worth, so
-  that a conductor waking on whole milliseconds keeps the rate at 12 and not 11.9). The free seats
-  it compares with the buyers choosing come from one statement (`SeatService.COUNTS`), in which a
-  held seat whose hold has run out counts as free; it runs whenever the gate may admit, and at least
-  every 250 ms of show time. "Choosing" means admitted and holding no seat. While the gate has a
-  token and waits for seats, the statement runs at each look: every 50 ms of show time, and at each
-  arrival while the bots arrive (2,640 over 60 s). Fresh counts are what keep the gate from letting
-  in more buyers than seats, so it does not read them less often there. Changed after M4's review:
-  such a look came 1 ms after the last, so the statement ran about once a millisecond of show time.
-  On the seeded show without the visitor's skip, the review counted 7,295 runs, up to 797 in a
-  second of show time in the last 9 s before the sell-out; the fixed code, 819, at most 49 in a
-  second (`TASKS.md`, "Review of M4").
+- The gate's tokens: one comes due every 1/12 s of show time, and at most one waits. The due time
+  is kept exactly, in units of 1/12 ms. An admission within a millisecond of its token's due time
+  moves the next one on from that due time, so a conductor that looks at whole milliseconds keeps
+  the rate at 12 a second (admissions 84, 83 and 83 ms apart) and not 11.9; an admission later than
+  that, after the gate waited for seats or for the choosing cap, moves it on a whole token from the
+  admission itself. So no second of show time holds more than 12 admissions, as D17 says. (Changed
+  after M4's second review: the gate was a bucket of one token plus a millisecond's worth, full after
+  any wait, which every sold-out show has, and a conductor looking whenever the next token was due
+  then let 13 in within 999 ms; `ReviewGateRateTests` shows it. A conductor that wakes a millisecond
+  or more late now carries none of that lateness, where the bucket carried up to a millisecond.)
+- The free seats the gate compares with the buyers choosing come from one statement
+  (`SeatService.COUNTS`), in which a held seat whose hold has run out counts as free; it runs
+  whenever the gate may admit, and at least every 250 ms of show time. "Choosing" means admitted and
+  holding no seat. While the gate has a token and waits for seats, the statement runs at each look:
+  every 50 ms of show time, and at each arrival while the bots arrive (2,640 over 60 s). Fresh counts
+  are what keep the gate from letting in more buyers than seats, so it does not read them less often
+  there. Changed after M4's review: such a look came 1 ms after the last, so the statement ran about
+  once a millisecond of show time. On the seeded show without the visitor's skip, the review counted
+  7,295 runs, up to 797 in a second of show time in the last 9 s before the sell-out; the fixed code,
+  819, at most 49 in a second (`TASKS.md`, "Review of M4").
+- The buyers choosing that the counts are compared with are counted just before the counts are read
+  (or at the comparison, if more by then), and a release that is running counts its buyer as choosing.
+  A hold that commits between the read and the comparison has taken a seat the counts still have
+  free, and its buyer has left the buyers choosing; a release frees its seat when it commits, but its
+  buyer is back to choosing only once the release has returned to the show. Compared with the buyers
+  choosing at the comparison, either one let in a buyer for whom no seat was free. (Changed after
+  M4's second review; `ReviewGateFreeSeatsTests` shows the hold, `GateChoosingTests` the release.)
 - Each admission is written (`admission_seq`, `admitted_at_ms`, the fast-forward flag) in a short
   write of its own, one buyer row, and only then can the buyer hold a seat or pay, so the buyer's
   own holds and payments, whose foreign keys lock that row, come after it (6.3, "The buyer's row").
@@ -581,8 +613,8 @@ As built in M4 (`dev.seatrush.engine.queue`: `ShowQueue`, `WaitEstimator`; resul
   before the admission and ended after the wait began. "The number of buyers who never got an
   estimate" (`noEstimate`) counts every buyer so marked, admitted or not (since M4's review; it
   counted admitted buyers only, Section 5).
-- Measured on the seeded show here (`TASKS.md`, three runs): the estimates of waits that overlapped
-  the visitor's fast-forward were off by 833 to 1,048 ms at the median, against 20 to 25 ms for
+- Measured on the seeded show here (`TASKS.md`, four runs): the estimates of waits that overlapped
+  the visitor's fast-forward were off by 833 to 1,048 ms at the median, against 13 to 25 ms for
   those that did not, as the item above predicts: at 8 times the speed, the conductor's database
   work in wall time is 8 times as much show time.
 
@@ -662,6 +694,23 @@ RETURNING seat_id;
   out would each keep the lock on the seat it freed while its hold waited for the other's lock, a
   deadlock that PostgreSQL ends by aborting one of them. `SeatServiceTests` reproduces it (SQLSTATE
   `40P01`).
+- A buyer who has a ticket holds no seat: the hold answers `already_holding`, as for a held seat
+  (added after M4's second review). The index covers held seats only, so once a buyer's held seat
+  had been sold (on the callback or reconciler path, which tell the show nothing at once, 6.4) the
+  buyer could hold another, and a payment for it was charged, then refunded by layer 2
+  (`buyer_has_ticket`). The ticket is looked for in the hold's own transaction, after the update
+  that took the seat, in a statement of its own (`SeatService.HAS_TICKET`), and the hold is rolled
+  back if there is one. Before it, the look could miss a sale that commits in between; after it,
+  the look sees every ticket the buyer can get from an earlier hold. A sale needs the buyer's seat
+  `HELD` with that hold, and the update has either met a seat still held for the buyer in the index
+  (the hold fails, `already_holding`) or waited there for the transaction changing that seat, a
+  sale included, to commit; under Read Committed the look, a later statement, reads that commit.
+  It adds no wait: a plain read. When the update takes no seat, the statement that looks for the
+  buyer's held seat looks for a ticket too (`HOLDS_OR_HAS_TICKET`), so a buyer with a ticket gets
+  `already_holding` whatever seat they ask for, and the attempt is not counted as a try at a taken
+  seat. `SeatServiceTests` has both, the wait in the index with a sale held open; the model test's
+  model (`SeatModel`) has the rule. Layer 2's `tickets_one_per_buyer` now acts only if this fails
+  (6.5).
 - What a hold waits for. Corrected after M2's review: this item said that, freed first, "a hold
   waits for at most one row lock and keeps none while it waits", which is false. A hold first waits
   for the row lock of the seat it asks for, keeping nothing. Then, keeping that seat's lock, it can
@@ -1025,7 +1074,10 @@ departs from the above:
   `UNIQUE (payment_id)`. If layer 1 ever failed, the database would refuse the second ticket for
   the seat, the sale would roll back, the payment would be refunded, and `secondTicketsRefused`
   would count it (6.4). (M2: `UNIQUE (show_id, seat_id)` is the table's primary key,
-  `tickets_one_per_seat`; see Section 7.)
+  `tickets_one_per_seat`; see Section 7.) Since M4's second review, `UNIQUE (show_id, buyer_id)` has a
+  layer 1 too: a buyer who has a ticket gets no hold (6.3), so a second ticket for a buyer is refused
+  only if that check fails. Before, a buyer whose held seat had been sold could hold and pay for
+  another, and this constraint refused its ticket in normal play.
 - Between the two, the seat row's own CHECK (`seats_fields_match_status`, added in M2) refuses a
   row whose fields disagree with its status: a free seat names no hold, a held seat names its hold
   and holder but no purchaser, and a sold seat is sold to the buyer who held it. In M2's mutation
@@ -1234,7 +1286,7 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
   held when they read them (`botAttemptsOnHeldSeats`) and at the visitor's held seat
   (`botAttemptsOnYourSeat`), from the attempt's own read of the seat (6.3).
 - On the seeded show of `TASKS.md` ("Verified in M4"), at 12 admissions a second with snapshots up
-  to a second old, the bots met few taken seats (45 to 52 failed attempts per show in three runs)
+  to a second old, the bots met few taken seats (45 to 52 failed attempts per show in four runs)
   and no race; so the engineer view's "at least {37} times two went for the same seat" will often
   read 0.
 
@@ -1778,6 +1830,22 @@ carrier threads, as the engine does (Surefire's `argLine`; `ShippedSettingsTests
   `LiveShowTests` (`noEstimate` counts buyers never admitted), and `ShippedSettingsTests` (the
   engine's parallelism in JVMs of their own, started without Surefire's and with 4 processors: 2,
   or the 3 a JVM was started with).
+- From M4's second review (`TASKS.md`, "Second review of M4"), the reviewer's four tests, kept as
+  written: `ReviewHoldAfterCaptureTests` (a visitor whose payment the reconciler captured gets no
+  second seat, and the bank no second charge), `ReviewTurnAfterSellOutTests` (a visitor whose pay
+  request answers `hold_expired` after the sell-out is done, `sold_out`, and the show ends),
+  `ReviewGateFreeSeatsTests` (a hold that commits between the gate's read of the seats and its
+  comparison lets nobody in) and `ReviewGateRateTests` (no database: after a wait, at most 12
+  admissions in any second). Tests of the fixes: in `SeatServiceTests`, a buyer who has a ticket
+  holds no seat, free or taken, with the fallback or not, and a sale held open while the hold waits
+  for it in `seats_one_hold_per_buyer` leaves the buyer no second seat; `aBuyerGetsOneTicket` now
+  plants its second hold past the seat service, and so does the third M3 review's untracked
+  `ReviewLayerTwoRefundTests`; `GateChoosingTests` (a release held up just after its commit: the
+  gate lets nobody in for the seat it freed); `BotsStopTests` (a bot whose hold runs across the 3:00
+  stop and fails is done, `stopped`, at once; a sale after the 3:00 stop of the last seat ends a
+  queued visitor's wait, `sold_out`, and the show). Each of the show tests holds one request up with
+  a stand-in for a service (a subclass whose method waits for the test) on a wall clock moved by
+  hand.
 
 ### Load test (D33, D34)
 

@@ -22,6 +22,8 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -30,7 +32,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Holds, extensions, releases, the sweep and the sale step: every change to a seat
  * (ARCHITECTURE.md 6.3 and 6.5). Each one is a conditional statement that checks the seat's
  * current state, so under Read Committed only one buyer can win a seat (layer 1); the unique
- * constraints of {@code tickets} are layer 2.
+ * constraints of {@code tickets} are layer 2. A buyer holds one seat at a time, and none once they
+ * have a ticket, so a buyer pays for a second seat only if layer 1 fails (see {@link #hold}).
  *
  * <p>Every statement that uses {@code :now}, the show time from the show's own clock, also filters
  * on {@code show_id = :showId} (D10), and {@code ShowFilterCheckTests} checks each one.
@@ -97,10 +100,20 @@ public class SeatService {
 			   AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))
 			RETURNING seat_id""";
 
-	/** The seat the buyer holds, if any. Run after their own hold that ran out was freed. */
-	static final String OWN_HELD_SEAT = """
-			SELECT seat_id FROM seats
-			 WHERE show_id = :showId AND held_by = :buyerId AND status = 'HELD'""";
+	/**
+	 * Whether the buyer holds a seat or has a ticket: either way a hold answers {@code already_holding}.
+	 * Run after their own hold that ran out was freed, when the hold changed no row.
+	 */
+	static final String HOLDS_OR_HAS_TICKET = """
+			SELECT EXISTS (SELECT 1 FROM seats WHERE show_id = :showId AND held_by = :buyerId AND status = 'HELD')
+			    OR EXISTS (SELECT 1 FROM tickets WHERE show_id = :showId AND buyer_id = :buyerId)""";
+
+	/**
+	 * Whether the buyer has a ticket. A hold runs it in its own transaction, after the update that took
+	 * the seat, and rolls the hold back if so (added after M4's second review; see {@link #hold}).
+	 */
+	static final String HAS_TICKET = """
+			SELECT EXISTS (SELECT 1 FROM tickets WHERE show_id = :showId AND buyer_id = :buyerId)""";
 
 	/** The best free seat: free, or held with the hold run out. The suggested seat, and {@code nextBest}. */
 	static final String BEST_FREE_SEAT = """
@@ -300,7 +313,17 @@ public class SeatService {
 	}
 
 	/**
-	 * Holds a seat for the buyer for one hold length of show time (6.3).
+	 * Holds a seat for the buyer for one hold length of show time (6.3). A buyer holds one seat at a
+	 * time, and none once they have a ticket: both answer {@link HoldOutcome.AlreadyHolding}.
+	 *
+	 * <p>The ticket is looked for in the hold's own transaction, after the update that took the seat
+	 * (added after M4's second review: the one-hold-per-buyer index covers held seats only, so once a
+	 * callback or the reconciler had sold the buyer's held seat, a buyer with a ticket was given a
+	 * second seat). The update has waited in {@code seats_one_hold_per_buyer} for any transaction that
+	 * was changing the buyer's held seat, a sale included, and a seat still held for the buyer fails it;
+	 * so by the time the look runs (a new statement, which under Read Committed reads every commit made
+	 * before it starts), every ticket the buyer can get from an earlier hold is committed and seen. A
+	 * look before the update could miss a sale that commits between the two.
 	 * @param fallback whether to hold the best free seat left if this one is taken (the suggested
 	 * seat's button sends it; a seat picked on the map is held exactly as picked)
 	 * @param startedAtNanos {@link System#nanoTime()} when the buyer made the attempt, for the race
@@ -319,22 +342,29 @@ public class SeatService {
 		long heldUntilMs = now + show.settings().holdMs();
 		int extensionsLeft = show.settings().maxExtensions();
 		try {
-			if (holdSeat(show, buyerId, seatId, holdId, now)) {
+			Attempt attempt = holdSeat(show, buyerId, seatId, holdId, now);
+			if (attempt.buyerHasTicket()) {
+				return new HoldOutcome.AlreadyHolding();
+			}
+			if (attempt.held()) {
 				return new HoldOutcome.Held(holdId, seatId, heldUntilMs, extensionsLeft, false);
 			}
 		}
 		catch (DuplicateKeyException ex) {
 			return alreadyHolding(ex);
 		}
-		if (ownHeldSeat(show, buyerId).isPresent()) {
+		if (holdsOrHasTicket(show, buyerId)) {
 			return new HoldOutcome.AlreadyHolding();
 		}
 		LostAttempt lost = classify(show, seatId, before, startedAtNanos, now);
 		if (fallback) {
 			try {
-				Optional<Integer> nextBest = holdNextBest(show, buyerId, holdId, now);
-				if (nextBest.isPresent()) {
-					int heldSeat = nextBest.get();
+				Attempt attempt = holdNextBest(show, buyerId, holdId, now);
+				if (attempt.buyerHasTicket()) {
+					return new HoldOutcome.AlreadyHolding();
+				}
+				if (attempt.held()) {
+					int heldSeat = attempt.heldSeat();
 					return new HoldOutcome.Held(holdId, heldSeat, heldUntilMs, extensionsLeft, heldSeat != seatId);
 				}
 			}
@@ -595,8 +625,8 @@ public class SeatService {
 			.single();
 	}
 
-	private boolean holdSeat(ShowSeats show, UUID buyerId, int seatId, UUID holdId, long now) {
-		return inTransaction(() -> {
+	private Attempt holdSeat(ShowSeats show, UUID buyerId, int seatId, UUID holdId, long now) {
+		return inTransaction((status) -> {
 			int held = this.jdbc.sql(HOLD)
 				.param("holdId", holdId)
 				.param("buyerId", buyerId)
@@ -605,15 +635,12 @@ public class SeatService {
 				.param("showId", show.showId())
 				.param("seatId", seatId)
 				.update();
-			if (held == 1) {
-				holdBeforeCommit(show, now, seatId, holdId);
-			}
-			return held == 1;
+			return (held == 1) ? keepUnlessTicket(status, show, buyerId, seatId, holdId, now) : Attempt.NONE;
 		});
 	}
 
-	private Optional<Integer> holdNextBest(ShowSeats show, UUID buyerId, UUID holdId, long now) {
-		return inTransaction(() -> {
+	private Attempt holdNextBest(ShowSeats show, UUID buyerId, UUID holdId, long now) {
+		return inTransaction((status) -> {
 			Optional<Integer> held = this.jdbc.sql(HOLD_NEXT_BEST)
 				.param("holdId", holdId)
 				.param("buyerId", buyerId)
@@ -622,17 +649,36 @@ public class SeatService {
 				.param("showId", show.showId())
 				.query(Integer.class)
 				.optional();
-			held.ifPresent((seatId) -> holdBeforeCommit(show, now, seatId, holdId));
-			return held;
+			return held.isPresent() ? keepUnlessTicket(status, show, buyerId, held.get(), holdId, now) : Attempt.NONE;
 		});
 	}
 
-	private Optional<Integer> ownHeldSeat(ShowSeats show, UUID buyerId) {
-		return this.jdbc.sql(OWN_HELD_SEAT)
+	/**
+	 * A hold's update has taken the seat, in the transaction of {@code status}: the hold stays, unless
+	 * the buyer has a ticket, which rolls it back (see {@link #hold} for why the look comes after the
+	 * update).
+	 */
+	private Attempt keepUnlessTicket(TransactionStatus status, ShowSeats show, UUID buyerId, int seatId, UUID holdId,
+			long now) {
+		boolean hasTicket = Boolean.TRUE.equals(this.jdbc.sql(HAS_TICKET)
 			.param("showId", show.showId())
 			.param("buyerId", buyerId)
-			.query(Integer.class)
-			.optional();
+			.query(Boolean.class)
+			.single());
+		if (hasTicket) {
+			status.setRollbackOnly();
+			return Attempt.BUYER_HAS_TICKET;
+		}
+		holdBeforeCommit(show, now, seatId, holdId);
+		return new Attempt(seatId, false);
+	}
+
+	private boolean holdsOrHasTicket(ShowSeats show, UUID buyerId) {
+		return Boolean.TRUE.equals(this.jdbc.sql(HOLDS_OR_HAS_TICKET)
+			.param("showId", show.showId())
+			.param("buyerId", buyerId)
+			.query(Boolean.class)
+			.single());
 	}
 
 	private OptionalInt bestFreeSeat(ShowSeats show, long now) {
@@ -677,6 +723,11 @@ public class SeatService {
 	/** Runs {@code work} in a transaction: its own, or the caller's if there is one. */
 	private <T> T inTransaction(Supplier<T> work) {
 		return Objects.requireNonNull(this.transactions.execute((status) -> work.get()));
+	}
+
+	/** {@link #inTransaction(Supplier)}, for work that may mark the transaction rollback-only. */
+	private <T> T inTransaction(TransactionCallback<T> work) {
+		return Objects.requireNonNull(this.transactions.execute(work));
 	}
 
 	private static void holdBeforeCommit(ShowSeats show, long now, int seatId, UUID holdId) {
@@ -751,6 +802,22 @@ public class SeatService {
 		boolean noEnd = rs.wasNull();
 		return new SeatRow(SeatState.valueOf(rs.getString("status")), rs.getObject("hold_id", UUID.class),
 				rs.getObject("held_by", UUID.class), noEnd ? Long.MIN_VALUE : heldUntilMs);
+	}
+
+	/**
+	 * What one hold statement did, in its own transaction: took a seat and committed ({@code heldSeat}),
+	 * took none, or took one for a buyer who has a ticket and rolled back.
+	 */
+	private record Attempt(int heldSeat, boolean buyerHasTicket) {
+
+		static final Attempt NONE = new Attempt(0, false);
+
+		static final Attempt BUYER_HAS_TICKET = new Attempt(0, true);
+
+		boolean held() {
+			return this.heldSeat > 0;
+		}
+
 	}
 
 	/** A seat as read before a hold attempt. */

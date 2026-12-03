@@ -27,6 +27,14 @@ import org.jspecify.annotations.Nullable;
  * admission gets the next sequence number, written to {@code buyers.admission_seq}, so the
  * end-of-show check can recompute, in SQL, whether anyone was admitted out of order.
  *
+ * <p>The tokens are a due time, kept exactly: in units of 1/{@code gateRatePerSec} ms, a token comes
+ * due every 1,000 units. An admission within a millisecond of its token's due time moves the next one
+ * on from that due time, so admissions at whole milliseconds keep the rate (84, 83 and 83 ms apart at
+ * 12 a second); a later one, after the gate waited for seats or for the choosing cap, moves it on from
+ * the admission itself. So no second of show time holds more than {@code gateRatePerSec} admissions.
+ * (Changed after M4's second review: a bucket that held one token plus a millisecond's worth, full
+ * after any wait, let 13 in within 999 ms.)
+ *
  * <p>The queue runs on show time only: a fast-forward changes how fast show time passes, not the
  * order, the places or the show times of the admissions. Not thread-safe: the show's conductor owns
  * it, under the show's lock.
@@ -49,14 +57,14 @@ public final class ShowQueue<B> {
 	public record Admission<B>(B buyer, int place, int sequence, long atMs) {
 	}
 
+	/** What a token costs, in units of 1/{@code gateRatePerSec} ms: a token is due every 1,000 units. */
+	private static final long TOKEN = 1_000;
+
 	private final long doorsOpenAtMs;
 
-	private final double gateRatePerSec;
+	private final int gateRatePerSec;
 
 	private final int choosingCap;
-
-	/** One token, plus one millisecond's worth, so that admissions spaced by whole milliseconds keep the rate. */
-	private final double tokenCapacity;
 
 	private final List<B> waitingRoom = new ArrayList<>();
 
@@ -74,9 +82,8 @@ public final class ShowQueue<B> {
 
 	private int lastAdmission;
 
-	private double tokens;
-
-	private long tokensAtMs;
+	/** When the gate's next token is due, in units of 1/{@code gateRatePerSec} ms (show time). */
+	private long tokenDue;
 
 	public ShowQueue(long doorsOpenAtMs, int gateRatePerSec, int choosingCap, long estimateWindowMs,
 			long estimateMinHistoryMs) {
@@ -86,7 +93,6 @@ public final class ShowQueue<B> {
 		this.doorsOpenAtMs = doorsOpenAtMs;
 		this.gateRatePerSec = gateRatePerSec;
 		this.choosingCap = choosingCap;
-		this.tokenCapacity = 1 + gateRatePerSec / 1000.0;
 		this.estimator = new WaitEstimator(doorsOpenAtMs, gateRatePerSec, estimateWindowMs, estimateMinHistoryMs);
 	}
 
@@ -133,8 +139,8 @@ public final class ShowQueue<B> {
 			throw new IllegalStateException("The doors are already open");
 		}
 		this.doorsOpen = true;
-		this.tokens = 1;
-		this.tokensAtMs = this.doorsOpenAtMs;
+		// The first token is due as the doors open.
+		this.tokenDue = units(this.doorsOpenAtMs);
 		List<B> shuffled = new ArrayList<>(this.waitingRoom);
 		this.waitingRoom.clear();
 		shuffle(shuffled, random);
@@ -207,8 +213,8 @@ public final class ShowQueue<B> {
 		if (!this.doorsOpen || this.queue.isEmpty()) {
 			return null;
 		}
-		refill(nowMs);
-		if (this.tokens < 1 || choosing >= this.choosingCap) {
+		long now = units(nowMs);
+		if (now < this.tokenDue || choosing >= this.choosingCap) {
 			return null;
 		}
 		if (freeSeats.getAsInt() <= choosing) {
@@ -217,7 +223,9 @@ public final class ShowQueue<B> {
 		Iterator<Map.Entry<B, Integer>> head = this.queue.entrySet().iterator();
 		Map.Entry<B, Integer> first = head.next();
 		head.remove();
-		this.tokens -= 1;
+		// Under a millisecond late: the rounding of a look at whole milliseconds, carried. Later: the
+		// gate waited, and the next token is a whole token after this admission.
+		this.tokenDue = ((now - this.tokenDue < this.gateRatePerSec) ? this.tokenDue : now) + TOKEN;
 		this.lastAdmission++;
 		this.estimator.admitted(nowMs);
 		return new Admission<>(first.getKey(), first.getValue(), this.lastAdmission, nowMs);
@@ -228,11 +236,10 @@ public final class ShowQueue<B> {
 	 * again by.
 	 */
 	public long nextTokenAtMs(long nowMs) {
-		refill(nowMs);
-		if (this.tokens >= 1) {
+		if (units(nowMs) >= this.tokenDue) {
 			return nowMs;
 		}
-		return nowMs + (long) Math.ceil((1 - this.tokens) * 1000 / this.gateRatePerSec);
+		return Math.ceilDiv(this.tokenDue, this.gateRatePerSec);
 	}
 
 	/** The estimate for a buyer with {@code ahead} buyers ahead of them, now. */
@@ -259,11 +266,9 @@ public final class ShowQueue<B> {
 		return new Placed<>(buyer, this.lastPlace);
 	}
 
-	private void refill(long nowMs) {
-		if (nowMs > this.tokensAtMs) {
-			this.tokens = Math.min(this.tokenCapacity, this.tokens + (nowMs - this.tokensAtMs) * this.gateRatePerSec / 1000);
-			this.tokensAtMs = nowMs;
-		}
+	/** A show time in units of 1/{@code gateRatePerSec} ms, the tokens' units. */
+	private long units(long showMs) {
+		return showMs * this.gateRatePerSec;
 	}
 
 }

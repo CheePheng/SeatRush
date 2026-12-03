@@ -16,7 +16,11 @@ public sealed interface HoldOutcome {
 			implements HoldOutcome {
 	}
 
-	/** The buyer already holds a seat, and holds one at a time. */
+	/**
+	 * The buyer already holds a seat, and holds one at a time; or has a ticket, and holds none then
+	 * (since M4's second review: a buyer whose held seat a callback or the reconciler had sold was
+	 * given a second seat).
+	 */
 	record AlreadyHolding() implements HoldOutcome {
 	}
 

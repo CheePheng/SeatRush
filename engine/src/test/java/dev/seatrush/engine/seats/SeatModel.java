@@ -90,18 +90,17 @@ final class SeatModel {
 				free(seat, now);
 			}
 		}
+		// One seat at a time, and none once the buyer has a ticket (since M4's second review): nothing
+		// changes, and the attempt is not counted.
+		if (holdsASeat(buyerId) || hasTicket(buyerId)) {
+			return new HoldOutcome.AlreadyHolding();
+		}
 		Seat target = this.seats[seatId];
 		long heldUntil = now + this.settings.holdMs();
 		int extensionsLeft = this.settings.maxExtensions();
 		if (freeAt(target, now)) {
-			if (holdsASeat(buyerId)) {
-				return new HoldOutcome.AlreadyHolding();
-			}
 			take(target, buyerId, holdId, now);
 			return new HoldOutcome.Held(holdId, seatId, heldUntil, extensionsLeft, false);
-		}
-		if (holdsASeat(buyerId)) {
-			return new HoldOutcome.AlreadyHolding();
 		}
 		this.triedTakenSeats++;
 		LostAttempt lost = new LostAttempt(false, target.status, target.heldBy);

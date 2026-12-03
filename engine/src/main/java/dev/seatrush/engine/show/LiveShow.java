@@ -247,6 +247,12 @@ public final class LiveShow implements Bot.Stage {
 
 	private final Set<Buyer> holding = new HashSet<>();
 
+	/**
+	 * The visitor's releases running now. The gate counts each as a buyer choosing: the seat a release
+	 * frees can be in the counts before its buyer is back to choosing. Guarded by the lock.
+	 */
+	private int releasing;
+
 	private final SplittableRandom shuffleRandom;
 
 	/** Fast-forwards, in show time: {start, end}; end is Long.MAX_VALUE while one runs. */
@@ -278,6 +284,13 @@ public final class LiveShow implements Bot.Stage {
 	private long visitorPaymentAtMs = NEVER;
 
 	private @Nullable BotsStop botsStop;
+
+	/**
+	 * Every seat is sold, as the conductor read the counts: at the sell-out, or after the bots stopped at
+	 * 3:00 (a payment still running then can sell the last seats). A sold seat stays sold, so it stays
+	 * true. Guarded by the lock.
+	 */
+	private boolean allSold;
 
 	private @Nullable String endReason;
 
@@ -503,7 +516,7 @@ public final class LiveShow implements Bot.Stage {
 	}
 
 	public ExtendOutcome extendHold(UUID holdId) {
-		begin(this.visitor);
+		begin(this.visitor, false);
 		ExtendOutcome outcome = null;
 		try {
 			outcome = this.services.seats().extend(this.seats, this.visitor.id, holdId);
@@ -516,6 +529,7 @@ public final class LiveShow implements Bot.Stage {
 				if (outcome instanceof ExtendOutcome.Extended extended && holdId.equals(this.visitor.holdId)) {
 					this.visitor.heldUntilMs = extended.heldUntilMs();
 				}
+				applyStop(this.visitor);
 			}
 			finally {
 				this.lock.unlock();
@@ -523,9 +537,12 @@ public final class LiveShow implements Bot.Stage {
 		}
 	}
 
-	/** The visitor lets their seat go ("Pick a different seat"), and chooses again with a new turn. */
+	/**
+	 * The visitor lets their seat go ("Pick a different seat"), and chooses again with a new turn. While
+	 * it runs, the gate counts the visitor as choosing ({@link #releasing}).
+	 */
 	public ReleaseOutcome release(UUID holdId) {
-		begin(this.visitor);
+		begin(this.visitor, true);
 		ReleaseOutcome outcome = null;
 		try {
 			outcome = this.services.seats().release(this.seats, this.visitor.id, holdId);
@@ -535,11 +552,13 @@ public final class LiveShow implements Bot.Stage {
 			this.lock.lock();
 			try {
 				this.visitor.busy--;
+				this.releasing--;
 				if (outcome instanceof ReleaseOutcome.Released && holdId.equals(this.visitor.holdId)
 						&& (this.visitor.phase == Phase.HELD || this.visitor.phase == Phase.PAYING)) {
 					this.holding.remove(this.visitor);
-					toTurn(this.visitor, this.clock.nowMs());
+					backToChoosing(this.visitor, this.clock.nowMs());
 				}
+				applyStop(this.visitor);
 			}
 			finally {
 				this.lock.unlock();
@@ -638,7 +657,9 @@ public final class LiveShow implements Bot.Stage {
 				throw new ShowActionRefused("show_ended", "The show has stopped its bots");
 			}
 			// Choosing with time left; or holding already, which the seat service answers (already_holding),
-			// unless that hold has run out, which a new hold first frees (6.3).
+			// unless that hold has run out, which a new hold first frees (6.3). A hold a callback or the
+			// reconciler has sold, which the show learns of at its next look, is a ticket, and the seat
+			// service answers already_holding for that too.
 			boolean choosing = buyer.phase == Phase.TURN && this.clock.nowMs() < buyer.turnEndsAtMs;
 			if (!choosing && buyer.phase != Phase.HELD && buyer.phase != Phase.PAYING) {
 				throw new ShowActionRefused("not_your_turn", buyer + " is not choosing a seat");
@@ -668,10 +689,8 @@ public final class LiveShow implements Bot.Stage {
 					buyer.heldUntilMs = held.heldUntilMs();
 					buyer.paymentId = null;
 				}
-				else if (outcome instanceof HoldOutcome.SoldOut && buyer.phase == Phase.TURN
-						&& this.botsStop == BotsStop.SOLD_OUT) {
-					done(buyer, BuyerOutcome.SOLD_OUT);
-				}
+				// A buyer the bots' stop passed over while this hold ran, left without a seat by it.
+				applyStop(buyer);
 			}
 			finally {
 				this.lock.unlock();
@@ -709,6 +728,7 @@ public final class LiveShow implements Bot.Stage {
 				if (answer != null) {
 					afterPayment(buyer, holdId, answer.status(), body);
 				}
+				applyStop(buyer);
 			}
 			finally {
 				this.lock.unlock();
@@ -737,7 +757,7 @@ public final class LiveShow implements Bot.Stage {
 			// Back to choosing with a new turn (6.3); a bot leaves instead.
 			this.holding.remove(buyer);
 			if (buyer.kind == BuyerKind.VISITOR) {
-				toTurn(buyer, this.clock.nowMs());
+				backToChoosing(buyer, this.clock.nowMs());
 			}
 			else {
 				done(buyer, BuyerOutcome.HOLD_LOST);
@@ -781,12 +801,18 @@ public final class LiveShow implements Bot.Stage {
 		}
 	}
 
-	/** Marks an action of the visitor's as started; refused once the show ends. */
-	private void begin(Buyer buyer) {
+	/**
+	 * Marks an action of the visitor's as started; refused once the show ends.
+	 * @param release whether it is a release, which the gate counts as a buyer choosing while it runs
+	 */
+	private void begin(Buyer buyer, boolean release) {
 		this.lock.lock();
 		try {
 			refuseIfEnding();
 			buyer.busy++;
+			if (release) {
+				this.releasing++;
+			}
 		}
 		finally {
 			this.lock.unlock();
@@ -891,10 +917,14 @@ public final class LiveShow implements Bot.Stage {
 		checkVisitorHold(now);
 
 		boolean gateMayAdmit;
+		// Counted before the seats are read: a hold that commits after the read, whose seat the counts
+		// still have free, still has its buyer counted as choosing (admit).
+		int choosingBeforeRead;
 		this.lock.lock();
 		try {
+			choosingBeforeRead = gateChoosing();
 			gateMayAdmit = this.queue.waiting() > 0 && this.queue.nextTokenAtMs(now) <= now
-					&& this.choosing.size() < this.settings.queue().choosingCap();
+					&& choosingBeforeRead < this.settings.queue().choosingCap();
 		}
 		finally {
 			this.lock.unlock();
@@ -903,15 +933,15 @@ public final class LiveShow implements Bot.Stage {
 			this.counts = this.services.seats().counts(this.seats, now);
 			this.countsAtMs = now;
 		}
-		if (!this.botsStopped && this.counts.soldOut()) {
-			stopBots(BotsStop.SOLD_OUT, now);
+		if (this.counts.soldOut()) {
+			soldOut(now);
 		}
 		if (!this.botsStopped && this.wall.nanos() - this.doorsOpenWallNanos >= TimeUnit.MILLISECONDS
 			.toNanos(this.settings.bots().stopAfterWallMs())) {
 			stopBots(BotsStop.TIME_CAP, now);
 		}
 		if (gateMayAdmit) {
-			admit(now);
+			admit(now, choosingBeforeRead);
 		}
 		if (now - this.snapshotAtMs >= this.settings.bots().snapshotEveryMs()) {
 			this.snapshot = this.services.seats().freeSeats(this.seats, now);
@@ -953,7 +983,7 @@ public final class LiveShow implements Bot.Stage {
 			if (!this.botsStopped && this.nextArrival < this.arrivals.size()) {
 				next = Math.min(next, this.arrivals.get(this.nextArrival).arrivalAtMs);
 			}
-			if (this.queue.waiting() > 0 && this.choosing.size() < this.settings.queue().choosingCap()) {
+			if (this.queue.waiting() > 0 && gateChoosing() < this.settings.queue().choosingCap()) {
 				long token = this.queue.nextTokenAtMs(now);
 				if (token > now) {
 					next = Math.min(next, token);
@@ -966,13 +996,22 @@ public final class LiveShow implements Bot.Stage {
 		return Math.max(next, now + 1);
 	}
 
-	/** The gate (6.2): admits the head of the queue if a token, the choosing cap and the free seats allow. */
-	private void admit(long now) {
+	/**
+	 * The gate (6.2): admits the head of the queue if a token, the choosing cap and the free seats allow.
+	 * The free seats come from the counts this look read, and they are compared with the buyers choosing
+	 * as they were just before that read, or now if more have come back to choosing since. Compared with
+	 * the buyers choosing now only, a hold that committed after the read (its buyer no longer choosing,
+	 * its seat still free in the counts) let in a buyer for whom no seat was free (changed after M4's
+	 * second review, whose {@code ReviewGateFreeSeatsTests} shows it).
+	 * @param choosingBeforeRead {@link #gateChoosing()} just before the counts were read
+	 */
+	private void admit(long now, int choosingBeforeRead) {
 		ShowQueue.Admission<Buyer> admission;
 		SeatCounts seen = this.counts;
 		this.lock.lock();
 		try {
-			admission = this.queue.admit(now, this.choosing.size(), seen::free);
+			int choosingNow = Math.max(choosingBeforeRead, gateChoosing());
+			admission = this.queue.admit(now, choosingNow, seen::free);
 			if (admission == null) {
 				return;
 			}
@@ -1070,7 +1109,7 @@ public final class LiveShow implements Bot.Stage {
 			}
 			else if (timeUp && (standing == HoldStanding.HELD || standing == HoldStanding.GONE)) {
 				this.holding.remove(buyer);
-				toTurn(buyer, now);
+				backToChoosing(buyer, now);
 			}
 		}
 		finally {
@@ -1088,6 +1127,9 @@ public final class LiveShow implements Bot.Stage {
 			}
 			this.botsStopped = true;
 			this.botsStop = why;
+			if (why == BotsStop.SOLD_OUT) {
+				this.allSold = true;
+			}
 			this.saleEndWallNanos = this.wall.nanos();
 			this.saleEndShowMs = now;
 			this.admittedBeforeStop = this.queue.admitted();
@@ -1101,10 +1143,9 @@ public final class LiveShow implements Bot.Stage {
 			for (Buyer buyer : leaving) {
 				done(buyer, outcome);
 			}
+			// A buyer whose request is running is passed over; the stop applies once it has ended.
 			for (Buyer buyer : List.copyOf(this.choosing)) {
-				if (buyer.busy == 0 && (buyer.kind == BuyerKind.BOT || why == BotsStop.SOLD_OUT)) {
-					done(buyer, outcome);
-				}
+				applyStop(buyer);
 			}
 		}
 		finally {
@@ -1117,6 +1158,46 @@ public final class LiveShow implements Bot.Stage {
 		// The visitor done in the queue at a sell-out ends their fast-forward.
 		recordSpeed();
 		logger.info("Show {}: the bots stopped ({}) at {} ms of show time", this.id, why.endReason, now);
+	}
+
+	/**
+	 * Every seat is sold, as the counts say. Before the bots have stopped, they stop now (sold out).
+	 * After they stopped at 3:00, only the visitor can still be queued or choosing, and no seat will be
+	 * free for them again: they are done ({@code sold_out}), as at a sell-out. Added after M4's second
+	 * review: a bot's payment still running at the 3:00 stop could sell the last seats, and a visitor
+	 * still in the queue then waited, the gate never admitting them, until the show's 30-minute ceiling.
+	 */
+	private void soldOut(long now) {
+		if (!this.botsStopped) {
+			stopBots(BotsStop.SOLD_OUT, now);
+			return;
+		}
+		boolean left = false;
+		this.lock.lock();
+		try {
+			// botsStop, not botsStopped: an engine that stops sets the flag alone (abandon).
+			if (this.allSold || this.botsStop == null) {
+				return;
+			}
+			this.allSold = true;
+			if (this.visitor.phase == Phase.QUEUE) {
+				this.queue.leave((buyer) -> buyer == this.visitor);
+				done(this.visitor, BuyerOutcome.SOLD_OUT);
+				left = true;
+			}
+			for (Buyer buyer : List.copyOf(this.choosing)) {
+				applyStop(buyer);
+			}
+		}
+		finally {
+			this.lock.unlock();
+		}
+		if (left) {
+			this.visitor.admitted.complete(false);
+		}
+		// The visitor done in the queue ends their fast-forward.
+		recordSpeed();
+		logger.info("Show {}: every seat sold at {} ms of show time, after the bots stopped", this.id, now);
 	}
 
 	// The end (6.1, 6.6).
@@ -1252,6 +1333,38 @@ public final class LiveShow implements Bot.Stage {
 	}
 
 	// Steps, called with the lock held.
+
+	/** The buyers choosing, as the gate counts them: a release running counts as one (see {@link #releasing}). */
+	private int gateChoosing() {
+		return this.choosing.size() + this.releasing;
+	}
+
+	/**
+	 * The buyer chooses again, with a new turn (6.3): their hold ran out, or was released, or a pay
+	 * request found it gone. Once every seat is sold, the visitor is done ({@code sold_out}) instead
+	 * ({@link #applyStop}).
+	 */
+	private void backToChoosing(Buyer buyer, long now) {
+		toTurn(buyer, now);
+		applyStop(buyer);
+	}
+
+	/**
+	 * The bots' stop, for a buyer choosing with nothing of theirs running: a bot leaves ({@code stopped},
+	 * or {@code sold_out} once every seat is sold), and so does the visitor once every seat is sold
+	 * ({@code sold_out}); after the 3:00 stop, with seats left, the visitor stays and goes on choosing.
+	 * {@link #stopBots} passes over a buyer whose request is running, and each request ends with this, as
+	 * does every way back to choosing. (Added after M4's second review: a bot whose hold failed just
+	 * after the 3:00 stop stayed choosing after its thread had ended, and the gate counted it until its
+	 * turn ran out; a visitor whose pay request answered {@code hold_expired} after the sell-out got a
+	 * new turn in a sold-out hall, which kept the show open.)
+	 */
+	private void applyStop(Buyer buyer) {
+		if (this.botsStop != null && buyer.busy == 0 && buyer.phase == Phase.TURN
+				&& (buyer.kind == BuyerKind.BOT || this.allSold)) {
+			done(buyer, this.allSold ? BuyerOutcome.SOLD_OUT : BuyerOutcome.STOPPED);
+		}
+	}
 
 	private void toTurn(Buyer buyer, long now) {
 		buyer.phase = Phase.TURN;
