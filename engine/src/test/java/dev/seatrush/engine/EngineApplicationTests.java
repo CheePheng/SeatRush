@@ -37,14 +37,19 @@ class EngineApplicationTests {
 	}
 
 	@Test
-	void flywayAppliedTheBaseline() {
+	void flywayAppliedEveryMigrationInOrder() {
 		List<String> applied = this.jdbc.sql("""
 				SELECT version FROM flyway_schema_history
 				WHERE success AND version IS NOT NULL
 				ORDER BY installed_rank""").query(String.class).list();
-		assertThat(applied).containsExactly("1");
+		assertThat(applied).containsExactly("1", "2");
 		String note = this.jdbc.sql("SELECT note FROM schema_baseline WHERE id = 1").query(String.class).single();
 		assertThat(note).isEqualTo("Seat Rush engine schema");
+		List<String> tables = this.jdbc.sql("""
+				SELECT table_name FROM information_schema.tables
+				WHERE table_schema = 'public' AND table_name IN ('shows', 'buyers', 'seats', 'tickets')
+				ORDER BY table_name""").query(String.class).list();
+		assertThat(tables).containsExactly("buyers", "seats", "shows", "tickets");
 	}
 
 }

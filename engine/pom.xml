@@ -85,10 +85,12 @@
 			<artifactId>flyway-database-postgresql</artifactId>
 		</dependency>
 
+		<!-- Compile scope, not runtime: the sale step reads which unique constraint refused a ticket
+		     from the driver's PSQLException (ServerErrorMessage.getConstraint()), since that name,
+		     not the localized message text, decides what happened (ARCHITECTURE.md 6.4). -->
 		<dependency>
 			<groupId>org.postgresql</groupId>
 			<artifactId>postgresql</artifactId>
-			<scope>runtime</scope>
 		</dependency>
 		<dependency>
 			<groupId>org.springframework.boot</groupId>
@@ -179,6 +181,10 @@
 						<seatrush.test.pg.dir>${seatrush.test.pg.dir}</seatrush.test.pg.dir>
 						<!-- For tests that check paths against it, or write scratch files under it. -->
 						<seatrush.build.dir>${project.build.directory}</seatrush.build.dir>
+						<!-- For the statement check (ShowFilterCheckTests), which reads the engine's
+						     own sources and finds every SQL statement that uses :now. -->
+						<seatrush.main.sources>${project.build.sourceDirectory}</seatrush.main.sources>
+						<seatrush.main.resources>${project.basedir}/src/main/resources</seatrush.main.resources>
 					</systemPropertyVariables>
 				</configuration>
 			</plugin>

@@ -1,7 +1,7 @@
 # TASKS
 
-Last updated: 2026-12-03 (M1 built, reviewed twice and fixed; one check waits for port 8080; M2
-next).
+Last updated: 2026-12-03 (M2 built and checked; M1's check on port 8080 still waits for the port;
+M3 next).
 
 ## Status
 
@@ -35,8 +35,132 @@ next).
   `env.ps1` (now `.mvn/maven.config`, read by every Maven run). Port 8080 is still taken here, so
   that check still cannot run as written; the native test job's database is recorded for M7. All
   of M1's "Done when" checks were run again (Verified). Next: M2.
+- 2026-12-03: M2 built and checked on this machine: migration V2 (`shows`, `buyers`, `seats`,
+  `tickets`), the show clock (and a wall clock moved by hand, for tests), `SeatService` (hold, the
+  next-best fallback, extend, release, sweep, and the sale step that `settle()` will call in M3), a
+  per-show sweeper that catches its own exceptions, the race and taken-seat classification, the
+  seat part of the end-of-show check, and the test-only broken booking path. Every "Done when" item
+  passed (Verified in M2). Three findings changed the design, each with its reason in
+  `ARCHITECTURE.md` (6.3, 6.5, Section 7): a hold frees the buyer's own expired hold in a
+  transaction of its own (inside the hold's transaction it can deadlock, and a test reproduces
+  that); a failed attempt is classified from the seat as it read it just before its update (the
+  newest commit time, as designed, would count attempts as races that were not); and the tickets
+  table's key is the seat, not the short code. Three deliberately broken copies of the code (one
+  line each) all failed the tests; in two of them, a seat CHECK constraint added in V2 refused the
+  broken writes first. Next: M3.
 
-### Verified
+### Verified in M2
+
+All from runs on 2026-12-03 (times in +08:00) on this Windows 11 machine, from Windows PowerShell
+5.1 after `. .\scripts\env.ps1`, on the code as committed unless it says otherwise. They describe
+this machine, not production.
+
+- `.\mvnw.cmd -B clean verify`, started 21:09:08: BUILD SUCCESS, 91 tests, 0 failures (M1's 23,
+  with the Flyway test now expecting V1 and V2, and 68 new). Maven's "Total time: 31.879 s", 33.35 s
+  wall clock (`Measure-Command`), finished 21:09:42; inside it, zonky's initdb took 4.199 s and the
+  server start 0.469 s. No "terminating connection" line, and no `postgres` process left. (A run at
+  21:00:11, before the last changes listed under "Found in M2", had 90 tests and "Total time:
+  31.691 s".)
+- Concurrency (`SeatConcurrencyTests`, in that run; 5,000 buyers on virtual threads, 100 seats,
+  holds of 200 ms of show time on the system clock, the sweeper every 50 ms). Each seed printed:
+
+  | Seed | races | triedTakenSeats | secondTicketsRefused | seatLedgerMismatches | seatsWithTwoTickets | sold | holds | sales finding the hold gone | sales after the hold's end | seats freed by sweeps (sweeps) | wall ms |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | 1 | 4941 | 4728 | 0 | 0 | 0 | 99 | 315 | 137 | 123 | 16 (22) | 1908 |
+  | 2 | 5156 | 4540 | 0 | 0 | 0 | 100 | 274 | 108 | 101 | 0 (13) | 1357 |
+  | 3 | 4939 | 4803 | 0 | 0 | 0 | 98 | 221 | 79 | 66 | 15 (17) | 1432 |
+  | 4 | 4839 | 4762 | 0 | 0 | 0 | 100 | 255 | 93 | 81 | 11 (17) | 1456 |
+  | 5 | 4593 | 5137 | 0 | 0 | 0 | 100 | 250 | 82 | 74 | 4 (16) | 1502 |
+
+  For each seed the test also checked: every sale the engine reported is a ticket and there is no
+  other; no buyer has two tickets; replaying the show's stream gives every seat's final state; no
+  sweep failed. While the crowd was being designed (20:55), a version that spread the buyers'
+  arrivals over a second counted 18 to 224 races a seed (and 0 to 3 seats freed by sweeps); the
+  final one lets everyone loose at once and has buyers pause before trying again.
+- Two shows (`TwoShowsTests`, in that run): one show at normal speed and one fast-forwarded 8
+  times, on one clock moved by hand, both holding seats 1 and 2. After 20 s of wall time (20 s and
+  160 s of show time), the fast show's sweeper had freed its two holds and its stream had the two
+  frees; the normal show's seats were still held and its stream had none. After 100 s more, the
+  normal show's sweeper freed its own two (at 120 s of its time) into its own stream only. The sweep
+  statement without its show filter, run once in a transaction rolled back, would have freed the
+  normal show's 2 holds, so the setup would catch it.
+- Statement check (`ShowFilterCheckTests`, in that run): it found 6 statements that use `:now` in
+  `engine/src/main` (all in `SeatService`: freeing the buyer's own expired hold, the hold, the
+  next-best fallback, the best free seat, the extension, the sweep) and no violation. A planted
+  Java file whose sweep lacks the filter failed it at `Planted.java:5`; the other planted cases
+  (a subquery without its filter, the filter on another parameter or outside the `WHERE`, literals
+  joined by `+`, `:now` inside comments or quotes, an `INSERT` using `:now`, a `.sql` file) gave the
+  expected results.
+- Checker must fail (`CheckerMustFailTests`, in that run): two buyers holding and paying for one
+  seat on the broken path: `sold=2 secondTicketsRefused=0 seatLedgerMismatches=1
+  seatsWithTwoTickets=1`. The concurrency test's crowd of seed 1 on the broken path: `sold=4161`
+  (for 100 seats), `seatLedgerMismatches=4064`, `seatsWithTwoTickets=100`. The same two-buyer
+  steps on the engine's path: one ticket, a clean check. The schema copy lacks
+  `tickets_one_per_seat` and `seats_fields_match_status` and nothing else (a test compares it with
+  `public`).
+- Model (`SeatModelTests`, in that run): master seed `-7983386038576522067`, 1,000 sequences of 30
+  steps, 30,000 steps, every one matching the model. One sequence rerun, 21:09:54:
+  `.\mvnw.cmd -B -o -pl engine test "-Dtest=SeatModelTests" "-Dseatrush.seed=-6304027253085244745"`
+  (the first sequence of that master seed, worked out with `jshell`) printed its 30 steps and
+  passed. A failing seed reproduces its failure: on the broken hold copy below, made before the
+  last changes, `-Dseatrush.seed=-4546764910051725061` failed again at the same step (step 7,
+  21:01:27).
+- `SeatServiceTests` (24, in that run), among them: a ticket planted on a free seat makes the real
+  sale fail on `tickets_one_per_seat`, roll back (the seat stays held) and count
+  `secondTicketsRefused` 1, which the check reports; a race decided by PostgreSQL's row lock (the
+  test waits until `pg_stat_activity` shows the update waiting for a lock) and a race by start
+  time; the deadlock of freeing inside the hold's transaction (exactly one of the two holds failed,
+  with SQLSTATE `40P01`) and both holds succeeding through the service.
+- Mutation runs, 21:07:35 to 21:08:47: copies of `engine/` in the scratchpad, each with one line of
+  `SeatService` changed, tested with `-o -f <copy>\pom.xml` from the repository root and the same
+  embedded PostgreSQL folder. (A first round at 20:58 to 20:59, on the code before the last
+  changes, failed the same tests, with 22,773 and 622 CHECK refusals.)
+  1. The sweep without `show_id = :showId`: `TwoShowsTests` failed (the normal show's held seats
+     were freed) and the statement check failed.
+  2. The hold without its state check: `SeatConcurrencyTests` failed for all 5 seeds ("A buyer's
+     thread failed", caused each time by `seats_fields_match_status`; PostgreSQL logged 22,172 such
+     refusals), `SeatModelTests` failed (sequence seed `-6056648053820736785`, step 9: the engine
+     answered `Held` where the model answered `AlreadyHolding`), and 7 `SeatServiceTests` failed.
+  3. The sale without `hold_id = :holdId`: `SeatConcurrencyTests` failed for all 5 seeds (the same
+     CHECK, 684 refusals), `SeatModelTests` failed, and 1 `SeatServiceTests` failed.
+
+  In copies 2 and 3 no crowd sale reached layer 2: the one `tickets_one_per_seat` refusal in each
+  log is `SeatServiceTests`' own planted ticket.
+
+### Found in M2, for later sessions
+
+- Changed after the 21:00 run, before the recorded one: the ticket insert's show time is
+  `:issuedAtMs`, not `:now`, and the statement check lost its exception for `INSERT ... VALUES`, so
+  "every statement that uses `:now` filters on `show_id`" holds without one; the deadlock test was
+  added; the sweeper sets its last sweep's time before its count (a test reading both could see
+  the old time); messages and comments.
+- PostgreSQL logs each statement it refuses (unique violations, the CHECK, the deadlock test's
+  `40P01`) as an `ERROR:` line, which zonky passes on at INFO. In a green run they are the tests at
+  work.
+- Surefire passes `-D` properties from the Maven command line to the forked test JVM
+  (`-Dseatrush.seed` reached it). Quote them in Windows PowerShell.
+- `RETURNING` gives rows in scan order, which is not fixed, so the sweep sorts the seats it freed.
+- In the mutation runs, the seat CHECK constraint (`seats_fields_match_status`) refused writes that
+  the design leaves to the conditional updates and to layer 2 (6.5). It does not stop a hold that
+  overwrites another buyer's live hold; only the hold's state check does.
+- For M3: `settle()` calls `SeatService.sell` inside its own transaction and catches
+  `TicketRefusedException` outside it (the transaction has rolled back); its reason names the
+  constraint, and `sell` has already counted `secondTicketsRefused`. `tickets.payment_id` has no
+  foreign key yet. A release must also be refused while its hold has a payment in progress (6.3).
+- For M4: `SeatSettings.STANDARD` (2:00 holds, 10 extensions, a sweep every second) and
+  `Hall.STANDARD` (18 rows of 24) are constants until `shared/show-settings.json`; `buyers.outcome`
+  has no `CHECK` yet. Bot counters can use `LostAttempt` (the seat's status and holder as the
+  attempt read them). Each show's sweeper must be closed when the show ends and when the engine
+  stops (the tests close theirs). Releasing a show's open holds at its end is a many-row update like
+  the sweep: stop the sweeper first, so two such updates never lock the same seats in different
+  orders.
+- For M5: the outcome types map to Section 5's codes; `HoldExpired` from extend or release also
+  covers a hold that is not the buyer's; `SoldOut` means no seat is free now (held seats may come
+  back); an unknown seat throws `IllegalArgumentException` (`invalid_request`). The suggested seat
+  is `SeatService.bestFreeSeat`.
+- In the agent's Git Bash, `python3` waits on the Microsoft Store stub; use other tools.
+
+### Verified (M1)
 
 All of M1's results come from runs on 2026-12-03 (times in +08:00) on this Windows 11 machine,
 from Windows PowerShell 5.1 after `. .\scripts\env.ps1`. They describe this machine, not
@@ -421,6 +545,8 @@ Done when:
 - `git check-ignore .tools engine/target` prints both.
 
 ### M2. Seats, holds and tickets: "never sold twice"
+
+Built and checked 2026-12-03 (Status, "Verified in M2").
 
 Do: migration V2 (`shows`, `buyers` with `admission_seq`, `seats` with `best_rank` and the partial
 unique index, `tickets`); `ShowClock` with a manual clock for tests; `SeatService` (hold, hold with

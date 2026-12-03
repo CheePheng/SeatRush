@@ -456,7 +456,14 @@ UPDATE seats
 
 - Every statement that compares a `*_ms` column with `:now` also filters on
   `show_id = :showId`, because each show has its own clock (D10). A unit test finds every SQL
-  statement that uses `:now` and fails if one lacks the filter.
+  statement that uses `:now` and fails if one lacks the filter. Built in M2
+  (`ShowFilterCheckTests`): it reads the engine's sources (every Java string literal and text
+  block outside comments, literals joined by `+` taken as one, and each statement of the `.sql`
+  files) and checks each statement scope by scope: a subquery that uses `:now` needs its own
+  `show_id = :showId` after its `WHERE`, and so does the statement around it. There is no
+  exception, so a statement that only stores a show time names it otherwise: the ticket insert
+  uses `:issuedAtMs`. It reads text, not the logic of the `WHERE`; the two-show test checks the
+  behaviour.
 - An expired hold can be taken at once through that `WHERE`, even before the sweeper runs. Each
   show runs its own sweeper every second of its own show time:
 
@@ -469,11 +476,27 @@ RETURNING seat_id;
 
   It emits the changes into its own show's stream only, and catches and logs its own exceptions,
   so a failed sweep is simply repeated a second later. Expiry never depends on the sweeper: the
-  hold statement takes expired holds, and the gate counts them as free.
+  hold statement takes expired holds, and the gate counts them as free. (M2: the first sweep comes
+  one second after the sweeper starts; a jump in show time gives one sweep at the new time, not
+  one for each second missed; the seats a sweep frees go into the stream in seat order, since
+  `RETURNING` follows the scan.)
+- Every seat change goes into its show's stream from a `beforeCommit` callback of the transaction
+  that made it: after its statements, while it still holds the seat's row lock. Another change to
+  the same seat waits for that lock, so for each seat the stream's order is the order of the
+  commits, and a change that rolls back never reaches the stream. (Added in M2. A commit that fails
+  after that point, because the connection or the database failed, would leave a change in the
+  stream that did not happen.) The concurrency test replays each show's stream and finds every
+  seat's final state.
 - A partial unique index allows one held seat per buyer: `UNIQUE (show_id, held_by) WHERE status
-  = 'HELD'`. The hold transaction first frees that buyer's own expired hold (same show filter).
+  = 'HELD'`. A hold first frees that buyer's own expired hold (same show filter), in a short
+  transaction of its own that commits before the hold. Changed in M2 (the design said the hold's
+  transaction): there, two buyers each going for the other's seat once both their holds had run
+  out would each keep the lock on the seat it freed while its hold waited for the other's lock, a
+  deadlock that PostgreSQL ends by aborting one of them. `SeatServiceTests` reproduces it (SQLSTATE
+  `40P01`). Freed first, a hold waits for at most one row lock and keeps none while it waits.
 - Holds and turns last 2:00 of show time. `extend` adds 2:00, up to 10 times (D19). Bots never
-  extend.
+  extend. (M2: an extension adds 2:00 to the hold's end, only while the hold has time left; a hold
+  past its end answers `hold_expired`.)
 - Release is refused while that hold has a payment `PENDING` or `UNKNOWN`.
 - A buyer whose hold ran out goes back to choosing with a new 2:00 turn. A buyer whose turn ran out
   leaves the queue.
@@ -497,12 +520,22 @@ RETURNING seat_id;
 
   A seat picked on the map is held exactly as picked, with no fallback. Bots don't use the
   fallback; they pick from their snapshot (6.5).
-- When a hold attempt fails, the engine classifies it. It keeps, per seat in memory, the time the
-  current hold or sale committed. A failed attempt that started before that time is a `race` (two
-  buyers went for the seat at the same moment); one that started after is a try at a seat someone
-  already had (`triedTakenSeats`). A commit and its timestamp are a few microseconds apart, so
-  `races` is a lower bound. The same read feeds `botAttemptsOnHeldSeats` and
-  `botAttemptsOnYourSeat`.
+- When a hold attempt fails, the engine classifies it. A `race` is a failed attempt whose seat was
+  taken after the attempt started (two buyers went for the seat at the same moment); any other
+  failed attempt is a try at a seat someone already had (`triedTakenSeats`). Changed in M2, to keep
+  `races` a lower bound: the engine keeps, per seat in memory, the newest hold that committed and
+  the time taken just before its commit (a sale keeps its hold's time), and each attempt reads its
+  seat before its conditional update. The attempt is a race if that read found the seat free (or
+  held, with the hold run out), since another hold or sale then committed between the read and the
+  update; or if the read found a hold that committed after the attempt started. The design compared
+  the attempt's start with the newest commit time of the seat, hold or sale. That counts as races
+  attempts that were not: any attempt in flight when a held seat's sale commits, though the seat
+  was taken before it started, and an attempt whose seat changes hands again between its failure
+  and its look at the time. Every attempt counted now is a race; attempts that start between a
+  hold's time and its commit count as tries at taken seats. The read before the update also feeds
+  `botAttemptsOnHeldSeats` and `botAttemptsOnYourSeat` (M4): it gives the seat's status and holder.
+  Two `SeatServiceTests` show races: one through PostgreSQL's row lock (the seat read as free, the
+  update waiting for another transaction's lock), one through the start time.
 
 ### 6.4 Payments taken once, and recovery from a provider timeout
 
@@ -544,6 +577,15 @@ every one of them calls `settle()` (D36).
      refund path in a new transaction.
    - `UNIQUE (show_id, buyer_id)`: the buyer already has a ticket from another payment. Refund
      path.
+
+   Built in M2 as `SeatService.sell`, the step `settle()` will call: the conditional update of
+   step 3 and the ticket insert, in the caller's transaction (its own if there is none). It
+   answers `Sold` with the ticket, or `HoldGone` for 0 rows. A unique violation propagates as
+   `TicketRefusedException`, whose reason comes from the constraint's name as PostgreSQL reports it
+   in the driver's error (`tickets_one_per_payment`, `tickets_one_per_seat`,
+   `tickets_one_per_buyer`), not from the message text; the sale step counts
+   `secondTicketsRefused` and logs its one line, and the caller's transaction rolls back. The
+   ticket's show time is `:issuedAtMs` (6.3, the statement check).
 
 On the request paths (the answer and the retry) the outcome becomes the HTTP answer; on the
 callback and reconciler paths it reaches the visitor through the next poll of `/state`.
@@ -648,7 +690,15 @@ hold was lost; and a retry after a `202`, which must not meet `409 request_in_pr
 - Layer 2: `tickets` has `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)` and
   `UNIQUE (payment_id)`. If layer 1 ever failed, the database would refuse the second ticket for
   the seat, the sale would roll back, the payment would be refunded, and `secondTicketsRefused`
-  would count it (6.4).
+  would count it (6.4). (M2: `UNIQUE (show_id, seat_id)` is the table's primary key,
+  `tickets_one_per_seat`; see Section 7.)
+- Between the two, the seat row's own CHECK (`seats_fields_match_status`, added in M2) refuses a
+  row whose fields disagree with its status: a free seat names no hold, a held seat names its hold
+  and holder but no purchaser, and a sold seat is sold to the buyer who held it. In M2's mutation
+  runs (TASKS.md), a
+  hold without its state check and a sale without its `hold_id` check both ran into it: the first
+  would put a hold over a sold seat, the second would sell a seat held by another buyer. It does
+  not stop a hold that overwrites another buyer's live hold; layer 1 does.
 - The end-of-show check (6.6) compares the seat rows with the tickets: seats `SOLD` without a
   ticket, and tickets whose seat is not `SOLD` to the ticket's buyer (`seatLedgerMismatches`).
   Both must be 0. It also counts seats with more than one ticket, but only for the broken-path
@@ -656,7 +706,10 @@ hold was lost; and a retry after a `202`, which must not meet `409 request_in_pr
   does not offer it as proof.
 - The check itself is tested against a deliberately broken booking path (test-only schema without
   the constraint, a hold without the state check, a sale without the `hold_id` check). The test
-  must see seats with two tickets. A checker that cannot fail proves nothing.
+  must see seats with two tickets. A checker that cannot fail proves nothing. (M2: the test-only
+  schema is a copy made by the same Flyway migrations, without `tickets_one_per_seat` and without
+  `seats_fields_match_status`, which would otherwise refuse the broken path's writes; a test checks
+  that the copy lacks those two and nothing else.)
 - Bots pick from a shared snapshot of free seats up to 1 s old, as a real seat map would show.
   That is why their clashes are real. `SKIP LOCKED` is used only where any qualifying row will do:
   the reconciler's lease and the visitor's next-best fallback (6.3). Bots using it would never
@@ -669,7 +722,9 @@ reports `checkComplete: false`). It writes `show_results` and fills `result`:
 
 - `sold`: tickets.
 - No seat sold twice: `secondTicketsRefused` (counted by the sale code when layer 2 acts) and
-  `seatLedgerMismatches` (6.5).
+  `seatLedgerMismatches` (6.5). (M2: `SeatCheck`, one SQL statement, which also returns the two
+  parts of `seatLedgerMismatches` and `seatsWithTwoTickets`, and logs one line with the show id
+  if any of them is not 0.)
 - Charged once: `chargedTwice`, `chargesWithoutTicketOrRefund` and `ticketsWithoutOneCharge`,
   found by comparing `bank.charges` and `bank.refunds` with `payments` and `tickets`. The two
   ledgers have no foreign keys between them, so the check compares them instead of trusting a link.
@@ -713,12 +768,12 @@ links to the test that shows it can be non-zero on a broken path.
 
 | Table | Key columns | Rules |
 |---|---|---|
-| `shows` | `id`, `seed`, `settings_version`, `status`, `speed`, `doors_open_at_ms`, `ended_at_ms`, `end_reason`, `visitor_buyer_id`, `visitor_hash` | One row per show |
-| `buyers` | `id`, `show_id`, `kind` (`VISITOR`/`BOT`/`LOAD`), `arrived_at_ms`, `place`, `admission_seq`, `admitted_at_ms`, `first_estimate_ms`, `estimate_basis`, `wait_overlapped_skip`, `outcome` | The queue's record; the live queue is in memory. Bot rows are inserted in batches. No token is stored |
-| `seats` | `(show_id, seat_id)`, `best_rank`, `status` (`FREE`/`HELD`/`SOLD`), `hold_id`, `held_by`, `held_until_ms`, `hold_extensions`, `sold_to` | PK; `CHECK` on status; partial `UNIQUE (show_id, held_by) WHERE status = 'HELD'` |
+| `shows` | `id`, `seed`, `settings_version`, `status`, `speed`, `doors_open_at_ms`, `ended_at_ms`, `end_reason`, `visitor_buyer_id`, `visitor_hash` | One row per show. `CHECK`s on status (`RUNNING`/`ENDED`), speed (1 or 8) and end reason; an ended show has its end time and reason |
+| `buyers` | `id`, `show_id`, `kind` (`VISITOR`/`BOT`/`LOAD`), `arrived_at_ms`, `place`, `admission_seq`, `admitted_at_ms`, `first_estimate_ms`, `estimate_basis`, `wait_overlapped_skip`, `outcome` | The queue's record; the live queue is in memory. Bot rows are inserted in batches. No token is stored. `UNIQUE (show_id, id)` (what seats and tickets refer to), `UNIQUE (show_id, place)`, `UNIQUE (show_id, admission_seq)`; `outcome` has no `CHECK` until M4 sets its values |
+| `seats` | `(show_id, seat_id)`, `best_rank`, `status` (`FREE`/`HELD`/`SOLD`), `hold_id`, `held_by`, `held_until_ms`, `hold_extensions`, `sold_to` | PK; `CHECK` on status; partial `UNIQUE (show_id, held_by) WHERE status = 'HELD'` (`seats_one_hold_per_buyer`). M2 added `UNIQUE (show_id, best_rank)`, so the best free seat is always one seat; `seats_fields_match_status` (6.5); and foreign keys `(show_id, held_by)` and `(show_id, sold_to)` to `buyers (show_id, id)`, so a seat can only name a buyer of its own show |
 | `payments` | `id`, `show_id`, `buyer_id`, `hold_id`, `seat_id`, `amount_coins`, `status`, `staged`, `settled_by`, `attempts`, `created_at_wall_ms`, `next_check_at` (wall clock, ms) | Partial `UNIQUE (hold_id) WHERE status <> 'CANCELLED'`; index on `(status, next_check_at)` |
 | `payment_events` | `event_id`, `payment_id`, `kind`, `received_at_ms` | PK `event_id` (callback dedupe) |
-| `tickets` | `id` (short code), `show_id`, `seat_id`, `buyer_id`, `payment_id`, `issued_at_ms` | `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)`, `UNIQUE (payment_id)` |
+| `tickets` | `id` (short code), `show_id`, `seat_id`, `buyer_id`, `payment_id`, `issued_at_ms` | `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)`, `UNIQUE (payment_id)`, named `tickets_one_per_seat`, `tickets_one_per_buyer` and `tickets_one_per_payment` (the sale step tells them apart by name). Changed in M2: the key is `(show_id, seat_id)`, and `id` is no key. The code is three random characters and the seat (`7Q4-F12`), so it is unique within its show because the seat is; as the table's key it could collide across shows and refuse a sale, and as a second unique index it would compete with `tickets_one_per_seat` to name a second ticket for a seat. Foreign keys to `seats` and to `buyers (show_id, id)`; `payment_id` gets its foreign key with `payments` in M3 |
 | `refunds` | `id`, `payment_id`, `bank_refund_id`, `reason` | `UNIQUE (payment_id)` |
 | `idempotency_records` | `(scope, key)`, `method_path`, `request_hash`, `state` (`in_progress`/`retryable`/`done`), `claimed_until`, `resource_id`, `response_status`, `response_body` | PK `(scope, key)` |
 | `show_results` | `show_id`, `result` (jsonb), `checked_at` | One row per checked show |
@@ -729,6 +784,10 @@ links to the test that shows it can be non-zero on a broken path.
 There are no foreign keys from `public` to `bank`. The bank is a separate party, so the
 end-of-show check compares the two ledgers instead of trusting a link. Flyway owns the schema
 (`engine/src/main/resources/db/migration`). A show's rows stay until the container sleeps.
+`V2__shows_buyers_seats_tickets.sql` (M2) creates `shows`, `buyers`, `seats` and `tickets`; the
+payment tables and the bank schema arrive with M3. Every database starts empty (6.1, D6), so a
+migration never meets old rows, but later changes still go into new migrations rather than edits
+of applied ones.
 
 ### Elsewhere
 
@@ -1131,6 +1190,34 @@ Changed after M1's two reviews, in the test code only:
   deleted the running server's lock and pid files but not its folder, and the server could then
   be neither found nor stopped. Each start first stops any PostgreSQL that a killed JVM left there.
   That clean-up is best effort: whatever fails in it is logged, and the start goes on.
+
+### The seat tests as built (M2)
+
+Results and dates are in `TASKS.md`. All run on the run's PostgreSQL 18; the clock is one moved by
+hand (`ManualWallClock`) except where it says otherwise.
+
+- Concurrency (`SeatConcurrencyTests`, seeds 1 to 5): 5,000 buyers on virtual threads, 100 seats
+  (10 rows of 10), all let loose at once, the show's real sweeper running. Holds last 200 ms of show
+  time on the system clock (the sweeper every 50 ms), so holds run out while their buyers think.
+  Each buyer's plan comes from the seed: up to 3 attempts at popular seats (some with the fallback),
+  a pause of up to a hold length between attempts, then pay at once, think up to two hold lengths
+  and pay, extend then pay, release, or walk away. Besides the three seat counts it checks that
+  every sale the engine reported is a ticket and nothing else is, and that replaying the show's
+  stream gives every seat's final state. Its `races` comes from 5,000 buyers starting at once on a
+  pool of 10 connections, so it is no forecast of a real show's: a version that spread the
+  arrivals over a second counted far fewer (TASKS.md has both).
+- Model (`SeatModelTests`): 1,000 sequences of 30 random steps (holds, some with the fallback,
+  extensions, releases, time passing, sweeps, sales, suggested-seat reads) on one row of 5 seats,
+  3 buyers and 2 extensions, each sequence its own show, 8 at a time. After every step the answer,
+  every seat row, the new stream changes and the counters must match the model, and the tickets
+  after every sale. The master seed is random and printed; a failure names its sequence's seed.
+- Two shows (`TwoShowsTests`): seats with the same numbers held in both shows, one show
+  fast-forwarded, both real sweepers on one clock moved by hand. It also runs the sweep statement
+  without its show filter in a transaction it rolls back, to show the setup would catch that.
+- Checker must fail (`CheckerMustFailTests`): see 6.5. Two buyers on one seat, then the
+  concurrency test's crowd of seed 1, on the broken path and its schema copy.
+- The statement check (`ShowFilterCheckTests`): see 6.3; planted statements, a planted Java file
+  among them, must fail it.
 
 ### Load test (D33, D34)
 

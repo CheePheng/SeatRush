@@ -1,0 +1,550 @@
+package dev.seatrush.engine.seats;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
+
+import dev.seatrush.engine.show.ShowClock;
+import org.jspecify.annotations.Nullable;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/**
+ * Holds, extensions, releases, the sweep and the sale step: every change to a seat
+ * (ARCHITECTURE.md 6.3 and 6.5). Each one is a conditional statement that checks the seat's
+ * current state, so under Read Committed only one buyer can win a seat (layer 1); the unique
+ * constraints of {@code tickets} are layer 2.
+ *
+ * <p>Every statement that uses {@code :now}, the show time from the show's own clock, also filters
+ * on {@code show_id = :showId} (D10), and {@code ShowFilterCheckTests} checks each one.
+ *
+ * <p>Each change goes into the show's stream, and each hold's commit time into memory, from a
+ * {@code beforeCommit} callback: just before the commit, while the transaction still holds the
+ * seat's row lock (see {@link SeatChanges} and {@link LostAttempt}).
+ *
+ * <p>{@link #hold}, {@link #extend}, {@link #release} and {@link #sweep} run their own short
+ * transactions and refuse to run inside one. {@link #sell} is the step {@code settle()} (M3) runs
+ * inside its own transaction, so it joins the caller's transaction if there is one.
+ */
+@Service
+public class SeatService {
+
+	/** Inserts one seat of a new show. */
+	static final String CREATE_SEAT = """
+			INSERT INTO seats (show_id, seat_id, best_rank) VALUES (:showId, :seatId, :bestRank)""";
+
+	/**
+	 * Frees the buyer's own hold once it has run out, so that the hold below does not meet the
+	 * one-hold-per-buyer index because of it (6.3). In its own transaction, committed before the
+	 * hold: a hold then never waits for a row lock while it keeps another.
+	 */
+	static final String FREE_OWN_EXPIRED_HOLD = """
+			UPDATE seats
+			   SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
+			 WHERE show_id = :showId AND held_by = :buyerId
+			   AND status = 'HELD' AND held_until_ms <= :now
+			RETURNING seat_id""";
+
+	/** The seat as it is just before a hold attempt, to classify the attempt if it fails. */
+	static final String READ_SEAT = """
+			SELECT status, hold_id, held_by, held_until_ms
+			  FROM seats
+			 WHERE show_id = :showId AND seat_id = :seatId""";
+
+	/**
+	 * A hold: one conditional update (6.3, D9). 1 row: the seat is the buyer's. 0 rows: someone
+	 * else holds it or bought it. A hold that has run out can be taken at once, swept or not.
+	 */
+	static final String HOLD = """
+			UPDATE seats
+			   SET status = 'HELD', hold_id = :holdId, held_by = :buyerId,
+			       held_until_ms = :now + :holdMs, hold_extensions = 0
+			 WHERE show_id = :showId AND seat_id = :seatId
+			   AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))""";
+
+	/**
+	 * The suggested seat's fallback (6.3): holds the best free seat left, in one statement.
+	 * {@code SKIP LOCKED} passes over seats that other requests are taking at that moment.
+	 */
+	static final String HOLD_NEXT_BEST = """
+			UPDATE seats
+			   SET status = 'HELD', hold_id = :holdId, held_by = :buyerId,
+			       held_until_ms = :now + :holdMs, hold_extensions = 0
+			 WHERE show_id = :showId
+			   AND seat_id = (SELECT seat_id FROM seats
+			                   WHERE show_id = :showId
+			                     AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))
+			                   ORDER BY best_rank LIMIT 1
+			                   FOR UPDATE SKIP LOCKED)
+			   AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))
+			RETURNING seat_id""";
+
+	/** The seat the buyer holds, if any. Run after their own hold that ran out was freed. */
+	static final String OWN_HELD_SEAT = """
+			SELECT seat_id FROM seats
+			 WHERE show_id = :showId AND held_by = :buyerId AND status = 'HELD'""";
+
+	/** The best free seat: free, or held with the hold run out. The suggested seat, and {@code nextBest}. */
+	static final String BEST_FREE_SEAT = """
+			SELECT seat_id FROM seats
+			 WHERE show_id = :showId
+			   AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))
+			 ORDER BY best_rank LIMIT 1""";
+
+	/** Adds one hold length to a hold with time left, up to the maximum number of extensions (D19). */
+	static final String EXTEND = """
+			UPDATE seats
+			   SET held_until_ms = held_until_ms + :holdMs, hold_extensions = hold_extensions + 1
+			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId
+			   AND status = 'HELD' AND held_until_ms > :now AND hold_extensions < :maxExtensions
+			RETURNING held_until_ms, hold_extensions""";
+
+	/** The buyer's hold, read after an extension failed, to say why. */
+	static final String READ_HOLD = """
+			SELECT held_until_ms, hold_extensions FROM seats
+			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD'""";
+
+	/** Frees the buyer's held seat. From M3, not while the hold has a payment in progress. */
+	static final String RELEASE = """
+			UPDATE seats
+			   SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
+			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD'
+			RETURNING seat_id""";
+
+	/** The sweeper (6.3): frees this show's holds that have run out, and no other show's. */
+	static final String SWEEP = """
+			UPDATE seats
+			   SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
+			 WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now
+			RETURNING seat_id""";
+
+	/**
+	 * The sale (6.4, step 3): {@code HELD -> SOLD} only for the same hold. A hold past its time that
+	 * nothing has swept or taken yet still counts.
+	 */
+	static final String SELL = """
+			UPDATE seats SET status = 'SOLD', sold_to = :buyerId
+			 WHERE show_id = :showId AND seat_id = :seatId AND hold_id = :holdId AND status = 'HELD'""";
+
+	/**
+	 * The ticket, under the unique constraints of layer 2 (6.5). Its show time is a value, not a
+	 * condition, so it is named {@code :issuedAtMs}: only statements that filter on show_id use
+	 * {@code :now}.
+	 */
+	static final String ISSUE_TICKET = """
+			INSERT INTO tickets (show_id, seat_id, id, buyer_id, payment_id, issued_at_ms)
+			VALUES (:showId, :seatId, :ticketId, :buyerId, :paymentId, :issuedAtMs)""";
+
+	/** The index that keeps one held seat per buyer (V2). */
+	static final String ONE_HOLD_PER_BUYER = "seats_one_hold_per_buyer";
+
+	private static final char[] TICKET_CODE_CHARACTERS = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ".toCharArray();
+
+	private static final Logger logger = LoggerFactory.getLogger(SeatService.class);
+
+	private final JdbcClient jdbc;
+
+	private final TransactionTemplate transactions;
+
+	public SeatService(JdbcClient jdbc, TransactionTemplate transactions) {
+		this.jdbc = jdbc;
+		this.transactions = transactions;
+	}
+
+	/**
+	 * Inserts the seats of a new show, all free, with their ranks, and returns what the engine keeps
+	 * about them in memory. The show and its buyers are inserted with {@code ShowStore}.
+	 */
+	public ShowSeats open(UUID showId, Hall hall, ShowClock clock, SeatSettings settings) {
+		int[] ranks = hall.bestRanks();
+		JdbcClient.BatchSpec batch = this.jdbc.sql(CREATE_SEAT).batch();
+		for (int seat = 1; seat <= hall.seatCount(); seat++) {
+			int seatId = seat;
+			batch = batch.entry((entry) -> entry.param("showId", showId)
+				.param("seatId", seatId)
+				.param("bestRank", ranks[seatId]));
+		}
+		batch.update();
+		return new ShowSeats(showId, hall, clock, settings);
+	}
+
+	/** {@link #hold(ShowSeats, UUID, int, boolean, long)}, the attempt starting now. */
+	public HoldOutcome hold(ShowSeats show, UUID buyerId, int seatId, boolean fallback) {
+		return hold(show, buyerId, seatId, fallback, System.nanoTime());
+	}
+
+	/**
+	 * Holds a seat for the buyer for one hold length of show time (6.3).
+	 * @param fallback whether to hold the best free seat left if this one is taken (the suggested
+	 * seat's button sends it; a seat picked on the map is held exactly as picked)
+	 * @param startedAtNanos {@link System#nanoTime()} when the buyer made the attempt, for the race
+	 * and taken-seat classification
+	 * @throws IllegalArgumentException if the hall has no such seat
+	 */
+	public HoldOutcome hold(ShowSeats show, UUID buyerId, int seatId, boolean fallback, long startedAtNanos) {
+		requireNoTransaction("hold");
+		if (!show.hall().contains(seatId)) {
+			throw new IllegalArgumentException("No seat " + seatId + " in a hall of " + show.hall().seatCount());
+		}
+		long now = show.clock().nowMs();
+		freeOwnExpiredHold(show, buyerId, now);
+		SeatRow before = readSeat(show, seatId);
+		UUID holdId = UUID.randomUUID();
+		long heldUntilMs = now + show.settings().holdMs();
+		int extensionsLeft = show.settings().maxExtensions();
+		try {
+			if (holdSeat(show, buyerId, seatId, holdId, now)) {
+				return new HoldOutcome.Held(holdId, seatId, heldUntilMs, extensionsLeft, false);
+			}
+		}
+		catch (DuplicateKeyException ex) {
+			return alreadyHolding(ex);
+		}
+		if (ownHeldSeat(show, buyerId).isPresent()) {
+			return new HoldOutcome.AlreadyHolding();
+		}
+		LostAttempt lost = classify(show, seatId, before, startedAtNanos, now);
+		if (fallback) {
+			try {
+				Optional<Integer> nextBest = holdNextBest(show, buyerId, holdId, now);
+				if (nextBest.isPresent()) {
+					int heldSeat = nextBest.get();
+					return new HoldOutcome.Held(holdId, heldSeat, heldUntilMs, extensionsLeft, heldSeat != seatId);
+				}
+			}
+			catch (DuplicateKeyException ex) {
+				return alreadyHolding(ex);
+			}
+		}
+		OptionalInt nextBest = bestFreeSeat(show, now);
+		return nextBest.isPresent() ? new HoldOutcome.SeatTaken(nextBest.getAsInt(), lost) : new HoldOutcome.SoldOut(lost);
+	}
+
+	/** Adds one hold length to the buyer's hold, if it has time left and extensions left (D19). */
+	public ExtendOutcome extend(ShowSeats show, UUID buyerId, UUID holdId) {
+		requireNoTransaction("extend");
+		long now = show.clock().nowMs();
+		int maxExtensions = show.settings().maxExtensions();
+		Optional<long[]> extended = this.jdbc.sql(EXTEND)
+			.param("showId", show.showId())
+			.param("holdId", holdId)
+			.param("buyerId", buyerId)
+			.param("now", now)
+			.param("holdMs", show.settings().holdMs())
+			.param("maxExtensions", maxExtensions)
+			.query((rs, row) -> new long[] { rs.getLong("held_until_ms"), rs.getInt("hold_extensions") })
+			.optional();
+		if (extended.isPresent()) {
+			return new ExtendOutcome.Extended(extended.get()[0], maxExtensions - (int) extended.get()[1]);
+		}
+		Optional<long[]> hold = this.jdbc.sql(READ_HOLD)
+			.param("showId", show.showId())
+			.param("holdId", holdId)
+			.param("buyerId", buyerId)
+			.query((rs, row) -> new long[] { rs.getLong("held_until_ms"), rs.getInt("hold_extensions") })
+			.optional();
+		if (hold.isPresent() && hold.get()[0] > now && hold.get()[1] >= maxExtensions) {
+			return new ExtendOutcome.NoExtensionsLeft();
+		}
+		return new ExtendOutcome.HoldExpired();
+	}
+
+	/** Frees the buyer's held seat. */
+	public ReleaseOutcome release(ShowSeats show, UUID buyerId, UUID holdId) {
+		requireNoTransaction("release");
+		long now = show.clock().nowMs();
+		Optional<Integer> released = inTransaction(() -> {
+			Optional<Integer> seat = this.jdbc.sql(RELEASE)
+				.param("showId", show.showId())
+				.param("holdId", holdId)
+				.param("buyerId", buyerId)
+				.query(Integer.class)
+				.optional();
+			seat.ifPresent((seatId) -> changeBeforeCommit(show, now, List.of(seatId), SeatState.FREE));
+			return seat;
+		});
+		return released.<ReleaseOutcome>map(ReleaseOutcome.Released::new).orElseGet(ReleaseOutcome.HoldExpired::new);
+	}
+
+	/**
+	 * Frees this show's holds that have run out, and puts the changes into this show's stream
+	 * (6.3). {@link SeatSweeper} calls it every second of show time.
+	 * @return the seats it freed, in seat order (as they go into the stream)
+	 */
+	public List<Integer> sweep(ShowSeats show) {
+		requireNoTransaction("sweep");
+		long now = show.clock().nowMs();
+		return inTransaction(() -> {
+			// RETURNING follows the scan, in no fixed order.
+			List<Integer> freed = this.jdbc.sql(SWEEP)
+				.param("showId", show.showId())
+				.param("now", now)
+				.query(Integer.class)
+				.list()
+				.stream()
+				.sorted()
+				.toList();
+			changeBeforeCommit(show, now, freed, SeatState.FREE);
+			return freed;
+		});
+	}
+
+	/**
+	 * The sale step of {@code settle()} (6.4, step 3): sells the held seat and issues the ticket. It
+	 * joins the caller's transaction if there is one (settle's, from M3), and runs its own if not.
+	 * @return {@link Sale.Sold} with the ticket, or {@link Sale.HoldGone} if nothing could be sold
+	 * @throws TicketRefusedException if a unique constraint of {@code tickets} refused the ticket; the
+	 * transaction then rolls back. A refusal because the seat already has a ticket means layer 1
+	 * failed: it is counted as {@code secondTicketsRefused} and logged in one line.
+	 */
+	public Sale sell(ShowSeats show, UUID holdId, int seatId, UUID buyerId, UUID paymentId) {
+		long now = show.clock().nowMs();
+		String ticketId = ticketCode(show.hall(), seatId);
+		try {
+			return inTransaction(() -> {
+				int sold = this.jdbc.sql(SELL)
+					.param("buyerId", buyerId)
+					.param("showId", show.showId())
+					.param("seatId", seatId)
+					.param("holdId", holdId)
+					.update();
+				if (sold == 0) {
+					return new Sale.HoldGone();
+				}
+				this.jdbc.sql(ISSUE_TICKET)
+					.param("showId", show.showId())
+					.param("seatId", seatId)
+					.param("ticketId", ticketId)
+					.param("buyerId", buyerId)
+					.param("paymentId", paymentId)
+					.param("issuedAtMs", now)
+					.update();
+				changeBeforeCommit(show, now, List.of(seatId), SeatState.SOLD);
+				return new Sale.Sold(new Ticket(ticketId, show.showId(), seatId, buyerId, paymentId, now));
+			});
+		}
+		catch (DuplicateKeyException ex) {
+			TicketRefusedException.Reason reason = refusalReason(ex);
+			if (reason == null) {
+				throw ex;
+			}
+			if (reason == TicketRefusedException.Reason.SEAT_HAS_TICKET) {
+				show.countSecondTicketRefused();
+				logger.warn("Show {}: the database refused a second ticket for seat {}; the sale rolled back",
+						show.showId(), seatId);
+			}
+			throw new TicketRefusedException(reason, ex);
+		}
+	}
+
+	/** The best free seat now: free, or held with the hold run out. The suggested seat (6.3). */
+	public OptionalInt bestFreeSeat(ShowSeats show) {
+		return bestFreeSeat(show, show.clock().nowMs());
+	}
+
+	private void freeOwnExpiredHold(ShowSeats show, UUID buyerId, long now) {
+		inTransaction(() -> {
+			List<Integer> freed = this.jdbc.sql(FREE_OWN_EXPIRED_HOLD)
+				.param("showId", show.showId())
+				.param("buyerId", buyerId)
+				.param("now", now)
+				.query(Integer.class)
+				.list();
+			changeBeforeCommit(show, now, freed, SeatState.FREE);
+			return freed;
+		});
+	}
+
+	private SeatRow readSeat(ShowSeats show, int seatId) {
+		return this.jdbc.sql(READ_SEAT)
+			.param("showId", show.showId())
+			.param("seatId", seatId)
+			.query(SeatService::seatRow)
+			.single();
+	}
+
+	private boolean holdSeat(ShowSeats show, UUID buyerId, int seatId, UUID holdId, long now) {
+		return inTransaction(() -> {
+			int held = this.jdbc.sql(HOLD)
+				.param("holdId", holdId)
+				.param("buyerId", buyerId)
+				.param("now", now)
+				.param("holdMs", show.settings().holdMs())
+				.param("showId", show.showId())
+				.param("seatId", seatId)
+				.update();
+			if (held == 1) {
+				holdBeforeCommit(show, now, seatId, holdId);
+			}
+			return held == 1;
+		});
+	}
+
+	private Optional<Integer> holdNextBest(ShowSeats show, UUID buyerId, UUID holdId, long now) {
+		return inTransaction(() -> {
+			Optional<Integer> held = this.jdbc.sql(HOLD_NEXT_BEST)
+				.param("holdId", holdId)
+				.param("buyerId", buyerId)
+				.param("now", now)
+				.param("holdMs", show.settings().holdMs())
+				.param("showId", show.showId())
+				.query(Integer.class)
+				.optional();
+			held.ifPresent((seatId) -> holdBeforeCommit(show, now, seatId, holdId));
+			return held;
+		});
+	}
+
+	private Optional<Integer> ownHeldSeat(ShowSeats show, UUID buyerId) {
+		return this.jdbc.sql(OWN_HELD_SEAT)
+			.param("showId", show.showId())
+			.param("buyerId", buyerId)
+			.query(Integer.class)
+			.optional();
+	}
+
+	private OptionalInt bestFreeSeat(ShowSeats show, long now) {
+		Optional<Integer> seat = this.jdbc.sql(BEST_FREE_SEAT)
+			.param("showId", show.showId())
+			.param("now", now)
+			.query(Integer.class)
+			.optional();
+		return seat.isPresent() ? OptionalInt.of(seat.get()) : OptionalInt.empty();
+	}
+
+	/**
+	 * Classifies a failed attempt (6.3, {@link LostAttempt}) and counts it. Never called for a buyer
+	 * who already holds a seat.
+	 */
+	private static LostAttempt classify(ShowSeats show, int seatId, SeatRow before, long startedAtNanos, long now) {
+		boolean race;
+		if (before.freeAt(now)) {
+			// Free when read, taken by the update: another hold or sale committed in between.
+			race = true;
+		}
+		else {
+			ShowSeats.CommittedHold hold = show.lastHold(seatId);
+			race = hold != null && hold.holdId().equals(before.holdId()) && hold.atNanos() - startedAtNanos > 0;
+		}
+		if (race) {
+			show.countRace();
+		}
+		else {
+			show.countTriedTakenSeat();
+		}
+		return new LostAttempt(race, before.status(), before.heldBy());
+	}
+
+	private HoldOutcome alreadyHolding(DuplicateKeyException ex) {
+		if (!ONE_HOLD_PER_BUYER.equals(violatedConstraint(ex))) {
+			throw ex;
+		}
+		return new HoldOutcome.AlreadyHolding();
+	}
+
+	/** Runs {@code work} in a transaction: its own, or the caller's if there is one. */
+	private <T> T inTransaction(Supplier<T> work) {
+		return Objects.requireNonNull(this.transactions.execute((status) -> work.get()));
+	}
+
+	private static void holdBeforeCommit(ShowSeats show, long now, int seatId, UUID holdId) {
+		beforeCommit(() -> {
+			show.recordHold(seatId, holdId, System.nanoTime());
+			show.changes().add(now, seatId, SeatState.HELD);
+		});
+	}
+
+	private static void changeBeforeCommit(ShowSeats show, long now, List<Integer> seats, SeatState state) {
+		if (!seats.isEmpty()) {
+			beforeCommit(() -> seats.forEach((seatId) -> show.changes().add(now, seatId, state)));
+		}
+	}
+
+	/**
+	 * Runs {@code action} just before the current transaction commits, and not at all if it rolls
+	 * back. The transaction still holds its row locks then.
+	 */
+	private static void beforeCommit(Runnable action) {
+		TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+
+			@Override
+			public void beforeCommit(boolean readOnly) {
+				action.run();
+			}
+
+		});
+	}
+
+	private static void requireNoTransaction(String operation) {
+		if (TransactionSynchronizationManager.isActualTransactionActive()) {
+			throw new IllegalStateException(
+					operation + " runs its own short transactions, so it must not be called inside a transaction");
+		}
+	}
+
+	private static TicketRefusedException.@Nullable Reason refusalReason(DuplicateKeyException ex) {
+		String constraint = violatedConstraint(ex);
+		for (TicketRefusedException.Reason reason : TicketRefusedException.Reason.values()) {
+			if (reason.constraint().equals(constraint)) {
+				return reason;
+			}
+		}
+		return null;
+	}
+
+	/** The name of the constraint PostgreSQL reported, from the driver's exception. */
+	static @Nullable String violatedConstraint(DataAccessException ex) {
+		for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+			if (cause instanceof PSQLException psql) {
+				ServerErrorMessage message = psql.getServerErrorMessage();
+				return (message != null) ? message.getConstraint() : null;
+			}
+		}
+		return null;
+	}
+
+	/** Three random characters and the seat, such as {@code 7Q4-F12}. No 0, 1, I or O. */
+	static String ticketCode(Hall hall, int seatId) {
+		ThreadLocalRandom random = ThreadLocalRandom.current();
+		StringBuilder code = new StringBuilder(8);
+		for (int i = 0; i < 3; i++) {
+			code.append(TICKET_CODE_CHARACTERS[random.nextInt(TICKET_CODE_CHARACTERS.length)]);
+		}
+		return code.append('-').append(hall.label(seatId)).toString();
+	}
+
+	private static SeatRow seatRow(ResultSet rs, int row) throws SQLException {
+		long heldUntilMs = rs.getLong("held_until_ms");
+		// Only a free seat has no end time, and freeAt() does not read it for a free seat.
+		boolean noEnd = rs.wasNull();
+		return new SeatRow(SeatState.valueOf(rs.getString("status")), rs.getObject("hold_id", UUID.class),
+				rs.getObject("held_by", UUID.class), noEnd ? Long.MIN_VALUE : heldUntilMs);
+	}
+
+	/** A seat as read before a hold attempt. */
+	private record SeatRow(SeatState status, @Nullable UUID holdId, @Nullable UUID heldBy, long heldUntilMs) {
+
+		/** Free, or held with the hold run out: what the hold statement would take at {@code now}. */
+		boolean freeAt(long now) {
+			return this.status == SeatState.FREE || (this.status == SeatState.HELD && this.heldUntilMs <= now);
+		}
+
+	}
+
+}
