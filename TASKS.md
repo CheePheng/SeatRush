@@ -1,6 +1,7 @@
 # TASKS
 
-Last updated: 2026-12-03 (M1 built, reviewed and fixed; one check waits for port 8080; M2 next).
+Last updated: 2026-12-03 (M1 built, reviewed twice and fixed; one check waits for port 8080; M2
+next).
 
 ## Status
 
@@ -22,28 +23,38 @@ Last updated: 2026-12-03 (M1 built, reviewed and fixed; one check waits for port
 - 2026-12-03: M1 reviewed and fixed. An independent review re-ran every check (all matched) and
   found one false sentence (how many repositories Flyway's parent POM declares, now corrected) and
   six problems in the code and tests. Each was reproduced here first, then fixed, with a test that
-  fails without the fix (details under "Review of M1"). Ctrl+C on the dev engine is now tested.
-  All of M1's "Done when" checks were run again on the fixed code (Verified); the one on port 8080
-  still cannot run as written. Two privacy points wait for the owner before M7's first push (Open
-  owner decisions). Next: M2.
+  fails without the fix (details under "Review of M1"). Ctrl+C on the dev engine is now tested (by
+  hand only: the second review found that no test covered it). All of M1's "Done when" checks
+  were run again on the fixed code (Verified); the one on port 8080 still cannot run as written.
+  Two privacy points wait for the owner before M7's first push (Open owner decisions). Next: M2.
+- 2026-12-03: M1 reviewed a second time and fixed. The review re-ran every check (all matched),
+  found no false claim here, and reported five problems (details under "Second review of M1").
+  Three were reproduced and fixed, each with a test or check that fails without the fix: nothing
+  tested that the dev engine stops PostgreSQL on Ctrl+C; a second test run in one JVM got the
+  first run's closed Spring contexts; and the Maven Central settings applied only through
+  `env.ps1` (now `.mvn/maven.config`, read by every Maven run). Port 8080 is still taken here, so
+  that check still cannot run as written; the native test job's database is recorded for M7. All
+  of M1's "Done when" checks were run again (Verified). Next: M2.
 
 ### Verified
 
 All of M1's results come from runs on 2026-12-03 (times in +08:00) on this Windows 11 machine,
 from Windows PowerShell 5.1 after `. .\scripts\env.ps1`. They describe this machine, not
-production. The checks were run again on the code as fixed after the review (18:42 to 18:44);
-where a result changed, the earlier one is given too.
+production. The checks were run again on the code as fixed after the first review (18:42 to
+18:44) and after the second (19:37 to 19:40); where a result changed, the earlier ones are given
+too.
 
 - JDK (17:06): `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-jdk.ps1`.
   The Adoptium API redirected to `OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip`, build
   25.0.5.1+2 (the build the research saw), 141,295,462 bytes. The setup log
   (`.tools/jdk-download-20261203-170634/setup-jdk.log`) shows the published SHA-256 (from the
   `.sha256.txt`) and the one `Get-FileHash` computed, both
-  `849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b`. Installed at `.tools/jdk-25`.
-  The log was read again at 18:42 (the JDK was not downloaded again).
-- `java -version` (18:42, as before): `openjdk version "25.0.5.1" 2026-11-17 LTS`, `OpenJDK
-  Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)`.
-- `.\mvnw.cmd -v` (18:42, as before): `Apache Maven 3.10.2
+  `849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b`, and "SHA-256 match".
+  Installed at `.tools/jdk-25`. The log was read again at 18:42 and 19:37 (the JDK was not
+  downloaded again).
+- `java -version` (18:42 and 19:37, as before): `openjdk version "25.0.5.1" 2026-11-17 LTS`,
+  `OpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)`.
+- `.\mvnw.cmd -v` (18:42 and 19:37, as before): `Apache Maven 3.10.2
   (61b8bc355f4c4325463c22aa9afe4e7811a290f8)`, `Java version: 25.0.5.1, vendor: Eclipse
   Adoptium`. The wrapper is 3.3.4, script-only; its `mvnw` and `mvnw.cmd` match Maven Central's
   `maven-wrapper-distribution-3.3.4-only-script.zip` (line endings aside), whose SHA-1 matched
@@ -54,8 +65,17 @@ where a result changed, the earlier one is given too.
 - Versions resolved (`.\mvnw.cmd -B -pl engine dependency:list -DincludeScope=test`): Spring Boot
   4.2.0, Spring Framework 7.1.0, Tomcat 11.0.27, HikariCP 7.1.0, Flyway 12.11.0, PostgreSQL JDBC
   42.7.14, JUnit 6.1.3, Testcontainers 2.0.5, zonky embedded-postgres 2.2.2 with binaries 18.7.0,
-  native-maven-plugin 1.1.18. Run again offline at 18:44: the same library versions (that listing
-  has no plugins). The tests now also use JSpecify 1.0.1 (`@Nullable`), which Spring brings.
+  native-maven-plugin 1.1.18. Run again offline at 18:44, and at 19:31 with debug output (second
+  review, item 4): the same library versions (those listings have no plugins). The tests now also
+  use JSpecify 1.0.1 (`@Nullable`), which Spring brings.
+- `.\mvnw.cmd -B clean verify`, started 19:38:05: BUILD SUCCESS, 23 tests, 0 failures. Maven's
+  "Total time: 14.689 s", 16.18 s wall clock (`Measure-Command`); inside it, zonky's initdb took
+  4.240 s and the server start ("postmaster startup finished in") 0.637 s. Both connection pools
+  shut down (19:38:20.569 to .608) before PostgreSQL's fast shutdown (.634); no "terminating
+  connection" line, and no `postgres` process left. The tests are those listed in the next item,
+  plus the second review's three in `DevEngineApplicationTests` (now 6) and one in
+  `RunDatabaseTests` (now 2), with the same results (`SELECT version()` and Flyway's line, as
+  below).
 - `.\mvnw.cmd -B verify`, started 18:42:35 with `engine/target` deleted first: BUILD SUCCESS, 19
   tests, 0 failures. `EngineApplicationTests`: the context loads; `SELECT version()` returned
   `PostgreSQL 18.7 on x86_64-windows, compiled by msvc-19.44.35229, 64-bit`; `server_encoding`
@@ -73,21 +93,25 @@ where a result changed, the earlier one is given too.
   no `postgres` process left. The PostgreSQL binaries now stay in `.tools/embedded-pg`, so this
   run did not unpack them; the run before the review (17:35:27: 7 tests, "Total time: 17.115 s",
   18.6 s wall clock, initdb 4.261 s, server start 0.685 s) did, so the times are not comparable.
-- Dev engine (18:43:31): `.\mvnw.cmd -B spring-boot:test-run
+- Dev engine (19:38:35): `.\mvnw.cmd -B spring-boot:test-run
   "-Dspring-boot.run.arguments=--server.port=18080"`, then a Node `fetch`:
   `http://localhost:8081/actuator/health` answered `200`
   `{"groups":["liveness","readiness"],"status":"UP"}` and the script printed `UP`;
   `http://localhost:18080/actuator/health` answered `404` (Spring's JSON error), and so did
-  `http://localhost:8081/actuator`. Spring logged "Started EngineApplication in 2.095 seconds
-  (process running for 7.237)": this Windows machine, JVM; the process time includes starting the
-  embedded PostgreSQL. (Before the review, 17:36:07: 2.189 seconds, process 7.534.) Stopped with
-  Ctrl+C at 18:43:51: the engine closed, then PostgreSQL ("server stopped"), and none was left.
+  `http://localhost:8081/actuator`. Spring logged "Started EngineApplication in 2.205 seconds
+  (process running for 8.064)": this Windows machine, JVM; the process time includes starting the
+  embedded PostgreSQL. (Earlier: 18:43:31, 2.095 seconds, process 7.237; 17:36:07, 2.189 seconds,
+  process 7.534.) Stopped with Ctrl+C at 19:38:57.736 (the method under "Found in M1"): both
+  Tomcats shut down gracefully (57.739 to 57.792), the connection pool at 57.804, PostgreSQL got
+  its fast shutdown at 57.834 and logged "server stopped" at 57.945 (its last lines reached the
+  log), and at 19:38:58.893 no `postgres` process or dev engine JVM was left. (Earlier: Ctrl+C at
+  18:43:51, the same order.)
 - Not checked as written: `/actuator/health` on 8080 itself. The plain `.\mvnw.cmd -B
-  spring-boot:test-run` (18:43:08, as at 17:23) stopped with "Web server failed to start. Port
-  8080 was already in use.", because another program on this machine listens on
-  `127.0.0.1:8080` (since 11:27), and it was not stopped. The engine then stopped its PostgreSQL
-  ("server stopped"), and none was left.
-- `git check-ignore .tools engine/target` (18:44) printed `.tools` and `engine/target`.
+  spring-boot:test-run` (19:39:25, as at 17:23 and 18:43:08) stopped with "Web server failed to
+  start. Port 8080 was already in use.", because another program on this machine listens on
+  `127.0.0.1:8080` (the same process since 11:27), and it was not stopped. The engine then closed
+  its connection pool and stopped its PostgreSQL ("server stopped"), and none was left.
+- `git check-ignore .tools engine/target` (18:44 and 19:39) printed `.tools` and `engine/target`.
 - zonky's Windows PostgreSQL 18 binaries run here (the Section 14 unknown is settled). The
   research's read-only check had found the Visual C++ 2013 runtime installed (`msvcr120.dll`,
   `msvcp120.dll`); whether the binaries need it was not tested.
@@ -151,10 +175,69 @@ code; copies of `engine/` with one change were built from the scratchpad with `-
    attempt (18:36:10) still left 9, because one step was outside the `try`; after (18:36:45):
    PostgreSQL stopped, none left. `DevEngineApplicationTests` fails with the old
    `catch (RuntimeException)` (copy, 18:38). (c) The dev engine's Javadoc stated Ctrl+C as tested
-   when it was not; it now is (under "Found in M1").
+   when it was not; it now is (under "Found in M1"), by hand only, until the second review's
+   item 1.
 8. Privacy before the repo is public: see "Open owner decisions before M7's first push". M15 and
    its row in `ARCHITECTURE.md` Section 13 were reworded to keep personal context out; `CLAUDE.md`
    is the owner's and was not changed.
+
+### Second review of M1 (2026-12-03): reproduced, then fixed or recorded
+
+The review re-ran every check from 18:53 to 19:13 (all matched) and added no `Review*` test.
+Every "before" below was run on the code of 29a7e7d, every "after" on the fixed code; copies of
+`engine/` with one change were built from the scratchpad with `-f` from the repository root.
+
+1. Nothing tested that the dev engine stops PostgreSQL on Ctrl+C, and the test whose name said so
+   (`...LeavesSpringsShutdownHookOn`) only checked the arguments. Before (19:28:42): a copy
+   without the three `handlers.add/remove(stopDatabase)` lines passed the full `verify`, 19/19.
+   Fix: `DevEngineApplication.start` takes Boot's shutdown handlers as a parameter (`main` passes
+   `SpringApplication.getShutdownHandlers()`), and `DevEngineApplicationTests` runs them through a
+   stand-in that keeps and runs them as Boot 4.2's `SpringApplicationShutdownHook` does (read in
+   its bytecode: an identity set in the order added, run newest first after the contexts close, no
+   adding or removing once the shutdown has begun). Three new tests: a normal shutdown stops the
+   database; it stops before a handler added while the engine started (Boot's logging adds one);
+   a shutdown while the engine starts stops it during the shutdown. The old test is now
+   `theEngineGetsItsArgumentsAndTheDatabase`. The second registration is now added before the
+   first is removed, so one is always in place. After (19:36): a copy without all three
+   registration lines fails 3 tests; without the second registration, 1 (the logging order);
+   without the first, 1 (the shutdown during the start). Ctrl+C by hand on the fixed code
+   (19:38:57): Verified.
+2. A second test run in one JVM failed. Before (19:29:20): a copy with a test that fails its first
+   attempt on purpose, run with `"-Dtest=ReviewFlakyOnceTests"
+   "-Dsurefire.rerunFailingTestsCount=1"`: the rerun started a second PostgreSQL (initdb 4.196 s),
+   then failed with "LifecycleProcessor not initialized ..." on the first attempt's context:
+   "Tests run: 2, Failures: 1, Errors: 1", BUILD FAILURE. Spring 7.1's test context cache, which
+   lives as long as the JVM, restarts a cached context when it is used again, and `RunDatabase`
+   had closed it. Fix: `RunDatabase.close()` also takes each context out of that cache
+   (`DefaultCacheAwareContextLoaderDelegate.closeContext`, keyed by the `MergedContextConfiguration`
+   that the customizer now passes). After (19:36:49), the same test on the fixed code: the first
+   attempt failed and stopped its PostgreSQL, the rerun started a new one (initdb 4.550 s), built a
+   new context and passed: "Flakes: 1", BUILD SUCCESS, no `postgres` left. The new
+   `RunDatabaseTests` test fails without the line that takes the context out (copy, 19:35). The
+   fail-once test is not in the build (it would fail every normal run), and reruns stay off: a
+   rerun hides a failure.
+3. The dev-engine check as written, on 8080, still cannot run: another program still listens on
+   `127.0.0.1:8080` (19:39:25, Verified), and it was not stopped. Not a code problem; the check
+   passes on 18080.
+4. The Maven Central settings applied only through `env.ps1` (`MAVEN_ARGS`), so a run without it,
+   such as M7's CI or M8a's image build, would skip the mirror. Before (19:30:01): with
+   `MAVEN_ARGS` holding only the local repository, `.\mvnw.cmd -B -o -X -pl engine
+   dependency:list -DincludeScope=test` logged that it read the user settings from
+   `%USERPROFILE%\.m2\settings.xml` (no such file), no mirror to Central, and that it could not
+   reach `repo.gradle.org`, `redshift`, `flyway-community-db-support`, `MavenFeed` and
+   `ossrh-snapshot` in offline mode (online, Maven would have asked them). Fix: `.mvn/maven.config`
+   passes `--settings=${maven.multiModuleProjectDirectory}/.mvn/settings.xml` to every Maven run
+   of the repository; `env.ps1` no longer passes `-s`. After: the same command logged "Reading
+   user settings from ...\SeatRush\.mvn\settings.xml", 17 "Using mirror central" lines (all five
+   repositories among them) and nothing unreachable, from the root (19:31:47) and from `engine/`
+   with `..\mvnw.cmd` (19:31:59). `%USERPROFILE%\.m2` still does not exist. Linux (CI) first runs
+   it in M7.
+5. The test database extension has no branch for an already-running database, which M7's native
+   job (`./mvnw -PnativeTest test` with a `postgres:18` service) needs: `RunDatabase.start`
+   accepts `zonky` and `testcontainers` and refuses anything else. Confirmed by reading it; not
+   changed in M1, whose "Do" and "Done when" have no native job, and which has no GraalVM or Docker
+   here to try one; which test classes run natively, and how zonky and Testcontainers stay out of
+   the native image, are M7's design. Recorded in M7's "Do" and in `ARCHITECTURE.md` Section 12.
 
 ### Found in M1 (2026-12-03), for later sessions
 
@@ -164,9 +247,18 @@ code; copies of `engine/` with one change were built from the scratchpad with `-
 - Flyway's parent POM (`flyway-parent-12.11.0`) declares four repositories besides Maven Central:
   Gradle's, an S3 bucket, GitHub Packages and a vendor feed (this line first said two). Maven
   asked each of them for a file, and GitHub Packages and the vendor feed answered 401, until
-  `.mvn/settings.xml` mirrored everything to Maven Central ("Review of M1", item 1). `env.ps1`
-  passes those settings and a local repository in `.tools/m2/repository`; nothing was written to
-  `%USERPROFILE%\.m2`.
+  `.mvn/settings.xml` mirrored everything to Maven Central ("Review of M1", item 1).
+  `.mvn/maven.config` passes those settings to every Maven run (until the second review, only
+  `env.ps1` did); `env.ps1` passes a local repository in `.tools/m2/repository`; nothing was
+  written to `%USERPROFILE%\.m2`.
+- Maven 3.10.2 reads `.mvn/maven.config` from the folder it takes as the project base (the first
+  folder with a `.mvn/`, going up from the `-f` POM's folder or the current one; else the current
+  one), one argument per line, skipping empty lines and `#` lines, and replaces `${...}` in
+  option values with properties such as `maven.multiModuleProjectDirectory`, that base folder
+  (read in its `MavenCli` and `mvn.cmd`; tried in the second review, item 4).
+- Windows PowerShell 5.1 splits an unquoted argument such as `-Dsurefire.rerunFailingTestsCount=1`
+  at the dot, and Maven then reported an unknown phase `.rerunFailingTestsCount=1` (19:29). Quote
+  `-D` arguments that contain dots.
 - Boot 4.2 serves the liveness and readiness groups under `/actuator/health` without a setting.
 - Mockito attached its agent at run time, which JDK 25 warns that future JDKs will refuse.
   Surefire now loads it with `-javaagent`, as Mockito's documentation says. One harmless JVM
@@ -178,11 +270,15 @@ code; copies of `engine/` with one change were built from the scratchpad with `-
   reach a running server's files ("Review of M1", item 3).
 - Stopping the dev engine. Spring Boot's shutdown hook closes the engine, then stops PostgreSQL.
   Tested with a JVM that ended by itself (`--spring.main.web-application-type=none`: 17:34 with
-  M1's first hook, 18:40 with the current one) and with Ctrl+C (18:41 and 18:43): the connection
-  pool shut down before PostgreSQL's fast shutdown, and none was left. A forced stop
-  (`taskkill /T /F`) or closing the console window ends the JVM before the hook runs and leaves 9
-  `postgres` processes; the next test run or dev start stops them (`verify` at 17:32,
-  `clean verify` at 18:35).
+  M1's first hook, 18:40 with the one of the first review) and with Ctrl+C (18:41 and 18:43, and
+  19:38 with the second review's code): the connection pool shut down before PostgreSQL's fast
+  shutdown, and none was left. Since the second review, `DevEngineApplicationTests` also checks
+  the handler that stops PostgreSQL. A forced stop (`taskkill /T /F`) or closing the console
+  window ends the JVM before the hook runs and leaves 9 `postgres` processes; the next test run or
+  dev start stops them (`verify` at 17:32, `clean verify` at 18:35).
+- Boot 4.2 adds its shutdown hook to the JVM only once `SpringApplication.run` has begun (read in
+  `SpringApplicationShutdownHook`), so Ctrl+C while the dev engine's PostgreSQL is still starting
+  would not stop it (not tried).
 - Ctrl+C from the agent's shell. The processes it starts ignore Ctrl+C, so M1's first try had no
   effect. What worked: a launcher that calls `SetConsoleCtrlHandler(NULL, FALSE)` (child processes
   inherit Ctrl+C handling) and starts the dev engine with `Start-Process` in its own hidden console;
@@ -192,11 +288,15 @@ code; copies of `engine/` with one change were built from the scratchpad with `-
 - Spring Boot runs its shutdown handlers newest first, once its contexts are closed. Its logging
   adds one during the start, so a handler added before the start runs after logging has stopped:
   PostgreSQL's last lines were missing from the dev engine's log (18:38). The dev engine adds its
-  PostgreSQL stop again once the engine is up.
+  PostgreSQL stop again once the engine is up (since the second review, before removing the first
+  registration, so one is always in place).
+- Spring Framework 7.1's test context cache restarts a cached context that is not running when a
+  test class uses it again (read in `DefaultContextCache`). A closed context left in it fails with
+  "LifecycleProcessor not initialized" ("Second review of M1", item 2).
 - `-Dseatrush.test.db=testcontainers` reaches the Testcontainers branch: Testcontainers 2.0.5
   stopped with "Could not find a valid Docker environment", as expected with no Docker here (17:32,
-  and again at 18:49 after the review fixes, with no embedded PostgreSQL started). Its first real
-  run is in CI (M7).
+  and again at 18:49 and 19:39 after each review's fixes, with no embedded PostgreSQL started).
+  Its first real run is in CI (M7).
 - The root `pom.xml` declares `spring-boot-maven-plugin`, skipped, because a goal given by prefix
   from the root also runs on the aggregator. Without it, `spring-boot:test-run` ran the dev engine
   and then failed on the root with "No plugin found for prefix 'spring-boot'" (17:34). M8a's
@@ -279,8 +379,8 @@ Each milestone is meant to fit one session. At the end of each:
 
 ### M1. Portable JDK and a Spring Boot skeleton that builds and tests here
 
-Built and checked 2026-12-03, then reviewed and fixed the same day (Status). One check is left:
-`/actuator/health` answering `404` on 8080 itself, once no other program holds that port.
+Built and checked 2026-12-03, then reviewed twice and fixed the same day (Status). One check is
+left: `/actuator/health` answering `404` on 8080 itself, once no other program holds that port.
 
 Do:
 
@@ -490,6 +590,14 @@ with Java 25 from `setup-java`; Worker tests; game build once it exists); `nativ
 code; actions pinned to commit SHAs; a short README with no numbers yet; `REPO_URL` for the
 engineer view's code links.
 
+From M1's second review: the native job needs a test database branch for its already-running
+`postgres:18` service (a URL and credentials given to the run, and a `close()` that leaves the
+service alone), since `RunDatabase.start` knows only `zonky` and `testcontainers`; decide which
+test classes run natively and keep zonky and Testcontainers out of that image. Leave Surefire's
+`rerunFailingTestsCount` off (a rerun hides a failure). `.mvn/maven.config` gives every run the
+Maven Central settings; check in the first CI log that every "Downloading from" line names
+`central`.
+
 Done when:
 
 - CI is green on `main`; the run URL is recorded here;
@@ -510,7 +618,8 @@ wrangler will use); `engine/Dockerfile` (stages `native-build`, `jvm`, final; ba
 digest); `entrypoint.sh` under `tini`, starting PostgreSQL through `gosu` and stopping the engine
 before PostgreSQL; PostgreSQL settings (`dynamic_shared_memory_type=mmap`,
 `synchronous_commit=off`, small memory); `image.yml` building both images through the script, with
-the smoke test and port checks.
+the smoke test and port checks. The build stage copies `.mvn/` whole: its `maven.config` is what
+gives `./mvnw` the Maven Central settings there (M1's second review).
 
 Done when:
 

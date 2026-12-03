@@ -19,7 +19,8 @@ import org.springframework.test.context.TestContextAnnotationUtils;
  *
  * <p>A test class annotated with {@code @WithTestDatabase} (itself or a class it is nested in)
  * gets a customizer that points its context's DataSource at the run's database and has the context
- * closed before that database stops ({@link RunDatabase}).
+ * closed, and taken out of Spring's test context cache, before that database stops
+ * ({@link RunDatabase}).
  *
  * <p>A {@code @SpringBootTest} class without it is refused before its context is built. Every such
  * class in this project needs the database, and without this check it would pass or fail
@@ -52,7 +53,7 @@ public final class TestDatabaseContextCustomizerFactory implements ContextCustom
 				.addFirst(new MapPropertySource("seatrush-test-database",
 						Map.of("spring.datasource.url", database.jdbcUrl(), "spring.datasource.username",
 								database.username(), "spring.datasource.password", database.password())));
-			run.closeBeforeTheDatabase(context);
+			run.closeBeforeTheDatabase(context, mergedConfig);
 		}
 
 		@Override

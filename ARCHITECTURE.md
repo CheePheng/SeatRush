@@ -780,9 +780,10 @@ the salt that makes them unlinkable is deleted after a day.
   `.dockerignore` keeps out `.git`, `.private`, `.tools`, `node_modules` and `target`. Base images
   are pinned by digest; M8a records them here.
 - Stage `native-build`: a GraalVM Community 25 builder runs `./mvnw -B -Pnative native:compile
-  -DskipTests` with the root `pom.xml`, `.mvn/` and `shared/show-settings.json` in the context. The
-  binary is built inside the Dockerfile so that the C library it links against is chosen in the
-  same file as the runtime image. Found in M1: a goal given by prefix from the root also runs on
+  -DskipTests` with the root `pom.xml`, `.mvn/` (the wrapper, and `maven.config` with the Maven
+  Central settings) and `shared/show-settings.json` in the context. The binary is built inside
+  the Dockerfile so that the C library it links against is chosen in the same file as the
+  runtime image. Found in M1: a goal given by prefix from the root also runs on
   the aggregator, so either add `-pl engine` or declare `native-maven-plugin` in the root
   `pom.xml` with the engine's version, as M1 did for `spring-boot:test-run`. Undeclared, the root
   resolved the newest plugin (1.1.20) while the engine uses 1.1.18 from Boot's parent.
@@ -1064,8 +1065,9 @@ list the portfolio. Production values:
   each start. Neither is configured, so there is no app secret.
 - GitHub Actions are pinned to commit SHAs, and base images to digests. Maven versions come from
   the Spring Boot BOM; npm from `package-lock.json`. The Maven Wrapper refuses a Maven download
-  whose SHA-256 differs from `distributionSha256Sum`, and on this machine every Maven download
-  comes from Maven Central (`.mvn/settings.xml`, Section 13).
+  whose SHA-256 differs from `distributionSha256Sum`, and every Maven run of the repository takes
+  its downloads from Maven Central only (`.mvn/settings.xml`, passed by `.mvn/maven.config`,
+  Section 13). Checked on this machine; CI first runs it in M7.
 
 ### Privacy
 
@@ -1096,7 +1098,7 @@ Run Java builds from PowerShell with the portable JDK (`scripts/env.ps1`). Run e
 | Fault injection | Bank answers late, connection dropped, callbacks duplicated and reordered, reconciler stopped mid-step and rerun | Here and CI |
 | Checker must fail | The end-of-show check run against a deliberately broken booking path must report seats with two tickets (6.5) | Here and CI |
 | API contract | Every endpoint and every error code over HTTP on random ports; `/bank/*` and `/actuator/*` are `404` on the API port and `/api/*` on the other two; the load-test routes are `404` without their profile; one example `/state` response, checked by the engine's tests and parsed by the game's tests | Here and CI |
-| Native | `./mvnw -PnativeTest test` with a `postgres:18` service container | CI, weekly from M7 and on `pom.xml` changes |
+| Native | `./mvnw -PnativeTest test` with a `postgres:18` service container. The test database extension (M1) only starts zonky or Testcontainers; M7 adds a branch that uses an already-running database at a given URL | CI, weekly from M7 and on `pom.xml` changes |
 | Worker | Vitest on pure modules: routing, origin check, header allowlist, IPv6 /64 keys, limits, the budget from stored intervals, idle-stop decisions from engine reports (an open engineer view included), the uptime cap and drain, show-less wakes, a throwing alarm handler (the next alarm is still set; a request re-arms a missing one), salt and hash, header template, the constant name and location hint; a fake container port | Here and CI |
 | End to end, local | `wrangler dev` with the dev config, the engine on `localhost:8080` and `8081`, `node scripts/play.mjs http://localhost:8787` plays a full show and prints the result | Here |
 | Game | Type checks, state-machine unit tests, and browser checks in the installed Edge or Chrome (Playwright): 390x844, 844x390, 1440x900, reduced motion, a cross-origin frame with the portfolio's sandbox attributes, keyboard-only play, the first screen with the engine stopped, focus moves that don't scroll the host page, `away` and `leave` sent with `keepalive`, no console errors or CSP violations | Here and CI |
@@ -1109,7 +1111,7 @@ Testcontainers branch uses the same hand-over instead of `@ServiceConnection`, b
 `@ServiceConnection` ties a container to a Spring context, and the plan is one database per run
 whichever branch runs.
 
-Changed after M1's review, in the test code only:
+Changed after M1's two reviews, in the test code only:
 
 - Spring gets the database's URL from a context customizer (`TestDatabaseContextCustomizerFactory`,
   in `META-INF/spring.factories`), not from `spring.datasource.*` system properties. Only contexts
@@ -1120,6 +1122,10 @@ Changed after M1's review, in the test code only:
   before it stops. Spring keeps test contexts cached until the JVM exits, so before the change
   PostgreSQL stopped under their open connection pools; from M2, sweepers, the reconciler and bots
   would have met a stopped database at the end of every run.
+- Those contexts also leave Spring's test context cache (second review). The cache lives as long
+  as the JVM, so a second run in the same JVM (Surefire rerunning failed tests, a JUnit suite)
+  started a new database but got the first run's closed contexts back, and failed. Reruns stay
+  off all the same: a rerun hides a failure.
 - zonky keeps its binaries and data in `.tools/embedded-pg` (gitignored), never in the system temp
   folder and no longer in `engine/target`: after a forced stop of the dev engine, `mvn clean`
   deleted the running server's lock and pid files but not its folder, and the server could then
@@ -1188,23 +1194,27 @@ wrangler.jsonc     production config; wrangler.dev.jsonc for local work
   `https://api.adoptium.net/v3/binary/latest/25/ga/windows/x64/jdk/hotspot/normal/eclipse`, checks
   it with `Get-FileHash` against the published `.sha256.txt`, and extracts it into `.tools/jdk-25`.
   `scripts/env.ps1` sets `JAVA_HOME`, `PATH` and `MAVEN_USER_HOME=.tools/m2` for the session, and
-  `MAVEN_ARGS` with `-s .mvn/settings.xml` and a local repository in `.tools/m2/repository`. Added
-  in M1: Flyway's parent POM declares four repositories besides Central (Gradle's, an S3 bucket,
-  GitHub Packages and a vendor feed), and Maven asked each of them for a file until the settings
-  mirrored everything to Maven Central; and Maven's default local repository is outside the
-  project. (M1 first said two repositories; its review corrected that.) A new Windows PowerShell
-  window here has the Restricted execution policy, so run
-  `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in it before dot-sourcing.
+  `MAVEN_ARGS` with a local repository in `.tools/m2/repository`, because Maven's default local
+  repository is outside the project. The Maven settings (`.mvn/settings.xml`: every repository
+  mirrored to Maven Central) come from `.mvn/maven.config`, which Maven reads on every run of the
+  repository, with or without `env.ps1` (checked here; CI and image builds first use it in M7 and
+  M8a). Added in M1: Flyway's parent POM declares four repositories besides Central (Gradle's, an
+  S3 bucket, GitHub Packages and a vendor feed), and Maven asked each of them for a file until the
+  settings mirrored everything to Maven Central. (M1 first said two repositories, and first passed
+  the settings through `env.ps1` only, so runs without it skipped the mirror; its two reviews
+  corrected both.) A new Windows PowerShell window here has the Restricted execution policy, so
+  run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in it before dot-sourcing.
 - Engine: `.\mvnw.cmd spring-boot:test-run` starts a dev app (in `src/test`) with zonky PostgreSQL
   18, the API on `localhost:8080`, management on `localhost:8081` and Pretend Bank on
   `127.0.0.1:8090`. `scripts/play.mjs` sends `X-Visitor` and `X-Engine-Api` itself when it talks
   to the engine directly. If another program holds a port, add
   `"-Dspring-boot.run.arguments=--server.port=18080"` (M1 had to: another program here listens on
-  `127.0.0.1:8080`). Stop it with Ctrl+C (tested in M1's review): Boot's shutdown hook closes the
-  engine, then stops PostgreSQL. A forced stop, or closing its console window, kills the JVM
-  before that hook runs; the next test run or dev start stops that PostgreSQL, `clean verify`
-  included, since it lives in `.tools/embedded-pg` and not in `target/`. By hand: `pg_ctl -D
-  <data-dir> -m fast stop` from `.tools/embedded-pg/PG-*/bin`.
+  `127.0.0.1:8080`). Stop it with Ctrl+C: Boot's shutdown hook closes the engine, then runs Boot's
+  shutdown handlers, one of which stops PostgreSQL (a unit test checks that handler against the
+  way Boot runs them; Ctrl+C itself was tried by hand in M1's reviews). A forced stop, or closing
+  its console window, kills the JVM before that hook runs; the next test run or dev start stops
+  that PostgreSQL, `clean verify` included, since it lives in `.tools/embedded-pg` and not in
+  `target/`. By hand: `pg_ctl -D <data-dir> -m fast stop` from `.tools/embedded-pg/PG-*/bin`.
 - Worker: `npx wrangler dev -c wrangler.dev.jsonc`. That config has no `containers` block; its
   Durable Object uses an HTTP transport to `ENGINE_URL` and `ENGINE_MGMT_URL`
   (`http://localhost:8080` and `http://localhost:8081`, from `.dev.vars`) instead of

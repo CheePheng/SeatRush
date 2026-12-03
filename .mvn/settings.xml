@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Maven settings for this repository; scripts/env.ps1 passes them with -s.
+<!-- Maven settings for this repository. .mvn/maven.config passes them (as -s) to every Maven run
+     of the repository, the wrapper's from any folder of it included, with or without
+     scripts/env.ps1, so CI and image builds use them too.
 
      Every download comes from Maven Central. Flyway's parent POM (flyway-parent-12.11.0) declares
      four repositories besides Central (Gradle's, an S3 bucket, GitHub Packages and a vendor feed),
