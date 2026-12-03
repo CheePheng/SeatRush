@@ -34,6 +34,13 @@
 		<!-- The database the tests run on: zonky (an embedded PostgreSQL 18, the default; no Docker)
 		     or testcontainers (postgres:18 in Docker, for CI). Choose with -Dseatrush.test.db=... -->
 		<seatrush.test.db>zonky</seatrush.test.db>
+		<!-- Where the embedded PostgreSQL unpacks its binaries and keeps its data directories, for
+		     the tests and the dev engine: the repository's .tools/ (gitignored), not the system temp
+		     folder, and not target/. After a forced stop of the dev engine, mvn clean would delete the
+		     running server's lock and pid files but not its folder, and the server could then be
+		     neither found nor stopped until it notices its pid file is gone (it checks once a
+		     minute) and stops itself. -->
+		<seatrush.test.pg.dir>${project.basedir}/../.tools/embedded-pg</seatrush.test.pg.dir>
 		<embedded-postgres.version>2.2.2</embedded-postgres.version>
 		<embedded-postgres-binaries.version>18.7.0</embedded-postgres-binaries.version>
 	</properties>
@@ -142,9 +149,9 @@
 				<artifactId>spring-boot-maven-plugin</artifactId>
 				<configuration>
 					<!-- For spring-boot:test-run, which starts DevEngineApplication (src/test): the
-					     embedded PostgreSQL unpacks into target/, not the system temp folder. -->
+					     embedded PostgreSQL's folder, the same as the tests'. -->
 					<systemPropertyVariables>
-						<seatrush.test.pg.dir>${project.build.directory}/embedded-pg</seatrush.test.pg.dir>
+						<seatrush.test.pg.dir>${seatrush.test.pg.dir}</seatrush.test.pg.dir>
 					</systemPropertyVariables>
 				</configuration>
 			</plugin>
@@ -169,7 +176,9 @@
 					<argLine>-javaagent:${org.mockito:mockito-core:jar}</argLine>
 					<systemPropertyVariables>
 						<seatrush.test.db>${seatrush.test.db}</seatrush.test.db>
-						<seatrush.test.pg.dir>${project.build.directory}/embedded-pg</seatrush.test.pg.dir>
+						<seatrush.test.pg.dir>${seatrush.test.pg.dir}</seatrush.test.pg.dir>
+						<!-- For tests that check paths against it, or write scratch files under it. -->
+						<seatrush.build.dir>${project.build.directory}</seatrush.build.dir>
 					</systemPropertyVariables>
 				</configuration>
 			</plugin>

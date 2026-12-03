@@ -1,23 +1,23 @@
 package dev.seatrush.engine.testdb;
 
 import org.junit.jupiter.api.extension.BeforeAllCallback;
-import org.junit.jupiter.api.extension.ExtensionConfigurationException;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.extension.ExtensionContext.Namespace;
 import org.junit.jupiter.api.extension.TestInstanceFactoryContext;
 import org.junit.jupiter.api.extension.TestInstancePreConstructCallback;
 
 /**
- * Starts one PostgreSQL 18 for the whole test run and points Spring's DataSource at it.
+ * Starts one PostgreSQL 18 for the whole test run, and stops it when the run ends.
  *
- * <p>The configuration parameter (or system property) {@value #SELECTOR} chooses the database:
- * {@code zonky}, the default, runs an embedded PostgreSQL 18 with no Docker; {@code testcontainers}
- * runs {@code postgres:18} in Docker, for CI. The database is kept in the root extension store,
- * so every test class of the run shares it and JUnit stops it when the run ends.
+ * <p>The system property {@value #SELECTOR} chooses the database: {@code zonky}, the default, runs
+ * an embedded PostgreSQL 18 with no Docker; {@code testcontainers} runs {@code postgres:18} in
+ * Docker, for CI. The database ({@link RunDatabase}) is kept in the root extension store, so every
+ * test class of the run shares it, and JUnit closes it when the run ends: first the Spring contexts
+ * built on it, then the database.
  *
- * <p>Its URL and credentials are published as {@code spring.datasource.*} system properties,
- * which Spring ranks above {@code application.properties}. They are set before any Spring test
- * context of the run is built, and they never change within a run, so cached contexts stay valid.
+ * <p>Spring contexts get its URL and credentials from {@link TestDatabaseContextCustomizerFactory},
+ * not from system properties, so a context only ever sees the database if its test class asked for
+ * it with {@link WithTestDatabase}.
  */
 public final class TestDatabaseExtension implements BeforeAllCallback, TestInstancePreConstructCallback {
 
@@ -41,22 +41,9 @@ public final class TestDatabaseExtension implements BeforeAllCallback, TestInsta
 	}
 
 	private static void ensureStarted(ExtensionContext context) {
-		String kind = context.getConfigurationParameter(SELECTOR).orElse("zonky");
-		TestDatabase database = context.getRoot()
+		context.getRoot()
 			.getStore(NAMESPACE)
-			.computeIfAbsent(TestDatabase.class, (key) -> start(kind), TestDatabase.class);
-		System.setProperty("spring.datasource.url", database.jdbcUrl());
-		System.setProperty("spring.datasource.username", database.username());
-		System.setProperty("spring.datasource.password", database.password());
-	}
-
-	static TestDatabase start(String kind) {
-		return switch (kind) {
-			case "zonky" -> ZonkyDatabase.start(true);
-			case "testcontainers" -> TestcontainersDatabase.start();
-			default -> throw new ExtensionConfigurationException(
-					"Unknown " + SELECTOR + "=" + kind + "; use zonky (the default) or testcontainers");
-		};
+			.computeIfAbsent(RunDatabase.class, (key) -> RunDatabase.obtain(), RunDatabase.class);
 	}
 
 }

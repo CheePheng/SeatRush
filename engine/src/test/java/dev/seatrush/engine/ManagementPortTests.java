@@ -17,11 +17,15 @@ import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The management server has its own port and exposes only health (ARCHITECTURE.md D37). Both
- * ports are random here, so the tests never collide with a dev engine on 8080 and 8081.
+ * The management server has its own port and exposes only health (ARCHITECTURE.md D37), over
+ * HTTP. Both ports are random here, so the tests never collide with a dev engine on 8080 and 8081.
+ * The tests run on the shipped management settings: Spring Boot's test support moves the
+ * management server to a random port of its own only because the shipped settings give it one
+ * (8081). Without that setting, health would be served on the API port, and these tests would
+ * fail. {@link ShippedSettingsTests} checks the port numbers themselves.
  */
 @WithTestDatabase
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "management.server.port=0")
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
 class ManagementPortTests {
 
 	private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
@@ -49,8 +53,10 @@ class ManagementPortTests {
 
 	@Test
 	void theManagementPortExposesNothingButHealth() throws Exception {
-		for (String path : List.of("/actuator/info", "/actuator/env", "/actuator/beans", "/actuator/configprops",
-				"/actuator/metrics", "/actuator/loggers", "/actuator/threaddump", "/actuator/heapdump")) {
+		// "/actuator" is the endpoint links page, turned off with discovery.
+		for (String path : List.of("/actuator", "/actuator/info", "/actuator/env", "/actuator/beans",
+				"/actuator/configprops", "/actuator/metrics", "/actuator/loggers", "/actuator/threaddump",
+				"/actuator/heapdump")) {
 			assertThat(get(this.managementPort, path).statusCode()).as(path).isEqualTo(404);
 		}
 	}

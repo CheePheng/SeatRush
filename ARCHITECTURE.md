@@ -821,6 +821,12 @@ A filter checks each request's local port against this table. Tests check that `
 on the address the traffic comes from. The engine logs the remote address of its first API request
 once per start, and M9 records what it is.
 
+Found in M1's review: Boot also serves an endpoint links page at `/actuator` on 8081; it is off
+(`management.endpoints.web.discovery.enabled=false`), and a test checks its `404`. Spring's
+`/error` route still answers on every port (`200` with status 999 on 8081, `500` on 8080); M3's
+port filter and M5's port tests cover it. `ShippedSettingsTests` checks the port numbers as
+shipped, since the HTTP tests run on random ports.
+
 The engine report, `GET /actuator/engine` on 8081: `{ apiVersion, runningShows, idleForMs,
 showRanSinceStart, shows: [{ showId, visitor, runningForMs }], stats }`. `idleForMs` is the time
 since the last show ended, or since start if none has run, and 0 while one runs. It is a duration,
@@ -1097,13 +1103,28 @@ Run Java builds from PowerShell with the portable JDK (`scripts/env.ps1`). Run e
 
 The engine's database tests pick zonky or Testcontainers through one JUnit 6 extension, not
 `embedded-database-spring-test`, which lists Spring Boot only up to 4.0. The extension
-(`TestDatabaseExtension`, applied with `@WithTestDatabase`) starts one database per run in JUnit's
-root store, which stops it at the end of the run, and hands its URL to Spring as
-`spring.datasource.*` system properties. Changed in M1: the Testcontainers branch uses the same
-hand-over instead of `@ServiceConnection`, because `@ServiceConnection` ties a container to a
-Spring context, and the plan is one database per run whichever branch runs. zonky keeps its
-binaries and data under `engine/target/embedded-pg`, never in the system temp folder, and each
-start first stops any PostgreSQL that a killed JVM left there.
+(`TestDatabaseExtension`, applied with `@WithTestDatabase`) starts one database per run
+(`RunDatabase`) in JUnit's root store, which closes it at the end of the run. Changed in M1: the
+Testcontainers branch uses the same hand-over instead of `@ServiceConnection`, because
+`@ServiceConnection` ties a container to a Spring context, and the plan is one database per run
+whichever branch runs.
+
+Changed after M1's review, in the test code only:
+
+- Spring gets the database's URL from a context customizer (`TestDatabaseContextCustomizerFactory`,
+  in `META-INF/spring.factories`), not from `spring.datasource.*` system properties. Only contexts
+  of `@WithTestDatabase` classes see the database, and a `@SpringBootTest` class without the
+  annotation is refused before its context is built. With system properties, such a class passed
+  or failed depending on which classes ran before it.
+- At the end of the run, the Spring contexts built on the database are closed, newest first,
+  before it stops. Spring keeps test contexts cached until the JVM exits, so before the change
+  PostgreSQL stopped under their open connection pools; from M2, sweepers, the reconciler and bots
+  would have met a stopped database at the end of every run.
+- zonky keeps its binaries and data in `.tools/embedded-pg` (gitignored), never in the system temp
+  folder and no longer in `engine/target`: after a forced stop of the dev engine, `mvn clean`
+  deleted the running server's lock and pid files but not its folder, and the server could then
+  be neither found nor stopped. Each start first stops any PostgreSQL that a killed JVM left there.
+  That clean-up is best effort: whatever fails in it is logged, and the start goes on.
 
 ### Load test (D33, D34)
 
@@ -1168,18 +1189,22 @@ wrangler.jsonc     production config; wrangler.dev.jsonc for local work
   it with `Get-FileHash` against the published `.sha256.txt`, and extracts it into `.tools/jdk-25`.
   `scripts/env.ps1` sets `JAVA_HOME`, `PATH` and `MAVEN_USER_HOME=.tools/m2` for the session, and
   `MAVEN_ARGS` with `-s .mvn/settings.xml` and a local repository in `.tools/m2/repository`. Added
-  in M1: Flyway's parent POM declares two more repositories, which Maven contacted until the
-  settings mirrored everything to Maven Central, and Maven's default local repository is outside
-  the project. A new Windows PowerShell window here has the Restricted execution policy, so run
+  in M1: Flyway's parent POM declares four repositories besides Central (Gradle's, an S3 bucket,
+  GitHub Packages and a vendor feed), and Maven asked each of them for a file until the settings
+  mirrored everything to Maven Central; and Maven's default local repository is outside the
+  project. (M1 first said two repositories; its review corrected that.) A new Windows PowerShell
+  window here has the Restricted execution policy, so run
   `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in it before dot-sourcing.
 - Engine: `.\mvnw.cmd spring-boot:test-run` starts a dev app (in `src/test`) with zonky PostgreSQL
   18, the API on `localhost:8080`, management on `localhost:8081` and Pretend Bank on
   `127.0.0.1:8090`. `scripts/play.mjs` sends `X-Visitor` and `X-Engine-Api` itself when it talks
   to the engine directly. If another program holds a port, add
   `"-Dspring-boot.run.arguments=--server.port=18080"` (M1 had to: another program here listens on
-  `127.0.0.1:8080`). Stop it with Ctrl+C. A forced stop, or closing its console window, kills the
-  JVM before its shutdown hook stops PostgreSQL; the next test run or dev start stops that
-  PostgreSQL, or `pg_ctl -D <data-dir> -m fast stop` from `engine/target/embedded-pg/PG-*/bin`.
+  `127.0.0.1:8080`). Stop it with Ctrl+C (tested in M1's review): Boot's shutdown hook closes the
+  engine, then stops PostgreSQL. A forced stop, or closing its console window, kills the JVM
+  before that hook runs; the next test run or dev start stops that PostgreSQL, `clean verify`
+  included, since it lives in `.tools/embedded-pg` and not in `target/`. By hand: `pg_ctl -D
+  <data-dir> -m fast stop` from `.tools/embedded-pg/PG-*/bin`.
 - Worker: `npx wrangler dev -c wrangler.dev.jsonc`. That config has no `containers` block; its
   Durable Object uses an HTTP transport to `ENGINE_URL` and `ENGINE_MGMT_URL`
   (`http://localhost:8080` and `http://localhost:8081`, from `.dev.vars`) instead of
@@ -1247,7 +1272,7 @@ deploy`. Test it once before relying on it.
 | M9 | Approve the first deploy (a placeholder page plus the API). |
 | M10 | Approve the invented names and the look (Section 15). They live in one copy file, so a change later is cheap. |
 | M14 | Approve the production deploy of the game, a short live capacity check (a few scripted shows), and recording one live show for the replay. |
-| M15 | Approve the portfolio entry, the CV line and the portfolio deploy, and try the game on your own phone. |
+| M15 | Approve the portfolio entry and the portfolio deploy, and try the game on your own phone. |
 | Only if needed | Add an SSH public key for `wrangler containers ssh`; approve a live load test (not planned). |
 
 ## 14. Unknowns and how they get settled

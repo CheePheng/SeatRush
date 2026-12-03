@@ -2,12 +2,13 @@ package dev.seatrush.engine;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 import dev.seatrush.engine.testdb.TestDatabase;
 import dev.seatrush.engine.testdb.ZonkyDatabase;
 
 import org.springframework.boot.SpringApplication;
-import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.boot.SpringApplicationShutdownHandlers;
 
 /**
  * The engine for local development. {@code .\mvnw.cmd spring-boot:test-run} starts this class: an
@@ -15,10 +16,11 @@ import org.springframework.context.ConfigurableApplicationContext;
  * and the management server on 8081. Other ports: add
  * {@code "-Dspring-boot.run.arguments=--server.port=18080"}, for example.
  *
- * <p>Ctrl+C stops both, and the database is thrown away, as it is when the real container sleeps.
- * A forced stop, or closing the console window on Windows, ends the JVM before this shutdown hook
- * runs and leaves PostgreSQL running; the next test run or dev start stops it (see
- * {@link ZonkyDatabase}).
+ * <p>On Ctrl+C, or any other normal JVM shutdown, Spring Boot's shutdown hook closes the engine,
+ * then stops PostgreSQL, and the database is thrown away, as it is when the real container sleeps
+ * (both tested on Windows; see TASKS.md). A forced stop, or closing the console window on Windows,
+ * ends the JVM before any hook runs and leaves PostgreSQL running; the next test run or dev start
+ * stops it (see {@link ZonkyDatabase}).
  */
 public final class DevEngineApplication {
 
@@ -26,19 +28,37 @@ public final class DevEngineApplication {
 	}
 
 	public static void main(String[] args) {
-		ZonkyDatabase database = ZonkyDatabase.start(false);
+		start(args, ZonkyDatabase.start(false),
+				(engineArgs) -> SpringApplication.from(EngineApplication::main).run(engineArgs));
+	}
+
+	/**
+	 * Starts the engine on a running database. Every step after the database started is inside the
+	 * {@code try}: a failed start, whether an exception or an Error (such as a missing class),
+	 * stops the database at once.
+	 */
+	static void start(String[] args, TestDatabase database, Consumer<String[]> engine) {
+		Runnable stopDatabase = database::close;
 		try {
-			ConfigurableApplicationContext context = SpringApplication.from(EngineApplication::main)
-				.run(withDatabase(args, database))
-				.getApplicationContext();
-			// One hook, in this order, so the engine's pool closes while PostgreSQL still runs.
-			Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-				context.close();
-				database.close();
-			}, "dev-engine-stop"));
+			// Boot runs its shutdown handlers once it has closed the engine's context, so the
+			// engine's connection pool closes while PostgreSQL still runs. (After a failed start,
+			// the handler's second close does nothing.)
+			SpringApplicationShutdownHandlers handlers = SpringApplication.getShutdownHandlers();
+			handlers.add(stopDatabase);
+			engine.accept(withDatabase(args, database));
+			// Handlers run newest first. Registered again now, after the one Boot's logging added
+			// during the start, this one runs while logging still works, so PostgreSQL's last
+			// lines reach the log.
+			handlers.remove(stopDatabase);
+			handlers.add(stopDatabase);
 		}
-		catch (RuntimeException ex) {
-			database.close();
+		catch (Throwable ex) {
+			try {
+				database.close();
+			}
+			catch (RuntimeException closeFailure) {
+				ex.addSuppressed(closeFailure);
+			}
 			throw ex;
 		}
 	}
@@ -48,8 +68,6 @@ public final class DevEngineApplication {
 		all.add("--spring.datasource.url=" + database.jdbcUrl());
 		all.add("--spring.datasource.username=" + database.username());
 		all.add("--spring.datasource.password=" + database.password());
-		// The hook above closes the engine; Spring's own hook would race PostgreSQL's stop.
-		all.add("--spring.main.register-shutdown-hook=false");
 		return all.toArray(String[]::new);
 	}
 
