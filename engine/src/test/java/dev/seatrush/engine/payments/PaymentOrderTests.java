@@ -40,6 +40,7 @@ class PaymentOrderTests extends PaymentTestSupport {
 		assertThat(body).containsEntry("status", "captured")
 			.containsEntry("settledBy", "answer")
 			.containsEntry("recoveredFromTimeout", false)
+			.containsEntry("retryFoundCharge", null)
 			.containsEntry("chargeCount", 1);
 		assertThat(body.get("ticket")).asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
 			.containsEntry("seatId", 2)
@@ -81,6 +82,7 @@ class PaymentOrderTests extends PaymentTestSupport {
 		Map<String, Object> captured = body(retry);
 		assertThat(captured).containsEntry("settledBy", "retry")
 			.containsEntry("recoveredFromTimeout", true)
+			.containsEntry("retryFoundCharge", true)
 			.containsEntry("chargeCount", 1);
 		assertThat(retry.replayed()).isFalse();
 		// The retry came back before the bank's late answer would have.
@@ -92,6 +94,39 @@ class PaymentOrderTests extends PaymentTestSupport {
 		assertThat(replay.replayed()).isTrue();
 		assertThat(replay.status()).isEqualTo(201);
 		assertThat(replay.body()).isEqualTo(retry.body());
+	}
+
+	/**
+	 * A retry after a first call that never reached the bank (its connection dropped): no earlier try
+	 * charged the key, so the retry's own call makes the charge, and the answer says so with
+	 * {@code retryFoundCharge: false} (from M3's second review: the {@code 201} did not say whether a
+	 * retry found an earlier try's charge or made one, and Appendix A's line for a retry says it found
+	 * one). It is stored with the payment, so a second key for the hold gets the same answer.
+	 */
+	@Test
+	void aRetryAfterAFirstCallThatNeverReachedTheBankMakesTheChargeAndSaysSo() {
+		Scene scene = scene(new Hall(1, 3), 1);
+		HoldOutcome.Held held = hold(scene, 0, 2);
+		String key = key();
+		this.bank.dropNextChargeOf(scene.buyer(0));
+		PaymentAnswer first = pay(scene, 0, key, held, false);
+		assertThat(first.status()).isEqualTo(202);
+		assertThat(body(first)).containsEntry("reason", "bank_error");
+		UUID paymentId = UUID.fromString((String) body(first).get("paymentId"));
+		assertThat(bankRow(paymentId)).isEmpty();
+
+		PaymentAnswer retry = pay(scene, 0, key, held, false);
+		System.out.println("payments: a retry after a first call that never reached the bank: " + retry);
+		assertThat(retry.status()).isEqualTo(201);
+		Map<String, Object> captured = body(retry);
+		assertThat(captured).containsEntry("paymentId", paymentId.toString())
+			.containsEntry("settledBy", "retry")
+			.containsEntry("recoveredFromTimeout", true)
+			.containsEntry("retryFoundCharge", false)
+			.containsEntry("chargeCount", 1);
+		assertOneChargeOneTicket(scene, held, ticketId(captured));
+		PaymentAnswer otherKey = pay(scene, 0, key(), held, false);
+		assertThat(otherKey.body()).as("a second key's answer for the same payment").isEqualTo(retry.body());
 	}
 
 	/**
@@ -124,7 +159,9 @@ class PaymentOrderTests extends PaymentTestSupport {
 		System.out.println("payments: the request that timed out then answered: " + answer);
 		assertThat(answer.status()).isEqualTo(201);
 		Map<String, Object> captured = body(answer);
-		assertThat(captured).containsEntry("settledBy", "callback").containsEntry("recoveredFromTimeout", false);
+		assertThat(captured).containsEntry("settledBy", "callback")
+			.containsEntry("recoveredFromTimeout", false)
+			.containsEntry("retryFoundCharge", null);
 		assertThat(payment(paymentId).timedOut()).isFalse();
 		assertThat(ticketId(captured)).isEqualTo(callback.get("ticketId"));
 		assertOneChargeOneTicket(scene, held, ticketId(captured));
@@ -211,7 +248,9 @@ class PaymentOrderTests extends PaymentTestSupport {
 		PaymentAnswer retry = pay(scene, 0, key, held, true);
 		assertThat(retry.status()).isEqualTo(201);
 		Map<String, Object> captured = body(retry);
-		assertThat(captured).containsEntry("settledBy", "reconciler").containsEntry("recoveredFromTimeout", true);
+		assertThat(captured).containsEntry("settledBy", "reconciler")
+			.containsEntry("recoveredFromTimeout", true)
+			.containsEntry("retryFoundCharge", null);
 		assertThat(ticketId(captured)).isEqualTo(reconcilerTicket);
 		assertOneChargeOneTicket(scene, held, reconcilerTicket);
 	}

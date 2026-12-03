@@ -6,10 +6,11 @@ package dev.seatrush.engine.payments;
  * @param charges the bank's charges in the show, refunded ones included, voids not
  * @param tickets tickets issued
  * @param refunds charges the bank refunded
- * @param chargedTwice buyers whose net charges (charges less refunds) exceed the price times their
- * tickets
+ * @param chargedTwice buyers with two or more net charges (charges the bank has not refunded); a
+ * buyer has at most one ticket
  * @param chargesWithoutTicketOrRefund charges with neither a ticket nor a refund
- * @param ticketsWithoutOneCharge tickets without exactly one net charge at the price
+ * @param ticketsWithoutOneCharge tickets without exactly one net charge at the price from their own
+ * buyer
  */
 public record MoneyCheckResult(long charges, long tickets, long refunds, long chargedTwice,
 		long chargesWithoutTicketOrRefund, long ticketsWithoutOneCharge) {

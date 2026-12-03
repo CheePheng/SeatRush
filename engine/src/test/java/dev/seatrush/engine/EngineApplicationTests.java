@@ -42,8 +42,9 @@ class EngineApplicationTests {
 				SELECT version FROM flyway_schema_history
 				WHERE success AND version IS NOT NULL
 				ORDER BY installed_rank""").query(String.class).list();
-		// V1 to V3 from db/migration; V4, Pretend Bank's schema, from db/bank.
-		assertThat(applied).containsExactly("1", "2", "3", "4");
+		// V1 to V3 from db/migration; V4, Pretend Bank's schema, from db/bank; V5 (a payment column, from
+		// M3's second review) from db/migration.
+		assertThat(applied).containsExactly("1", "2", "3", "4", "5");
 		String note = this.jdbc.sql("SELECT note FROM schema_baseline WHERE id = 1").query(String.class).single();
 		assertThat(note).isEqualTo("Seat Rush engine schema");
 		List<String> tables = this.jdbc.sql("""

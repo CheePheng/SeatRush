@@ -15,10 +15,13 @@ import org.springframework.stereotype.Component;
  * only where the bank's key equals the engine's payment id.
  *
  * <p>A net charge is a charge the bank has not refunded (a void is no charge). Every ticket has
- * exactly one net charge at the price ({@code ticketsWithoutOneCharge}); no buyer's net charges
- * exceed the price times their tickets ({@code chargedTwice}); every charge has a ticket or a refund
- * ({@code chargesWithoutTicketOrRefund}). M4 runs it, with the seat part, once the reconciler has
- * settled the show's payments.
+ * exactly one net charge at the price, from its own buyer ({@code ticketsWithoutOneCharge}); no buyer
+ * has two or more net charges ({@code chargedTwice}; a buyer has at most one ticket); every charge
+ * has a ticket or a refund ({@code chargesWithoutTicketOrRefund}). Changed after M3's second review:
+ * {@code chargedTwice} counted buyers whose net charges exceeded the price times their tickets, so a
+ * buyer charged once without a ticket counted as charged twice. The first and third counts together
+ * still give that rule: with both at 0, each net charge is the price, from the buyer of a ticket of
+ * its own. M4 runs it, with the seat part, once the reconciler has settled the show's payments.
  */
 @Component
 public class MoneyCheck {
@@ -37,17 +40,14 @@ public class MoneyCheck {
 			SELECT (SELECT count(*) FROM charges) AS charges,
 			       (SELECT count(*) FROM show_tickets) AS tickets,
 			       (SELECT count(*) FROM charges WHERE refunded) AS refunds,
-			       (SELECT count(*) FROM (SELECT n.payer_ref
-			                                FROM net n
-			                               GROUP BY n.payer_ref
-			                              HAVING sum(n.amount_coins) > :price * (SELECT count(*) FROM show_tickets t
-			                                                                      WHERE t.buyer_id::text = n.payer_ref))
-			                         AS over) AS charged_twice,
+			       (SELECT count(*) FROM (SELECT n.payer_ref FROM net n GROUP BY n.payer_ref HAVING count(*) >= 2)
+			                         AS twice) AS charged_twice,
 			       (SELECT count(*) FROM net n
 			         WHERE NOT EXISTS (SELECT 1 FROM show_tickets t WHERE t.payment_id = n.key))
 			           AS charges_without_ticket_or_refund,
 			       (SELECT count(*) FROM show_tickets t
-			         WHERE (SELECT count(*) FROM net n WHERE n.key = t.payment_id AND n.amount_coins = :price) <> 1)
+			         WHERE (SELECT count(*) FROM net n
+			                 WHERE n.key = t.payment_id AND n.amount_coins = :price AND n.payer_ref = t.buyer_id::text) <> 1)
 			           AS tickets_without_one_charge""";
 
 	private static final Logger logger = LoggerFactory.getLogger(MoneyCheck.class);

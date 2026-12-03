@@ -191,8 +191,8 @@ saying why.
 3. Try again: the same request with K. The engine finds the payment `UNKNOWN`, asks the bank again
    with the same bank key, and the bank returns the existing charge with `replayed: true`.
    `settle(payment, charge, "retry")` sells the seat and issues the ticket in one transaction. The
-   answer is `201` with the ticket, `chargeCount: 1`, `recoveredFromTimeout: true` and
-   `settledBy: "retry"`.
+   answer is `201` with the ticket, `chargeCount: 1`, `recoveredFromTimeout: true`,
+   `settledBy: "retry"` and `retryFoundCharge: true` (Section 5).
 4. The callback arrives about 10 s later. `settle()` finds the payment `CAPTURED` and changes
    nothing; its second copy is dropped by the event table. So duplicate delivery happens in every
    show the visitor pays in.
@@ -272,7 +272,8 @@ routes `/test`, and a contract test checks both routes answer `404` without it.
 
 `estimateBasis` is `measured`, `gate_rate` (less than 2 s of history) or `none` (the rate is 0,
 and `estimateMs` is null). Once the visitor has paid, `you.payment` is `{ paymentId, status,
-staged, settledBy, refund }`.
+staged, settledBy, retryFoundCharge, refund }` (`retryFoundCharge` added after M3's second review,
+so the page's words for a retry survive a reload).
 
 `result`, once the end-of-show check has run:
 
@@ -294,7 +295,7 @@ staged, settledBy, refund }`.
 
 ```json
 { "paymentId": "uuid", "status": "captured", "chargeCount": 1, "recoveredFromTimeout": true,
-  "settledBy": "retry",
+  "settledBy": "retry", "retryFoundCharge": true,
   "ticket": { "ticketId": "7Q4-F12", "seatId": 132, "row": "F", "number": 12,
               "block": "Front centre", "boughtAtServerMs": 1764750000000 } }
 ```
@@ -303,6 +304,12 @@ or `202`: `{ "paymentId": "uuid", "status": "unknown", "reason": "bank_timeout",
 "heldUntilMs": 141000 }`.
 
 - `settledBy` is `answer`, `retry`, `callback` or `reconciler`: which path settled the payment.
+- `retryFoundCharge`, for `settledBy: "retry"` only (null for the other paths): true when the
+  retry's bank call found the charge an earlier try had made (Pretend Bank answered
+  `replayed: true`), false when no earlier try had charged the key, so the retry's own call made
+  the charge (a first call that never reached the bank). It is stored with the payment when the
+  retry captures it, so every answer about the payment says the same. Added after M3's second
+  review: the `201` did not say which, and Appendix A's line for a retry says it found the charge.
 - `staged` is true only when this attempt carried the scenario header and its read timed out, the
   one way the staged late answer ends. A real timeout says false, and so does a staged attempt that
   failed otherwise (a dropped connection, a connect timeout, a server error: `reason: bank_error`).
@@ -560,6 +567,21 @@ RETURNING seat_id;
   `ReviewHoldSweepDeadlockTests` and the deadlock test in `SeatServiceTests`, not proven by them.
   Code added later must keep to it: whatever keeps a seat's lock must not then wait for another
   seat's (M3's sale inside `settle()`, M4's release of a show's open holds).
+- The buyer's row, which the item above left out (added after M3's second review). A hold, the pay
+  request and the sale each write a row whose foreign key refers to `buyers (show_id, id)`: the
+  seat's `held_by`, the payment's and the ticket's `buyer_id`. Each check takes `FOR KEY SHARE` on
+  the buyer's row once the row being written is locked, so it can wait, keeping the seat's lock
+  (and the sale its payment's too), for a transaction that holds `FOR UPDATE` on the buyer's row.
+  PostgreSQL takes that lock for an update that changes a column of a full unique constraint
+  (`admission_seq` in `buyers_one_admission`, `place` in `buyers_one_place`), for a delete, and for
+  `SELECT ... FOR UPDATE`; an update of other columns takes `FOR NO KEY UPDATE`, which these checks
+  do not wait for. Nothing in the engine takes it yet; only tests do, on purpose
+  (`ReleaseWhilePayingTests`, to pause a pay request, and the test below). M4's admissions write
+  `admission_seq`, so an admission transaction must not wait for a seat's lock or a payment's: a
+  hold, pay request or sale of the same buyer could be waiting for it, and the two would deadlock.
+  `BuyerRowLockTests` shows the wait: a hold whose buyer's `admission_seq` was being updated waited
+  for that update, with its seat locked (another transaction's `NOWAIT` lock on the seat failed
+  with `55P03`), and an update of `outcome` did not make it wait.
 - Holds and turns last 2:00 of show time. `extend` adds 2:00, up to 10 times (D19). Bots never
   extend. (M2: an extension adds 2:00 to the hold's end, only while the hold has time left; a hold
   past its end answers `hold_expired`.)
@@ -759,9 +781,14 @@ RETURNING id, status, created_at_wall_ms;
    the 30 s lease outlasts them.
 
 The money invariants, checked at the end of every show (6.6): every ticket has exactly one net
-charge at the price (`ticketsWithoutOneCharge`); no buyer's net charges exceed the price times
-their tickets (`chargedTwice`); every charge has a ticket or a refund
-(`chargesWithoutTicketOrRefund`).
+charge at the price, from its own buyer (`ticketsWithoutOneCharge`); no buyer is charged twice, that
+is, has two or more net charges, a buyer having at most one ticket (`chargedTwice`); every charge
+has a ticket or a refund (`chargesWithoutTicketOrRefund`). The first and the last together keep the
+rule the design gave `chargedTwice`, that no buyer's net charges exceed the price times their
+tickets: with both at 0, each net charge is the price, from the buyer of a ticket of its own.
+(Changed after M3's second review: `chargedTwice` was that rule, so a buyer charged once without a
+ticket counted as charged twice, and the page would have said "charged twice"; and the first count
+did not compare the payer, which only that rule had caught.)
 
 Each order of events has its own test (M3): the callback before the engine's timeout, between the
 timeout and the retry, and after the retry; the reconciler before the retry; the retry and the
@@ -776,10 +803,20 @@ departs from the above:
   there is one, takes it as its own (a second key for the same hold gets the same payment, so one
   charge). Otherwise it locks the buyer's held seat, with time left (`held_until_ms > :now`,
   filtered on `show_id`), `FOR NO KEY UPDATE`, and inserts the payment while it holds that lock, so
-  a release waits and then refuses (6.3). No seat held with time left: `409 hold_expired`, with no
-  charge. Two requests with different keys racing for one hold: the second insert meets
-  `payments_one_live_per_hold` and takes the first's payment. The amount is checked first
-  (`422 amount_mismatch`, a final answer).
+  a release waits and then refuses (6.3). No seat held with time left: it looks for the hold's live
+  payment again, in a statement of its own, and takes it if there is one; only then
+  `409 hold_expired`, with no charge. Two requests with different keys racing for one hold: the
+  second insert meets `payments_one_live_per_hold` and takes the first's payment, or, if the first
+  has already sold the seat with it, the second look finds that payment. The amount is checked
+  first (`422 amount_mismatch`, a final answer). (Second look added after M3's second review: a
+  second key paused between its first look and its lock, while the first key bought the hold,
+  answered and stored `409 hold_expired`, "Your hold ran out", for a hold the buyer had just
+  bought; `ReviewSecondKeyRaceTests`. Under Read Committed the second look reads the newest
+  commits; the first read the payments before the other key recorded its own. One case is left,
+  and its answers are each true when given: a payment another request is recording at the moment
+  the lock finds the hold run out, its insert not yet committed, is not seen. That request read the
+  show time before the hold ran out, and its payment may still buy the seat, since a sale needs
+  the hold, not time left: step 3.)
 - The scenario header goes only on the first bank call of a payment this request just made; a
   retry never carries it. A void answer on any call (not only a retry's) cancels the payment and,
   if the hold is still the buyer's, makes a new payment for it in the same request, without the
@@ -796,6 +833,24 @@ departs from the above:
   the review: a staged call that failed without timing out (`bank_error`) said `staged: true`
   (`ReviewStagedFlagTests`). The column `payments.staged` still records only that the first call
   carried the header.
+- A retry's capture records the bank's `replayed` for the retry's call in
+  `payments.retry_found_charge` (V5): true if an earlier try had made the charge, false if the
+  retry's call made it. The `201` carries it as `retryFoundCharge` (Section 5); the other paths
+  leave it null, and a `CHECK` keeps it set exactly for payments a retry captured. (Added after
+  M3's second review: a retry after a first call that never reached the bank made a new charge and
+  answered the same `201` as one that found the first try's charge.)
+- Step 5 for a payment whose hold is gone (changed after M3's second review). Every bank call but a
+  payment's first now looks at the hold: the seat still `HELD` for it, run out or not, as the sale
+  needs. If the hold is gone (its seat swept, or taken by another buyer once it ran out), the
+  request makes no new charge for a seat it cannot sell. It asks the bank for the key (`GET`): a
+  charge an earlier try made is settled, which refunds it at once (`409 hold_expired` with
+  `refund.status`); no charge, and it voids the key and cancels the payment: `409 hold_expired` with
+  no refund, as for a first request after the hold ran out. A late charge that reaches the bank
+  before the void is the void's answer, and is settled and refunded. Before, the retry posted the
+  charge, which made a new one when no earlier try had reached the bank, then found the hold gone
+  and refunded it: money that moved only to go back (`VoidRaceTests`; TASKS.md has the fault run's
+  numbers before and after). The hold can still go between the look and a charge; then the charge
+  is refunded, as before.
 - `settle()` and `cancel()` move the payment with conditional updates that return the new row; the
   payment's lock means they must match, and if one does not, `settle()` throws rather than go on. A
   broken copy of `settle()` without its "already settled" check showed this: the slower path tried
@@ -891,11 +946,14 @@ reports `checkComplete: false`). It writes `show_results` and fills `result`:
   ledgers have no foreign keys between them, so the check compares them instead of trusting a link.
   (M3: `MoneyCheck`, one SQL statement over the bank's ledger and the tickets, which meet only where
   the bank's key equals a ticket's payment id. A net charge is a charge, not a void, with no bank
-  refund. `chargedTwice` counts buyers whose net charges exceed the price times their tickets;
-  `chargesWithoutTicketOrRefund` net charges whose key is no ticket's payment;
-  `ticketsWithoutOneCharge` tickets without exactly one net charge at the price. It also returns the
-  charges, tickets and refunds it saw, and logs one line with the show id if a count is not 0.
-  `MoneyCheckTests` makes each count non-zero with a ledger row planted past the payment code.)
+  refund. `chargedTwice` counts buyers with two or more net charges; `chargesWithoutTicketOrRefund`
+  net charges whose key is no ticket's payment; `ticketsWithoutOneCharge` tickets without exactly
+  one net charge at the price whose payer is the ticket's buyer. It also returns the charges,
+  tickets and refunds it saw, and logs one line with the show id if a count is not 0.
+  `MoneyCheckTests` makes each count non-zero with a ledger row planted past the payment code.
+  Changed after M3's second review, for the reasons in 6.4: `chargedTwice` counted buyers whose net
+  charges exceeded the price times their tickets, and the last count did not compare the payer.
+  The page reports all three; Appendix A has a line for each.)
 - Fair queue: `outOfOrderAdmissions`, recomputed from what the queue and the gate wrote rather than
   from the gate's own counter: buyers admitted after someone with a later place.
 
@@ -939,7 +997,7 @@ links to the test that shows it can be non-zero on a broken path.
 | `shows` | `id`, `seed`, `settings_version`, `status`, `speed`, `doors_open_at_ms`, `ended_at_ms`, `end_reason`, `visitor_buyer_id`, `visitor_hash` | One row per show. `CHECK`s on status (`RUNNING`/`ENDED`), speed (1 or 8) and end reason; an ended show has its end time and reason |
 | `buyers` | `id`, `show_id`, `kind` (`VISITOR`/`BOT`/`LOAD`), `arrived_at_ms`, `place`, `admission_seq`, `admitted_at_ms`, `first_estimate_ms`, `estimate_basis`, `wait_overlapped_skip`, `outcome` | The queue's record; the live queue is in memory. Bot rows are inserted in batches. No token is stored. `UNIQUE (show_id, id)` (what seats and tickets refer to), `UNIQUE (show_id, place)`, `UNIQUE (show_id, admission_seq)`; `outcome` has no `CHECK` until M4 sets its values |
 | `seats` | `(show_id, seat_id)`, `best_rank`, `status` (`FREE`/`HELD`/`SOLD`), `hold_id`, `held_by`, `held_until_ms`, `hold_extensions`, `sold_to` | PK; `CHECK` on status; partial `UNIQUE (show_id, held_by) WHERE status = 'HELD'` (`seats_one_hold_per_buyer`). M2 added `UNIQUE (show_id, best_rank)`, so the best free seat is always one seat; `seats_fields_match_status` (6.5); and foreign keys `(show_id, held_by)` and `(show_id, sold_to)` to `buyers (show_id, id)`, so a seat can only name a buyer of its own show |
-| `payments` | `id`, `show_id`, `buyer_id`, `hold_id`, `seat_id`, `amount_coins`, `status`, `staged`, `settled_by`, `attempts`, `created_at_wall_ms`, `next_check_at` (wall clock, ms); M3 added `timed_out` (for `recoveredFromTimeout`), `refund_reason` and `settled_at_wall_ms` (the ticket's purchase time) | Partial `UNIQUE (hold_id) WHERE status <> 'CANCELLED'` (`payments_one_live_per_hold`); index on `(status, next_check_at)`. M3 added `CHECK`s on status, `settled_by` and the reason, `payments_fields_match_status` (an open or cancelled payment names no path, reason or time; a settled one names its path and time; a refund its reason), `UNIQUE (id, show_id, buyer_id, seat_id)` (what a ticket refers to), and foreign keys to `buyers (show_id, id)` and `seats` |
+| `payments` | `id`, `show_id`, `buyer_id`, `hold_id`, `seat_id`, `amount_coins`, `status`, `staged`, `settled_by`, `attempts`, `created_at_wall_ms`, `next_check_at` (wall clock, ms); M3 added `timed_out` (for `recoveredFromTimeout`), `refund_reason` and `settled_at_wall_ms` (the ticket's purchase time), and after its second review `retry_found_charge` (V5, for `retryFoundCharge`) | Partial `UNIQUE (hold_id) WHERE status <> 'CANCELLED'` (`payments_one_live_per_hold`); index on `(status, next_check_at)`. M3 added `CHECK`s on status, `settled_by` and the reason, `payments_fields_match_status` (an open or cancelled payment names no path, reason or time; a settled one names its path and time; a refund its reason), `UNIQUE (id, show_id, buyer_id, seat_id)` (what a ticket refers to), and foreign keys to `buyers (show_id, id)` and `seats`; V5 `payments_retry_found_charge` (`retry_found_charge` is set exactly when a retry captured the payment) |
 | `payment_events` | `event_id`, `payment_id`, `kind`, `received_at_ms` (show time) | PK `event_id` (callback dedupe); `kind` is `charge.succeeded` or `charge.refunded` |
 | `tickets` | `id` (short code), `show_id`, `seat_id`, `buyer_id`, `payment_id`, `issued_at_ms` | `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)`, `UNIQUE (payment_id)`, named `tickets_one_per_seat`, `tickets_one_per_buyer` and `tickets_one_per_payment` (the sale step tells them apart by name). Changed in M2: the key is `(show_id, seat_id)`, and `id` is no key. The code is three random characters and the seat (`7Q4-F12`), so it is unique within its show because the seat is; as the table's key it could collide across shows and refuse a sale, and as a second unique index it would compete with `tickets_one_per_seat` to name a second ticket for a seat. Foreign keys to `seats` and to `buyers (show_id, id)`. M3 added `tickets_payment`, `(payment_id, show_id, buyer_id, seat_id)` to `payments`, so a ticket can only name a payment for its own show, buyer and seat. (M2's seat tests sell through stand-in payment rows, `CANCELLED` so that no other rule meets them.) |
 | `refunds` | `id`, `payment_id`, `bank_refund_id`, `reason` | `UNIQUE (payment_id)`; `reason` is `hold_lost`, `seat_has_ticket` or `buyer_has_ticket`, copied from the payment |
@@ -963,7 +1021,8 @@ configuration of the engine's own (read in Boot 4.2's classes: its pooled `DataS
 `@ConditionalOnMissingBean({DataSource, XADataSource})`, its transaction manager
 `@ConditionalOnMissingBean(TransactionManager)`). A show's rows stay until the container sleeps.
 `V2__shows_buyers_seats_tickets.sql` (M2) creates `shows`, `buyers`, `seats` and `tickets`;
-`V3__payments.sql` and `db/bank/V4__pretend_bank.sql` (M3) the payment tables and the bank schema.
+`V3__payments.sql` and `db/bank/V4__pretend_bank.sql` (M3) the payment tables and the bank schema;
+`V5__payments_retry_found_charge.sql` (M3's second review) adds one payment column and its `CHECK`.
 Every database starts empty (6.1, D6), so a migration never meets old rows, but later changes still
 go into new migrations rather than edits of applied ones.
 
@@ -1476,6 +1535,17 @@ moved by hand.
   records its payment), `IdempotencyTests` (a second key that captures while the first key's staged
   call waits gets the same answer as the first) and `BackgroundLoopTests` (a start while a stop
   waits for a run leaves only the new thread running).
+- From M3's second review (TASKS.md, "Second review of M3"): the reviewer's
+  `ReviewSecondKeyRaceTests` (a second key paused between its look for the hold's payment and its
+  lock, while the first key buys the hold, must answer for that payment, not `hold_expired`), kept
+  as written; and tests of the fixes: `MoneyCheckTests` (a buyer charged once without a ticket is
+  not charged twice; a buyer without a ticket charged twice is; a ticket whose charge the bank holds
+  against another payer lacks its charge), `PaymentOrderTests` (a retry after a first call that
+  never reached the bank answers `retryFoundCharge: false`, and a second key the same; the staged
+  retry `true`), `VoidRaceTests` (a retry, or a second key, after the hold was lost makes no charge
+  when no earlier try did: the key voided, the payment cancelled, `hold_expired` without a refund),
+  and `PortTests` (`[::1]` must reach the API port before its refusal on the bank's port counts).
+  `BuyerRowLockTests` shows, for M4, what a hold waits for on its buyer's row (6.3).
 - Not built yet, though the table above lists them: the concurrency row's payment checks (captured
   payments equal tickets, every charge has a ticket or a refund) and the seeded randomized row's
   pay, callback and reconcile steps. The seat tests sell through stand-in payment rows
@@ -2005,7 +2075,10 @@ All copy lives in one file in the game, so names can change in one place.
 - Paid.
 - Charged 48 coins once, not twice.
 - Your first try did reach the bank. Its answer came back too late, so the retry found that payment
-  instead of making a new one. *(`settledBy: retry`; review: the answer was late, not lost)*
+  instead of making a new one. *(`settledBy: retry` with `retryFoundCharge: true`; review: the
+  answer was late, not lost)*
+- Your first try didn't go through, so the retry made the payment. You were charged once. *(M3's
+  second review; `settledBy: retry` with `retryFoundCharge: false`, after a `bank_error`)*
 - Pretend Bank sent word that your first try went through, so trying again just fetched your
   ticket. *(review; `settledBy: callback` after Try again)*
 - Pretend Bank confirmed your first try, so you didn't need to try again. *(review; `callback`
@@ -2044,7 +2117,10 @@ All copy lives in one file in the game, so names can change in one place.
     the server has logged it. *(review)*
   - {1} seat's record doesn't match its ticket. That's a bug, and the server has logged it.
     *(review)*
-  - {1} buyer was charged twice. That's a bug, and the server has logged it. *(new)*
+  - {1} buyer was charged twice. That's a bug, and the server has logged it. *(new; since M3's
+    second review `chargedTwice` counts buyers with two or more charges, so this is true)*
+  - {1} charge has neither a ticket nor a refund. That's a bug, and the server has logged it. *(M3's
+    second review; `chargesWithoutTicketOrRefund`, which the old `chargedTwice` partly covered)*
   - {1} ticket doesn't have exactly one payment behind it. That's a bug, and the server has
     logged it. *(review)*
   - The double-sale check didn't finish, so we can't say.
@@ -2113,8 +2189,10 @@ Promises, and how they're kept:
   - How it's kept: Each payment gets a key when you first press Pay. A retry sends the same key,
     and Pretend Bank returns the first result for that key instead of charging again. The database
     allows one payment per hold, and every way a payment can finish goes through one locked step.
-  - This show: {214} payments retried. Charged twice: {0}. Tickets without exactly one payment
-    behind them: {0}. Both come from comparing the bank's records with the server's. *(review)*
+  - This show: {214} payments retried. Charged twice: {0}. Charges with neither a ticket nor a
+    refund: {0}. Tickets without exactly one payment behind them: {0}. All three come from
+    comparing the bank's records with the server's. *(review; the second count added after M3's
+    second review)*
 - No seat is sold twice. Two buyers can't end up with the same seat.
   - How it's kept: A seat moves from free to held to sold only in a single database update that
     checks its current state, and the database refuses a second ticket for the same seat. After

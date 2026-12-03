@@ -76,7 +76,13 @@ class PortTests extends PaymentTestSupport {
 		int bankPort = this.bankConnector.localPort();
 		assertThat(this.bankConnector.boundAddress()).isEqualTo("127.0.0.1");
 		assertThat(connects(InetAddress.getByName("127.0.0.1"), bankPort)).isTrue();
-		assertThat(connects(InetAddress.getByName("::1"), bankPort)).as("[::1]").isFalse();
+		// [::1] refused by the bank's port proves something only where [::1] works: the API port, which
+		// listens on every address, must accept it (from M3's second review: on a host without IPv6
+		// loopback, such as some CI containers, the refusal alone passed without testing anything).
+		InetAddress ipv6Loopback = InetAddress.getByName("::1");
+		assertThat(connects(ipv6Loopback, this.apiPort)).as("[::1] on the API port: does this host have IPv6 loopback?")
+			.isTrue();
+		assertThat(connects(ipv6Loopback, bankPort)).as("[::1]").isFalse();
 		// The machine's own addresses are not printed: they say where it is. Only their kinds.
 		List<String> refused = new ArrayList<>();
 		int unreachable = 0;
@@ -90,7 +96,7 @@ class PortTests extends PaymentTestSupport {
 			refused.add((address instanceof Inet6Address) ? "IPv6" : "IPv4");
 		}
 		System.out.println("payments: the bank's port " + bankPort + " accepted 127.0.0.1 and refused [::1] and "
-				+ refused.size() + " other addresses of this machine " + refused + ", each of which the API port "
+				+ refused.size() + " other addresses of this machine " + refused + ", each of which (and [::1]) the API port "
 				+ this.apiPort + " accepted; " + unreachable + " not reachable for either");
 		assertThat(refused).as("a non-loopback address of this machine to try").isNotEmpty();
 	}

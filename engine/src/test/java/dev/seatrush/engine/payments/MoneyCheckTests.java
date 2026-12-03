@@ -31,16 +31,49 @@ class MoneyCheckTests extends PaymentTestSupport {
 		assertThat(result).isEqualTo(new MoneyCheckResult(2, 1, 0, 1, 1, 0));
 	}
 
-	/** A charge with neither a ticket nor a refund, for a buyer with no ticket. */
+	/**
+	 * A charge with neither a ticket nor a refund, for a buyer with no ticket: counted as that, and
+	 * not as charged twice, since the buyer was charged once. Changed after M3's second review:
+	 * {@code chargedTwice} counted every buyer whose net charges exceeded the price times their
+	 * tickets, so this buyer counted as charged twice, which the page would have said.
+	 */
 	@Test
 	void aChargeWithNeitherTicketNorRefundIsCounted() {
 		Paid paid = paidShow();
 		plantCharge(paid.scene().id(), paid.scene().buyer(1), PRICE);
 		MoneyCheckResult result = this.moneyCheck.check(paid.scene().id());
 		System.out.println("checker-must-fail, money, a charge without ticket or refund: " + result);
-		assertThat(result.chargesWithoutTicketOrRefund()).isEqualTo(1);
-		assertThat(result.chargedTwice()).isEqualTo(1);
+		assertThat(result).isEqualTo(new MoneyCheckResult(2, 1, 0, 0, 1, 0));
 		assertThat(result.clean()).isFalse();
+	}
+
+	/** A buyer without a ticket, charged twice: charged twice, and two charges with no ticket or refund. */
+	@Test
+	void aBuyerWithoutATicketChargedTwiceIsChargedTwice() {
+		Paid paid = paidShow();
+		plantCharge(paid.scene().id(), paid.scene().buyer(1), PRICE);
+		plantCharge(paid.scene().id(), paid.scene().buyer(1), PRICE);
+		MoneyCheckResult result = this.moneyCheck.check(paid.scene().id());
+		System.out.println("checker-must-fail, money, a buyer without a ticket charged twice: " + result);
+		assertThat(result).isEqualTo(new MoneyCheckResult(3, 1, 0, 1, 2, 0));
+	}
+
+	/**
+	 * A ticket whose charge the bank holds against another payer: the ticket's buyer paid nothing, and
+	 * the other buyer paid for a seat that is not theirs. The ticket has no net charge from its own
+	 * buyer (from M3's second review: the check compares the payer too; before, only the old
+	 * {@code chargedTwice} saw this, counting the other buyer, who had no ticket).
+	 */
+	@Test
+	void aTicketChargedToAnotherPayerHasNoChargeFromItsBuyer() {
+		Paid paid = paidShow();
+		this.jdbc.sql("UPDATE bank.charges SET payer_ref = :payer WHERE key = :key")
+			.param("payer", paid.scene().buyer(1).toString())
+			.param("key", paid.paymentId())
+			.update();
+		MoneyCheckResult result = this.moneyCheck.check(paid.scene().id());
+		System.out.println("checker-must-fail, money, a ticket charged to another payer: " + result);
+		assertThat(result).isEqualTo(new MoneyCheckResult(1, 1, 0, 0, 0, 1));
 	}
 
 	/** A ticket whose charge the bank refunded: a ticket without one net charge. */

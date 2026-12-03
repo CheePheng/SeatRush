@@ -108,7 +108,9 @@ class IdempotencyTests extends PaymentTestSupport {
 		assertThat(first.status()).isEqualTo(202);
 		PaymentAnswer other = pay(scene, 0, key(), held, false);
 		assertThat(other.status()).isEqualTo(201);
-		assertThat(body(other)).containsEntry("paymentId", body(first).get("paymentId")).containsEntry("settledBy", "retry");
+		assertThat(body(other)).containsEntry("paymentId", body(first).get("paymentId"))
+			.containsEntry("settledBy", "retry")
+			.containsEntry("retryFoundCharge", true);
 		assertThat(paymentsOf(held.holdId())).hasSize(1);
 		assertThat(bankRowsOfShow(scene.id())).hasSize(1);
 	}
@@ -138,7 +140,8 @@ class IdempotencyTests extends PaymentTestSupport {
 		assertThat(second.status()).isEqualTo(201);
 		assertThat(body(second)).containsEntry("paymentId", paymentId.toString())
 			.containsEntry("settledBy", "retry")
-			.containsEntry("recoveredFromTimeout", false);
+			.containsEntry("recoveredFromTimeout", false)
+			.containsEntry("retryFoundCharge", true);
 		assertThat(firstAnswer.status()).isEqualTo(201);
 		assertThat(firstAnswer.body()).as("the first key's answer, for the same payment").isEqualTo(second.body());
 		assertThat(payment(paymentId).timedOut()).isFalse();

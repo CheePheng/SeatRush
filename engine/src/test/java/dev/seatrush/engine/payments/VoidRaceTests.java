@@ -20,7 +20,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Voids (ARCHITECTURE.md 6.4, D36): the reconciler voids the key of a payment the bank has no charge
  * for once it is 30 s old, and a void is a tombstone the bank never turns into a charge. A void
  * racing a late charge, in both orders: either the charge is settled, or there is no charge and
- * the payment is {@code CANCELLED}; never a charge with neither ticket nor refund.
+ * the payment is {@code CANCELLED}; never a charge with neither ticket nor refund. Since M3's second
+ * review, a retry for a payment whose hold is gone voids its key at once if no earlier try charged it.
  */
 class VoidRaceTests extends PaymentTestSupport {
 
@@ -149,6 +150,71 @@ class VoidRaceTests extends PaymentTestSupport {
 		assertThat(TestShows.tickets(this.jdbc, scene.id())).singleElement()
 			.satisfies((ticket) -> assertThat(ticket.paymentId()).isEqualTo(second));
 		assertThat(this.moneyCheck.check(scene.id())).isEqualTo(new MoneyCheckResult(1, 1, 0, 0, 0, 0));
+	}
+
+	/**
+	 * A retry after the hold was lost, for a payment the bank never saw (from M3's second review): the
+	 * hold ran out and was swept while the payment was unknown. The retry makes no charge for a seat it
+	 * can no longer sell: it finds no charge for the key, voids the key and cancels the payment, and
+	 * answers {@code 409 hold_expired} without a refund, as a first request after the hold ran out
+	 * does. Before, it charged, found the hold gone and refunded: money moved only to go back.
+	 */
+	@Test
+	void aRetryAfterTheHoldWasSweptChargesNothingWhenNoEarlierTryDid() {
+		Scene scene = scene(new Hall(1, 3), 1);
+		HoldOutcome.Held held = hold(scene, 0, 2);
+		String key = key();
+		UUID neverSeen = neverSeenPayment(scene, key, held);
+		scene.wall().advanceMs(held.heldUntilMs());
+		assertThat(this.seats.sweep(scene.seats())).containsExactly(2);
+
+		PaymentAnswer retry = pay(scene, 0, key, held, false);
+		System.out.println("payments: a retry after the hold was swept, the bank never saw the payment: " + retry);
+		assertNothingCharged(scene, held, neverSeen, retry);
+		PaymentAnswer replay = pay(scene, 0, key, held, false);
+		assertThat(replay.replayed()).isTrue();
+		assertThat(replay.body()).isEqualTo(retry.body());
+	}
+
+	/** The same through a second key, once another buyer took the seat after the hold ran out. */
+	@Test
+	void aSecondKeyAfterTheSeatWasTakenChargesNothingWhenNoEarlierTryDid() {
+		Scene scene = scene(new Hall(1, 3), 2);
+		HoldOutcome.Held held = hold(scene, 0, 2);
+		UUID neverSeen = neverSeenPayment(scene, key(), held);
+		scene.wall().advanceMs(held.heldUntilMs());
+		hold(scene, 1, 2);
+
+		PaymentAnswer other = pay(scene, 0, key(), held, false);
+		System.out.println("payments: a second key after the seat was taken, the bank never saw the payment: " + other);
+		assertNothingCharged(scene, held, neverSeen, other);
+		assertThat(TestShows.seat(this.jdbc, scene.id(), 2).heldBy()).isEqualTo(scene.buyer(1));
+	}
+
+	/** A first call whose connection dropped before the bank: {@code 202 bank_error}, and no bank row. */
+	private UUID neverSeenPayment(Scene scene, String key, HoldOutcome.Held held) {
+		this.bank.dropNextChargeOf(scene.buyer(0));
+		PaymentAnswer first = pay(scene, 0, key, held, false);
+		assertThat(first.status()).isEqualTo(202);
+		assertThat(body(first)).containsEntry("reason", "bank_error");
+		UUID paymentId = UUID.fromString((String) body(first).get("paymentId"));
+		assertThat(bankRow(paymentId)).isEmpty();
+		return paymentId;
+	}
+
+	private void assertNothingCharged(Scene scene, HoldOutcome.Held held, UUID paymentId, PaymentAnswer answer) {
+		assertThat(answer.status()).isEqualTo(409);
+		assertThat(body(answer)).containsEntry("code", "hold_expired")
+			.containsEntry("paymentId", paymentId.toString())
+			.doesNotContainKey("refund");
+		assertThat(paymentsOf(held.holdId())).singleElement()
+			.satisfies((payment) -> assertThat(payment.status()).isEqualTo(PaymentStatus.CANCELLED));
+		// The key is a tombstone at the bank, which moved no money; nothing was charged or refunded.
+		assertThat(bankRow(paymentId)).hasValueSatisfying((row) -> assertThat(row.status()).isEqualTo("VOIDED"));
+		assertThat(bankRowsOfShow(scene.id())).isEmpty();
+		assertThat(count("SELECT count(*) FROM refunds WHERE payment_id = :id", Map.of("id", paymentId))).isZero();
+		assertThat(TestShows.tickets(this.jdbc, scene.id())).isEmpty();
+		assertThat(this.moneyCheck.check(scene.id())).isEqualTo(new MoneyCheckResult(0, 0, 0, 0, 0, 0));
 	}
 
 	private List<PaymentReconciler.Reconciled> reconciled(UUID paymentId) {

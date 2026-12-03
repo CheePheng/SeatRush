@@ -52,7 +52,7 @@ public class PaymentService {
 
 	static final String COLUMNS = """
 			id, show_id, buyer_id, hold_id, seat_id, amount_coins, status, staged, timed_out, settled_by,
-			refund_reason, attempts, created_at_wall_ms, next_check_at, settled_at_wall_ms""";
+			refund_reason, attempts, created_at_wall_ms, next_check_at, settled_at_wall_ms, retry_found_charge""";
 
 	static final String FIND = "SELECT " + COLUMNS + " FROM payments WHERE id = :id";
 
@@ -88,8 +88,15 @@ public class PaymentService {
 			UPDATE payments SET status = 'UNKNOWN', timed_out = true, next_check_at = :nextCheckAt
 			 WHERE id = :id AND status IN ('PENDING', 'UNKNOWN')""";
 
+	/**
+	 * Captured. A retry's capture also records whether its bank call found the charge an earlier try
+	 * had made (the bank's {@code replayed}), or made it: {@code retryFoundCharge} (from M3's second
+	 * review). Every other path leaves it null.
+	 */
 	static final String TO_CAPTURED = """
-			UPDATE payments SET status = 'CAPTURED', settled_by = :settledBy, settled_at_wall_ms = :nowWallMs
+			UPDATE payments
+			   SET status = 'CAPTURED', settled_by = :settledBy, settled_at_wall_ms = :nowWallMs,
+			       retry_found_charge = CASE WHEN :settledBy = 'retry' THEN :replayed END
 			 WHERE id = :id AND status IN ('PENDING', 'UNKNOWN')
 			RETURNING """ + " " + COLUMNS;
 
@@ -167,8 +174,9 @@ public class PaymentService {
 	 * and settles the charge. A timeout, or any failure to get the bank's answer, moves the payment to
 	 * {@code UNKNOWN}, leaves the key free for a retry and answers {@code 202}. A retry with the same
 	 * key finds the payment through its key, asks the bank again with the same bank key, and settles
-	 * what the bank says. If the bank says the key was voided, the payment is cancelled and, if the
-	 * hold is still the buyer's, a new payment (a new bank key) is made for it.
+	 * what the bank says; if the hold is gone, it makes no new charge, and settles an earlier try's
+	 * charge or voids the key. If the bank says the key was voided, the payment is cancelled and, if
+	 * the hold is still the buyer's, a new payment (a new bank key) is made for it.
 	 * @param idempotencyKey the client's key for this action; a retry sends the same one
 	 * @param staged whether the payment's first bank call carries the staging header (the
 	 * visitor's first payment in a show, and some bots' payments); a retry never does
@@ -214,7 +222,7 @@ public class PaymentService {
 		}
 		catch (TicketRefusedException ex) {
 			// The sale rolled back; decide from the constraint, in a new transaction.
-			return inTransaction((status) -> afterTicketRefused(paymentId, ex.reason(), source));
+			return inTransaction((status) -> afterTicketRefused(paymentId, charge, ex.reason(), source));
 		}
 	}
 
@@ -432,8 +440,13 @@ public class PaymentService {
 			boolean stagedCall = firstCall && payment.staged();
 			BankCharge charge;
 			try {
-				charge = this.bank.charge(payment.id(), payment.showId(), payment.buyerId(), payment.amountCoins(),
-						stagedCall);
+				// The first call charges. A later one (a retry, or another key's request) charges only if
+				// the hold is still there to sell; a request just made the payment for a hold with time
+				// left, so the first call needs no look.
+				charge = (firstCall || heldUntil(payment) != null)
+						? this.bank.charge(payment.id(), payment.showId(), payment.buyerId(), payment.amountCoins(),
+								stagedCall)
+						: earlierChargeOrVoid(payment);
 			}
 			catch (BankUnavailableException ex) {
 				Optional<PaymentAnswer> unknown = bankFailed(payment, ex, stagedCall, claim);
@@ -453,6 +466,21 @@ public class PaymentService {
 			return answerSettled(show, claim, settle(payment.id(), charge, firstCall ? SettledBy.ANSWER : SettledBy.RETRY));
 		}
 		throw new IllegalStateException("The payments for hold " + start.holdId() + " were voided again and again");
+	}
+
+	/**
+	 * The bank call for an open payment whose hold is gone: its seat was swept, or taken by another
+	 * buyer, once the hold ran out (from M3's second review). A seat that can no longer be sold gets
+	 * no new charge; an earlier try may have charged the key all the same, so the bank is asked. A
+	 * charge found is returned, to be settled, and refunded at once since the hold is gone. No charge:
+	 * the key is voided, a tombstone that refuses any late charge with it, and the void is returned,
+	 * so the payment is cancelled and the answer is {@code hold_expired} with no refund, as for a first
+	 * request after the hold ran out. A late charge that reaches the bank before the void is the
+	 * void's answer, and is settled.
+	 */
+	private BankCharge earlierChargeOrVoid(Payment payment) {
+		Optional<BankCharge> found = this.bank.findCharge(payment.id());
+		return found.isPresent() ? found.get() : this.bank.voidCharge(payment.id());
 	}
 
 	/**
@@ -512,21 +540,20 @@ public class PaymentService {
 	/**
 	 * The hold's live payment, adopted; or, if the hold is still the buyer's with time left, a new
 	 * {@code PENDING} payment, committed before any bank call. Either way the key records it.
+	 *
+	 * <p>If the seat is not held with time left, the hold's live payment is looked for again before
+	 * the answer is {@code hold_expired}: another request (another key) may have recorded a payment
+	 * for the hold since the first look, and even sold the seat with it. Under Read Committed a new
+	 * statement reads the newest commits; the first look's did not (from M3's second review).
 	 */
 	private Opened open(ShowSeats show, UUID buyerId, UUID holdId, int amountCoins, boolean staged,
 			Claim.Owned claim) {
 		for (int round = 0; round < 3; round++) {
 			try {
 				return inTransaction((status) -> {
-					Optional<Payment> live = this.jdbc.sql(LIVE_FOR_HOLD)
-						.param("showId", show.showId())
-						.param("holdId", holdId)
-						.param("buyerId", buyerId)
-						.query(PaymentService::payment)
-						.optional();
+					Optional<Payment> live = liveForHold(show, buyerId, holdId);
 					if (live.isPresent()) {
-						return this.idempotency.setResource(claim, live.get().id()) ? new Opened.Ready(live.get(), false)
-								: new Opened.LostClaim();
+						return adopt(claim, live.get());
 					}
 					long now = show.clock().nowMs();
 					Optional<Integer> seat = this.jdbc.sql(LOCK_HOLD)
@@ -537,7 +564,8 @@ public class PaymentService {
 						.query(Integer.class)
 						.optional();
 					if (seat.isEmpty()) {
-						return new Opened.HoldGone();
+						Optional<Payment> since = liveForHold(show, buyerId, holdId);
+						return since.isPresent() ? adopt(claim, since.get()) : new Opened.HoldGone();
 					}
 					UUID paymentId = UUID.randomUUID();
 					long wallNow = this.clock.millis();
@@ -570,6 +598,22 @@ public class PaymentService {
 		throw new IllegalStateException("Could not record a payment for hold " + holdId);
 	}
 
+	/** The hold's live payment, if any, as committed when this statement starts. */
+	private Optional<Payment> liveForHold(ShowSeats show, UUID buyerId, UUID holdId) {
+		return this.jdbc.sql(LIVE_FOR_HOLD)
+			.param("showId", show.showId())
+			.param("holdId", holdId)
+			.param("buyerId", buyerId)
+			.query(PaymentService::payment)
+			.optional();
+	}
+
+	/** Takes the hold's live payment as this request's own: the key records it. */
+	private Opened adopt(Claim.Owned claim, Payment payment) {
+		return this.idempotency.setResource(claim, payment.id()) ? new Opened.Ready(payment, false)
+				: new Opened.LostClaim();
+	}
+
 	private sealed interface Opened {
 
 		record Ready(Payment payment, boolean created) implements Opened {
@@ -600,14 +644,15 @@ public class PaymentService {
 		Sale sale = this.seats.sell(show, payment.holdId(), payment.seatId(), payment.buyerId(), payment.id());
 		long now = this.clock.millis();
 		return switch (sale) {
-			case Sale.Sold sold -> new Settlement.Captured(
-					move(TO_CAPTURED, paymentId, Map.of("settledBy", source.apiName(), "nowWallMs", now)), sold.ticket());
+			case Sale.Sold sold -> new Settlement.Captured(move(TO_CAPTURED, paymentId,
+					Map.of("settledBy", source.apiName(), "nowWallMs", now, "replayed", charge.replayed())), sold.ticket());
 			case Sale.HoldGone _ -> new Settlement.RefundDue(move(TO_REFUND_DUE, paymentId,
 					Map.of("settledBy", source.apiName(), "reason", RefundReason.HOLD_LOST.dbName(), "nowWallMs", now)));
 		};
 	}
 
-	private Settlement afterTicketRefused(UUID paymentId, TicketRefusedException.Reason reason, SettledBy source) {
+	private Settlement afterTicketRefused(UUID paymentId, BankCharge charge, TicketRefusedException.Reason reason,
+			SettledBy source) {
 		Payment payment = lock(paymentId);
 		if (!payment.status().open()) {
 			return outcome(payment);
@@ -617,8 +662,8 @@ public class PaymentService {
 			// The row lock should make this impossible; defence in depth (6.4, step 4).
 			Ticket ticket = ticketOf(paymentId)
 				.orElseThrow(() -> new IllegalStateException("Payment " + paymentId + " has a ticket and none"));
-			return new Settlement.Captured(
-					move(TO_CAPTURED, paymentId, Map.of("settledBy", source.apiName(), "nowWallMs", now)), ticket);
+			return new Settlement.Captured(move(TO_CAPTURED, paymentId,
+					Map.of("settledBy", source.apiName(), "nowWallMs", now, "replayed", charge.replayed())), ticket);
 		}
 		RefundReason why = (reason == TicketRefusedException.Reason.SEAT_HAS_TICKET) ? RefundReason.SEAT_HAS_TICKET
 				: RefundReason.BUYER_HAS_TICKET;
@@ -690,7 +735,10 @@ public class PaymentService {
 	private record Reply(int status, Map<String, Object> body) {
 	}
 
-	/** {@code 201}: {@code paymentId, status, chargeCount, recoveredFromTimeout, settledBy, ticket}. */
+	/**
+	 * {@code 201}: {@code paymentId, status, chargeCount, recoveredFromTimeout, settledBy,
+	 * retryFoundCharge, ticket}.
+	 */
 	private static Reply captured(Hall hall, Settlement.Captured captured, @Nullable Integer chargeCount) {
 		Payment payment = captured.payment();
 		Ticket ticket = captured.ticket();
@@ -707,6 +755,7 @@ public class PaymentService {
 		body.put("chargeCount", chargeCount);
 		body.put("recoveredFromTimeout", payment.timedOut());
 		body.put("settledBy", Objects.requireNonNull(payment.settledBy()).apiName());
+		body.put("retryFoundCharge", payment.retryFoundCharge());
 		body.put("ticket", ticketBody);
 		return new Reply(201, body);
 	}
@@ -814,7 +863,7 @@ public class PaymentService {
 				rs.getBoolean("timed_out"), (settledBy != null) ? SettledBy.of(settledBy) : null,
 				(refundReason != null) ? RefundReason.of(refundReason) : null, rs.getInt("attempts"),
 				rs.getLong("created_at_wall_ms"), rs.getLong("next_check_at"),
-				rs.getObject("settled_at_wall_ms", Long.class));
+				rs.getObject("settled_at_wall_ms", Long.class), rs.getObject("retry_found_charge", Boolean.class));
 	}
 
 }
