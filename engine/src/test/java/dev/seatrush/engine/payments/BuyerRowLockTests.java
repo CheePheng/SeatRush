@@ -86,7 +86,8 @@ class BuyerRowLockTests extends PaymentTestSupport {
 		CountDownLatch updated = new CountDownLatch(1);
 		CountDownLatch letGo = new CountDownLatch(1);
 		CompletableFuture<Void> updating = CompletableFuture.runAsync(() -> this.transactions.executeWithoutResult((status) -> {
-			this.jdbc.sql("UPDATE buyers SET outcome = 'waiting' WHERE show_id = :showId AND id = :buyerId")
+			// A value the outcome CHECK allows (V6, M4); before M4 the column took any text.
+			this.jdbc.sql("UPDATE buyers SET outcome = 'stopped' WHERE show_id = :showId AND id = :buyerId")
 				.param("showId", scene.id())
 				.param("buyerId", scene.buyer(0))
 				.update();

@@ -278,7 +278,7 @@ so the page's words for a retry survive a reload).
 `result`, once the end-of-show check has run:
 
 ```json
-{ "endReason": "sold_out | time_cap | visitor_left | replaced | quiet",
+{ "endReason": "sold_out | time_cap | visitor_left | replaced | quiet | error",
   "seats": 432, "sold": 432, "durationWallMs": 46000, "durationShowMs": 61000,
   "secondTicketsRefused": 0, "seatLedgerMismatches": 0,
   "chargedTwice": 0, "chargesWithoutTicketOrRefund": 0, "ticketsWithoutOneCharge": 0,
@@ -290,6 +290,15 @@ so the page's words for a retry survive a reload).
                      "noEstimate": 0 },
   "checkComplete": true }
 ```
+
+As built in M4 (`ShowCheck`; the HTTP answer is M5's): the numbers above are an example, and a real
+show's are in `TASKS.md` ("Verified in M4"). `endReason: "error"` was added in M4 (V6 widens the
+`CHECK` on `shows.end_reason`): a show whose conductor failed ends with it, for Appendix A's "The
+ticket server hit a problem and stopped this show." `yourWait` is null if the visitor was never
+admitted; `estimateError` covers admitted buyers only, and `noEstimate` counts those whose first
+estimate was `none`. `paymentsRetried` counts payments, each once, that a pay request retried: the
+key of an earlier request, or another key for a hold whose payment exists (a replay of a stored
+answer is not a retry). `outOfOrderAdmissions` has two parts since M4 (6.6).
 
 `POST /payments` answers `201`:
 
@@ -433,6 +442,41 @@ the container on the current image (Section 9).
   If no poll comes back before the pause time runs out, the show ends as `quiet`.
 - At most 2 shows run at once (D15). Each show's work is bounded: 3,000 bots, 432 seats, 30 min.
 
+As built in M4 (`dev.seatrush.engine.show`: `ShowService`, `LiveShow`; the HTTP API, the show
+limits, away and quiet are M5's):
+
+- Creating a show writes its `shows` row and the visitor's `buyers` row, starts its clock (show
+  time 0), inserts its 432 seats, and starts it. The bots' rows are not written then: each bot's
+  row is inserted when the bot joins the queue, with its place and first estimate (the waiting
+  room's 360 in one batch when the doors open, the others in a batch per look as they arrive), so
+  a bot that never arrives, because the show ended first, has no row.
+- One conductor per show, a virtual thread, runs the queue on the show's clock, as 6.7 proposes for
+  the queue: it waits for the doors, shuffles the waiting room, lets arrivals join, admits through
+  the gate, ends turns that ran out, sends a visitor whose hold ran out back to choosing with a new
+  turn, keeps the bots' snapshot (6.5), stops the bots, and ends the show. It looks when the gate's
+  next token or the next arrival is due, and at least every 50 ms of show time. Buyers' steps change
+  under one lock per show; no call to the database is made while holding it.
+- Skip: show time runs 8 times faster from the visitor's skip until the visitor is admitted (or
+  leaves the queue), then normally again; `shows.speed` records it. Only a visitor waiting in the
+  queue can skip (`not_in_queue` otherwise).
+- Turns: an admitted buyer has a turn of 2:00 to hold a seat, extendable by 2:00 up to 10 times; a
+  turn that runs out ends the buyer's show (`turn_lost`). A hold ends the turn; a hold that runs
+  out, a release, or a pay request answered `hold_expired` gives the visitor a new turn of 2:00 (a
+  bot leaves instead). A hold asked for while holding reaches the seat service, which answers
+  `already_holding` (or, if that hold has run out, frees it first, 6.3).
+- The end: the bots stop at sell-out (every seat sold) or 3:00 of wall time after the doors opened;
+  buyers still queued then leave (`sold_out`, or `stopped`), except the visitor at 3:00, who stays
+  and is admitted in turn. The show ends once the bots have stopped and the visitor is done (a
+  ticket, sold out, turn lost), or 30 minutes after it was created. Then it waits for its bot
+  threads and the visitor's request in progress, closes its sweeper, releases the seats still held
+  whose payment is not open (`SKIP LOCKED`, repeated, as 6.3 requires), waits up to 30 s for its
+  payments to be settled, runs the check of 6.6, writes each buyer's outcome (`ticket` from the
+  tickets themselves), the show's end and `show_results`, and leaves `OpenShows` if its payments
+  were settled.
+- The engine sets the virtual-thread scheduler's parallelism to 2 in `main` unless the JVM was
+  started with one, and logs at start the processors, that parallelism, the maximum heap and the
+  collectors (Section 14's M9 row). The tests' JVM gets the same 2 from Surefire's `argLine`.
+
 ### 6.2 Fair queue, the gate and the honest wait estimate
 
 Rules:
@@ -471,6 +515,31 @@ Estimate (D18):
 Tests: admission order equals queue order after the shuffle; the visitor's place over 10,000
 shuffles from a fixed, printed master seed is spread evenly (chi-squared); estimates are logged for
 every buyer; a rate of 0 gives no estimate; skip changes no order.
+
+As built in M4 (`dev.seatrush.engine.queue`: `ShowQueue`, `WaitEstimator`; results in `TASKS.md`,
+"Verified in M4"):
+
+- The queue keeps its buyers in memory, by place; places start at 1, and a buyer who ever had one
+  cannot get another. The visitor enters the waiting room first, then the bots; the shuffle is
+  Fisher-Yates with the first stream split from the show's seed (the bots' plans come from the
+  second).
+- The gate's tokens: 12 a second of show time, at most one waiting (plus a millisecond's worth, so
+  that a conductor waking on whole milliseconds keeps the rate at 12 and not 11.9). The free seats
+  it compares with the buyers choosing come from one statement (`SeatService.COUNTS`), in which a
+  held seat whose hold has run out counts as free; it runs whenever the gate may admit, and at least
+  every 250 ms of show time. "Choosing" means admitted and holding no seat.
+- Each admission is written (`admission_seq`, `admitted_at_ms`, the fast-forward flag) in a short
+  write of its own, one buyer row, and only then is the buyer let go, so the buyer's own holds and
+  payments, whose foreign keys lock that row, come after it (6.3, "The buyer's row").
+- The estimate's window is the last 10 s of show time, or the time since the doors opened if that
+  is shorter, both ends included (an admission at the moment the doors open counts). The first
+  estimate goes into the buyer's row with its basis; `none` leaves `first_estimate_ms` empty, which
+  is how the wait log marks the buyer. A wait overlapped a fast-forward if any fast-forward started
+  before the admission and ended after the wait began.
+- Measured on the seeded show here (`TASKS.md`): the estimates of waits that overlapped the
+  visitor's fast-forward were off by about 0.9 to 1.1 s at the median, against about 20 ms for
+  those that did not, as the item above predicts: at 8 times the speed, the conductor's database
+  work in wall time is 8 times as much show time.
 
 ### 6.3 Holds and turns that expire
 
@@ -967,9 +1036,29 @@ SELECT count(*) FROM (
  WHERE place < max_before;
 ```
 
+  Changed in M4: that statement counts only buyers who were admitted, so it cannot see a buyer who
+  is passed over and never admitted. A mutation run showed it (`TASKS.md`, "Verified in M4"): a
+  gate that let the second buyer in the queue in before the head, again and again, admitted places
+  2, 3, 4 and so on in order, left place 1 waiting to the end, and passed a whole show with
+  `outOfOrderAdmissions: 0`. The check now adds buyers never admitted whose place is earlier than
+  that of a buyer admitted while they still waited (`ShowCheck.PASSED_OVER`). A buyer leaves the
+  queue without an admission only when the bots stop or the show ends, so they waited through every
+  admission made before that moment; the engine passes how many there were
+  (`:admittedBeforeStop`), and the statement compares each never-admitted place with the largest
+  place among them. The visitor, alone in the queue after the bots stop at 3:00 and admitted after
+  bots that left, is not counted against them. In a fair queue the buyers admitted by then hold
+  places 1 to n and both parts are 0; with that mutation the show reported 1 ("1 passed over") and
+  its test failed. The engine logs the two parts apart.
+
 - `refunds`, `triedTakenSeats`, `races`, `paymentsRetried`, the estimate errors (fast-forwarded
   waits apart), the visitor's wait, `durationWallMs` and `durationShowMs` (doors open to the end
   of the sale), and the end reason.
+- As built in M4 (`ShowCheck`): the estimate errors are `percentile_disc` (each a real error, no
+  interpolation) over |first estimate - real wait| of the admitted buyers, by the fast-forward flag;
+  the end of the sale is the moment the conductor stopped the bots (the seat counts it stops on are
+  read at least every 250 ms of show time, so it can be up to that late after the last sale), or the
+  show's end if they had not stopped. `ShowCheckTests` plants buyer rows past the queue's code to
+  show that both parts of `outOfOrderAdmissions` and the estimate errors can be non-zero.
 
 The browser never computes a published number. If a check finds a problem, the page says so in
 the words of Appendix A, and the engine logs one line with the show id. Each published number
@@ -994,15 +1083,15 @@ links to the test that shows it can be non-zero on a broken path.
 
 | Table | Key columns | Rules |
 |---|---|---|
-| `shows` | `id`, `seed`, `settings_version`, `status`, `speed`, `doors_open_at_ms`, `ended_at_ms`, `end_reason`, `visitor_buyer_id`, `visitor_hash` | One row per show. `CHECK`s on status (`RUNNING`/`ENDED`), speed (1 or 8) and end reason; an ended show has its end time and reason |
-| `buyers` | `id`, `show_id`, `kind` (`VISITOR`/`BOT`/`LOAD`), `arrived_at_ms`, `place`, `admission_seq`, `admitted_at_ms`, `first_estimate_ms`, `estimate_basis`, `wait_overlapped_skip`, `outcome` | The queue's record; the live queue is in memory. Bot rows are inserted in batches. No token is stored. `UNIQUE (show_id, id)` (what seats and tickets refer to), `UNIQUE (show_id, place)`, `UNIQUE (show_id, admission_seq)`; `outcome` has no `CHECK` until M4 sets its values |
+| `shows` | `id`, `seed`, `settings_version`, `status`, `speed`, `doors_open_at_ms`, `ended_at_ms`, `end_reason`, `visitor_buyer_id`, `visitor_hash` | One row per show. `CHECK`s on status (`RUNNING`/`ENDED`), speed (1 or 8) and end reason; an ended show has its end time and reason. V6 (M4) adds the end reason `error` |
+| `buyers` | `id`, `show_id`, `kind` (`VISITOR`/`BOT`/`LOAD`), `arrived_at_ms`, `place`, `admission_seq`, `admitted_at_ms`, `first_estimate_ms`, `estimate_basis`, `wait_overlapped_skip`, `outcome` | The queue's record; the live queue is in memory. Bot rows are inserted in batches. No token is stored. `UNIQUE (show_id, id)` (what seats and tickets refer to), `UNIQUE (show_id, place)`, `UNIQUE (show_id, admission_seq)`. As built in M4: the visitor's row is written when the show is created and gets its place when the doors open; a bot's row is written when it joins the queue, with its place and first estimate (a bot that never arrived has none); V6 gives `outcome` its `CHECK` (`ticket`, `sold_out`, `gave_up`, `turn_lost`, `hold_lost`, `stopped`, `left`), written for every buyer at the end, `ticket` from the tickets themselves |
 | `seats` | `(show_id, seat_id)`, `best_rank`, `status` (`FREE`/`HELD`/`SOLD`), `hold_id`, `held_by`, `held_until_ms`, `hold_extensions`, `sold_to` | PK; `CHECK` on status; partial `UNIQUE (show_id, held_by) WHERE status = 'HELD'` (`seats_one_hold_per_buyer`). M2 added `UNIQUE (show_id, best_rank)`, so the best free seat is always one seat; `seats_fields_match_status` (6.5); and foreign keys `(show_id, held_by)` and `(show_id, sold_to)` to `buyers (show_id, id)`, so a seat can only name a buyer of its own show |
 | `payments` | `id`, `show_id`, `buyer_id`, `hold_id`, `seat_id`, `amount_coins`, `status`, `staged`, `settled_by`, `attempts`, `created_at_wall_ms`, `next_check_at` (wall clock, ms); M3 added `timed_out` (for `recoveredFromTimeout`), `refund_reason` and `settled_at_wall_ms` (the ticket's purchase time), and after its second review `retry_found_charge` (V5, for `retryFoundCharge`) | Partial `UNIQUE (hold_id) WHERE status <> 'CANCELLED'` (`payments_one_live_per_hold`); index on `(status, next_check_at)`. M3 added `CHECK`s on status, `settled_by` and the reason, `payments_fields_match_status` (an open or cancelled payment names no path, reason or time; a settled one names its path and time; a refund its reason), `UNIQUE (id, show_id, buyer_id, seat_id)` (what a ticket refers to), and foreign keys to `buyers (show_id, id)` and `seats`; V5 `payments_retry_found_charge` (`retry_found_charge` is set exactly when a retry captured the payment) |
 | `payment_events` | `event_id`, `payment_id`, `kind`, `received_at_ms` (show time) | PK `event_id` (callback dedupe); `kind` is `charge.succeeded` or `charge.refunded` |
 | `tickets` | `id` (short code), `show_id`, `seat_id`, `buyer_id`, `payment_id`, `issued_at_ms` | `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)`, `UNIQUE (payment_id)`, named `tickets_one_per_seat`, `tickets_one_per_buyer` and `tickets_one_per_payment` (the sale step tells them apart by name). Changed in M2: the key is `(show_id, seat_id)`, and `id` is no key. The code is three random characters and the seat (`7Q4-F12`), so it is unique within its show because the seat is; as the table's key it could collide across shows and refuse a sale, and as a second unique index it would compete with `tickets_one_per_seat` to name a second ticket for a seat. Foreign keys to `seats` and to `buyers (show_id, id)`. M3 added `tickets_payment`, `(payment_id, show_id, buyer_id, seat_id)` to `payments`, so a ticket can only name a payment for its own show, buyer and seat. (M2's seat tests sell through stand-in payment rows, `CANCELLED` so that no other rule meets them.) |
 | `refunds` | `id`, `payment_id`, `bank_refund_id`, `reason` | `UNIQUE (payment_id)`; `reason` is `hold_lost`, `seat_has_ticket` or `buyer_has_ticket`, copied from the payment |
 | `idempotency_records` | `(scope, key)`, `method_path`, `request_hash`, `state` (`in_progress`/`retryable`/`done`), `claimed_until` (wall clock, ms), `resource_id`, `response_status`, `response_body`; M3 added `claim_token` | PK `(scope, key)`; a `CHECK` that a claimed row has its time and token and no answer, a retryable one none of them, and a done one its answer (Section 5) |
-| `show_results` | `show_id`, `result` (jsonb), `checked_at` | One row per checked show |
+| `show_results` | `show_id`, `result` (jsonb), `checked_at` (Unix ms, the engine's wall clock) | One row per checked show; V6 (M4), with a foreign key to `shows` |
 | `bank.charges` | `id`, `key`, `show_id`, `payer_ref`, `amount_coins`, `status` (`CHARGED`/`REFUNDED`/`VOIDED`), `created_at_wall_ms` | `UNIQUE (key)`. A `VOIDED` row is a tombstone that moved no money, with no show, payer or amount (a `CHECK`); index on `(payer_ref, show_id)` for the payer query |
 | `bank.refunds` | `id`, `charge_id`, `created_at_wall_ms` | `UNIQUE (charge_id)` |
 | `bank.outbox` | `event_id`, `charge_id`, `kind`, `refund_id`, `due_at` (wall clock, ms), `copies_sent` | Callbacks still to send; schedule in 6.4; a refund's event names its refund; `copies_sent` 0 to 2; a partial index on `due_at` for events still to send |
@@ -1022,7 +1111,9 @@ configuration of the engine's own (read in Boot 4.2's classes: its pooled `DataS
 `@ConditionalOnMissingBean(TransactionManager)`). A show's rows stay until the container sleeps.
 `V2__shows_buyers_seats_tickets.sql` (M2) creates `shows`, `buyers`, `seats` and `tickets`;
 `V3__payments.sql` and `db/bank/V4__pretend_bank.sql` (M3) the payment tables and the bank schema;
-`V5__payments_retry_found_charge.sql` (M3's second review) adds one payment column and its `CHECK`.
+`V5__payments_retry_found_charge.sql` (M3's second review) adds one payment column and its `CHECK`;
+`V6__outcomes_and_show_results.sql` (M4) the outcome `CHECK`, the end reason `error` and
+`show_results`.
 Every database starts empty (6.1, D6), so a migration never meets old rows, but later changes still
 go into new migrations rather than edits of applied ones.
 
@@ -1065,6 +1156,29 @@ the salt that makes them unlinkable is deleted after a day.
   dot stands for. With reduced motion, only the numbers are shown.
 - The engineer view shows the seed, the bots' rules and the note that their races are real: the
   seed fixes their plans, not which thread wins a race, so a seed does not replay a show exactly.
+
+As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
+`shared/show-settings.json`):
+
+- Plans: each bot's own stream, split from the show's seed. The first 360 are in the waiting room
+  at doors open; the other 2,640 arrive at show times spread evenly over the 60 s after the doors
+  open (`bots.arrivalsOverMs`, a feel number for M11). Think time 1 to 4 s; staged payment 8 in 100;
+  retry after 1 to 3 s, all of show time.
+- A bot's thread starts when it joins the queue, then waits for its admission (or for the show to
+  stop its bots). Its first seat is at the position u squared of its snapshot (u from its plan, so
+  the best seats far more often than the worst); after a failed hold it tries the next seat of the
+  snapshot ranked after the one that failed (or the best one left), up to 3 attempts in all, then
+  leaves (`gave_up`); an empty snapshot means `sold_out` for it. A payment answered `202` is retried
+  with the same key after its pause, at most 5 times; a `hold_expired` ends its show (`hold_lost`).
+- The snapshot is the free seats (a run-out hold counts) best first, read by the conductor at most
+  1 s of show time apart, not wall time: the bots act on show time, and while the visitor
+  fast-forwards a map a wall-clock second old would be 8 s of their time stale.
+- Counted for the visitor's view and the engineer view: bots' failed attempts at seats that were
+  held when they read them (`botAttemptsOnHeldSeats`) and at the visitor's held seat
+  (`botAttemptsOnYourSeat`), from the attempt's own read of the seat (6.3).
+- On the seeded show of `TASKS.md` ("Verified in M4"), at 12 admissions a second with snapshots up
+  to a second old, the bots met few taken seats (about 50 failed attempts per show) and no race; so
+  the engineer view's "at least {37} times two went for the same seat" will often read 0.
 
 ## 9. Start-up and cold start
 
@@ -1546,14 +1660,50 @@ moved by hand.
   when no earlier try did: the key voided, the payment cancelled, `hold_expired` without a refund),
   and `PortTests` (`[::1]` must reach the API port before its refusal on the bank's port counts).
   `BuyerRowLockTests` shows, for M4, what a hold waits for on its buyer's row (6.3).
-- Not built yet, though the table above lists them: the concurrency row's payment checks (captured
-  payments equal tickets, every charge has a ticket or a refund) and the seeded randomized row's
-  pay, callback and reconcile steps. The seat tests sell through stand-in payment rows
-  (`TestShows.standInPayment`), not `PaymentService`, and the fault-injection run gives each payment
-  a show of its own, where only one buyer pays; so no test yet runs real payments for many buyers
-  in one show. M4 adds them (TASKS.md, M4): its bots pay through `PaymentService` in one show, its
-  seeded show ends with the money check, and the concurrency and model tests then pay through
-  `PaymentService` too. (Found by M3's review.)
+- Found by M3's review: no test ran real payments for many buyers in one show, though the table
+  above lists them (the seat tests sold through stand-in payment rows, and the fault-injection run
+  gives each payment a show of its own). Built in M4, below.
+
+### The show tests as built (M4)
+
+Results and dates are in `TASKS.md` ("Verified in M4"). The tests' JVM runs virtual threads on 2
+carrier threads, as the engine does (Surefire's `argLine`; `ShippedSettingsTests` checks it).
+
+- `ShowQueueTests` (no database): the shuffle over 10,000 shows from the fixed master seed 20261204,
+  each with the engine's own shuffle stream, the visitor's place tested with chi-squared (360
+  degrees of freedom; `ChiSquared` is checked against values worked out by hand); admission order is
+  queue order, at most 12 a second of show time; the gate's other rules; one place per buyer; the
+  same queue run at normal speed and fast-forwarded admits the same buyers in the same order at the
+  same show times. `WaitEstimatorTests`: the gate's rate before 2 s, the measured rate over the
+  window, the window's end, a rate of 0.
+- `LiveShowTests` and `InProcessShowTests` run in their own context (`@ShowTest`: the engine on
+  random ports, the real wall clock and bank client), on real time. The first makes the gate stop
+  (one seat, held by the visitor) and checks that bots arriving then are marked `none` in the wait
+  log; the second is the seeded full show with the visitor driven by the test (skip, the suggested
+  seat, the staged timeout, the retry), with the reconciler and the callback sender running as in
+  the engine, and prints its result, its wall time and the heap's peak. The sender serves every
+  event in the one test database, so while it runs it also sends other contexts' leftover events,
+  which the show's engine answers `404` and the bank counts as sent; no test depends on those
+  leftovers.
+- `ShowCheckTests` plants buyer rows to make each part of `outOfOrderAdmissions` and the estimate
+  errors non-zero; `SeatCountsTests` checks the gate's counts (a run-out hold counts as free) and
+  the end's release of open holds; `ShowSettingsTests` the settings file, strictly read.
+- `SeatConcurrencyTests` now runs in the payment test context and its buyers pay through
+  `PaymentService` (`Crowd.paying`): 5 in 100 staged, 5 with the answer lost after the bank charged
+  (`FaultyBank.loseNextChargeAnswerOf`, new), 3 dropped before the bank; after a `202`, retries with
+  the same key or none; after a final answer, 1 in 10 sends the key again and must get the same
+  answer. Once the crowd is done, the callbacks and the reconciler settle the rest, and each seed
+  checks captured payments against tickets and the three money counts. The payment plans come from
+  a stream of their own, so each seed's seat plans, and the broken path's crowd of seed 1, are as
+  before.
+- `SeatModelTests` runs in the payment test context too. Its 1,000 seat-only sequences are as
+  before; a second run of 300 sequences, one at a time, adds pay steps (with the answer lost or the
+  call dropped), retries with a key used before, callbacks (one copy of one of the bank's events,
+  delivered to `onBankEvent` as the sender would and counted at the bank) and reconciler runs after
+  the wall clock moves on 0, 21, 31 or 61 s. `PaymentModel` predicts every answer, every payment's
+  row (status, flags, path, reason, `next_check_at` while open, settlement time), the bank's rows
+  and its events; after the 30 steps the jobs settle what is left and the money and seat checks must
+  be clean. Each sequence runs alone because the wall clock and the reconciler serve every show.
 
 ### Load test (D33, D34)
 
@@ -1610,6 +1760,15 @@ pom.xml            Maven aggregator (engine, loadtest), with mvnw, mvnw.cmd and 
 .dockerignore      keeps .git, .private, .tools, node_modules and target out of image builds
 wrangler.jsonc     production config; wrangler.dev.jsonc for local work
 ```
+
+Since M4 the engine's build copies `shared/show-settings.json` into its jar as the classpath
+resource `shared/show-settings.json` (an execution of `maven-resources-plugin` in
+`engine/pom.xml`), so an image built with the repository root as its context carries the same file
+as the page, and the engine registers it for a native image. The engine reads it strictly: a field
+it does not read, a missing one or a value out of range stops it at start-up, so the page (M10)
+cannot show a number the engine does not use. The constants of the earlier milestones
+(`Hall.STANDARD`, `SeatSettings.STANDARD`, `PaymentSettings.STANDARD`,
+`PretendBankSettings.STANDARD`) now come from it.
 
 ### This machine (Windows, no Docker)
 
@@ -1713,8 +1872,8 @@ deploy`. Test it once before relying on it.
 | Unknown | Settled in | How |
 |---|---|---|
 | Wake time on `basic` for the native and JVM images | M8b, M9 | CI under a 1/4-CPU quota; then the Durable Object's measured wakes on Cloudflare |
-| Whether native engine + PostgreSQL + 2 shows fit in 1 GiB | M8b, M9 | Peak memory under `--memory=1g`; Cloudflare metrics |
-| `availableProcessors()`, the GC chosen and carrier threads on a 1/4 vCPU | M9 | The engine logs them once at start; the engineer view shows them |
+| Whether native engine + PostgreSQL + 2 shows fit in 1 GiB | M8b, M9 | Peak memory under `--memory=1g`; Cloudflare metrics. M4 measured one in-process show on the JVM here, not in a container: 85 MiB of heap in use at its peak, sampled every 20 ms, under G1 with a 7.9 GiB maximum heap (`TASKS.md`, "Verified in M4"); that includes uncollected garbage and leaves out the rest of the process and PostgreSQL |
+| `availableProcessors()`, the GC chosen and carrier threads on a 1/4 vCPU | M9 | The engine logs them once at start; the engineer view shows them. Since M4 the start-up line exists (`EngineApplication.logRuntime`: processors, the virtual-thread scheduler's parallelism, the maximum heap, the collectors), and falls back to the property if the scheduler's management bean is missing, as it may be in a native image |
 | Whether `start()` accepts a custom size with a fractional `vcpu` (the API page says `memoryMib` and `diskMb` must be positive integers and says nothing about `vcpu`) | M9, only if `basic` misses its targets | Try one; else `standard-1` |
 | The exact token permissions for a container deploy | M9 | First deploy; add the permission an error names |
 | Whether `wrangler dev` can reach `localhost:8080` and `8081`, or run containers without Docker | M6 | `npx wrangler dev --help`; the dev config's end-to-end run |

@@ -187,6 +187,51 @@ public class SeatService {
 			INSERT INTO tickets (show_id, seat_id, id, buyer_id, payment_id, issued_at_ms)
 			VALUES (:showId, :seatId, :ticketId, :buyerId, :paymentId, :issuedAtMs)""";
 
+	/**
+	 * The show's seats counted now (M4): free (a hold that has run out counts as free, so a stalled
+	 * sweeper cannot stall the gate, 6.2), held with time left, and sold.
+	 */
+	static final String COUNTS = """
+			SELECT count(*) FILTER (WHERE status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now)) AS free,
+			       count(*) FILTER (WHERE status = 'HELD' AND held_until_ms > :now) AS held,
+			       count(*) FILTER (WHERE status = 'SOLD') AS sold
+			  FROM seats
+			 WHERE show_id = :showId""";
+
+	/** The free seats now, best first: the bots' snapshot (6.5), up to a second old when they read it. */
+	static final String FREE_SEATS = """
+			SELECT seat_id FROM seats
+			 WHERE show_id = :showId
+			   AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))
+			 ORDER BY best_rank""";
+
+	/**
+	 * At the end of a show (6.1, M4): frees the seats still held, except those whose hold has a payment
+	 * the bank may still charge ({@code PENDING} or {@code UNKNOWN}), which are left to that payment:
+	 * a charge can still buy its seat, or it is refunded. A many-row update like the sweep, so it skips
+	 * seats another transaction has locked ({@code SKIP LOCKED}) instead of waiting for them while it
+	 * keeps the seats it has taken (6.3); the caller repeats it until nothing is left.
+	 */
+	static final String RELEASE_OPEN_HOLDS = """
+			UPDATE seats
+			   SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
+			 WHERE show_id = :showId
+			   AND seat_id = ANY (ARRAY(SELECT s.seat_id FROM seats s
+			                             WHERE s.show_id = :showId AND s.status = 'HELD'
+			                               AND NOT EXISTS (SELECT 1 FROM payments p
+			                                                WHERE p.show_id = s.show_id AND p.hold_id = s.hold_id
+			                                                  AND p.status IN ('PENDING', 'UNKNOWN'))
+			                             FOR UPDATE OF s SKIP LOCKED))
+			   AND status = 'HELD'
+			RETURNING seat_id""";
+
+	/** The seats still held whose hold has no open payment: what {@link #RELEASE_OPEN_HOLDS} has left. */
+	static final String OPEN_HOLDS_LEFT = """
+			SELECT count(*) FROM seats s
+			 WHERE s.show_id = :showId AND s.status = 'HELD'
+			   AND NOT EXISTS (SELECT 1 FROM payments p
+			                    WHERE p.show_id = s.show_id AND p.hold_id = s.hold_id AND p.status IN ('PENDING', 'UNKNOWN'))""";
+
 	/** The index that keeps one held seat per buyer (V2). */
 	static final String ONE_HOLD_PER_BUYER = "seats_one_hold_per_buyer";
 
@@ -430,6 +475,66 @@ public class SeatService {
 	/** The best free seat now: free, or held with the hold run out. The suggested seat (6.3). */
 	public OptionalInt bestFreeSeat(ShowSeats show) {
 		return bestFreeSeat(show, show.clock().nowMs());
+	}
+
+	/** The show's seats counted at {@code nowMs} of its show time: free (a run-out hold counts), held, sold. */
+	public SeatCounts counts(ShowSeats show, long nowMs) {
+		return this.jdbc.sql(COUNTS)
+			.param("showId", show.showId())
+			.param("now", nowMs)
+			.query((rs, row) -> new SeatCounts(rs.getInt("free"), rs.getInt("held"), rs.getInt("sold")))
+			.single();
+	}
+
+	/** The free seats at {@code nowMs} (a run-out hold counts), best first. */
+	public int[] freeSeats(ShowSeats show, long nowMs) {
+		return this.jdbc.sql(FREE_SEATS)
+			.param("showId", show.showId())
+			.param("now", nowMs)
+			.query(Integer.class)
+			.list()
+			.stream()
+			.mapToInt(Integer::intValue)
+			.toArray();
+	}
+
+	/**
+	 * At the end of a show, once no hold can start (its bots have stopped and the visitor's requests
+	 * are refused) and its sweeper is closed: frees the seats still held whose hold has no open
+	 * payment, and puts the changes into the show's stream. It skips seats another transaction has
+	 * locked and repeats, a short pause apart, until none is left or {@code rounds} are used.
+	 * @return the seats it freed, in seat order
+	 */
+	public List<Integer> releaseOpenHolds(ShowSeats show, int rounds) {
+		requireNoTransaction("releaseOpenHolds");
+		List<Integer> released = new java.util.ArrayList<>();
+		for (int round = 0; round < rounds; round++) {
+			long now = show.clock().nowMs();
+			released.addAll(inTransaction(() -> {
+				List<Integer> freed = this.jdbc.sql(RELEASE_OPEN_HOLDS)
+					.param("showId", show.showId())
+					.query(Integer.class)
+					.list()
+					.stream()
+					.sorted()
+					.toList();
+				changeBeforeCommit(show, now, freed, SeatState.FREE);
+				return freed;
+			}));
+			long left = Objects.requireNonNull(
+					this.jdbc.sql(OPEN_HOLDS_LEFT).param("showId", show.showId()).query(Long.class).single());
+			if (left == 0) {
+				break;
+			}
+			try {
+				Thread.sleep(20);
+			}
+			catch (InterruptedException ex) {
+				Thread.currentThread().interrupt();
+				break;
+			}
+		}
+		return released.stream().sorted().toList();
 	}
 
 	private void freeOwnExpiredHold(ShowSeats show, UUID buyerId, long now) {

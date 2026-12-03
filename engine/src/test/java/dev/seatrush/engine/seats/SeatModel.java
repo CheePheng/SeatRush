@@ -184,6 +184,26 @@ final class SeatModel {
 		return this.buyersWithTickets.contains(buyerId);
 	}
 
+	/** The seat the buyer holds with this hold and time left at {@code now}: what a pay request locks (6.4). */
+	@Nullable Seat heldWithTimeLeft(UUID holdId, UUID buyerId, long now) {
+		Seat seat = heldSeat(buyerId, holdId);
+		return (seat != null && seat.heldUntilMs > now) ? seat : null;
+	}
+
+	/** The end of the hold, if its seat is still held for it, run out or not ({@code HELD_UNTIL}, 6.4). */
+	@Nullable Long heldUntilOfHold(UUID holdId) {
+		return seats().stream()
+			.filter((seat) -> seat.status == SeatState.HELD && holdId.equals(seat.holdId))
+			.map((seat) -> seat.heldUntilMs)
+			.findFirst()
+			.orElse(null);
+	}
+
+	/** Whether the buyer holds a seat with this hold. */
+	boolean holds(UUID buyerId, UUID holdId) {
+		return heldSeat(buyerId, holdId) != null;
+	}
+
 	List<TestShows.SeatRow> rows() {
 		return seats().stream().map(Seat::row).toList();
 	}

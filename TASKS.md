@@ -1,7 +1,7 @@
 # TASKS
 
-Last updated: 2026-12-04 (M3 built, checked, reviewed twice and fixed; M1's and M3's checks on
-port 8080 itself still wait for the port, which another program holds; M4 next).
+Last updated: 2026-12-04 (M4 built and checked; M1's and M3's checks on port 8080 itself still
+wait for the port, which another program holds; M5 next).
 
 ## Status
 
@@ -107,6 +107,222 @@ port 8080 itself still wait for the port, which another program holds; M4 next).
   test that shows it: the buyer's row, which a request keeping a seat's lock can wait for, is now in
   `ARCHITECTURE.md` 6.3, with a rule for M4. All of M3's "Done when" checks were run again on the
   fixed code (Verified in M3); the one on port 8080 itself still cannot run as written. Next: M4.
+- 2026-12-04: M4 built and checked on this machine: `shared/show-settings.json` (every number of a
+  show, which the engine reads strictly from its jar, and from which the earlier milestones'
+  constants now come); the queue and its gate (`dev.seatrush.engine.queue`), the bots
+  (`dev.seatrush.engine.bots`) and the running show (`LiveShow`, `ShowService`, `ShowCheck`):
+  the waiting room and its shuffle, the gate (12 a second, 40 choosing, free seats counted with
+  run-out holds), places, first estimates and admissions in `buyers`, estimates with
+  `estimateBasis` and the rate-0 case, skip (8 times until the visitor's turn) and the wait log's
+  fast-forward flag, turns, bots on virtual threads with seeded plans and a seat snapshot up to 1 s
+  (of show time) old, the scheduler's parallelism set to 2 in the engine and the tests, the show's
+  end and the full `result` of 6.6 in `show_results` (migration V6). From M3's reviews: the
+  concurrency test's buyers pay through `PaymentService`, and the model test has a run with pay,
+  retry, callback and reconcile steps. Every "Done when" item passed (Verified in M4). One finding
+  changed the design (`ARCHITECTURE.md` 6.6): a mutation run showed that the designed out-of-order
+  statement cannot see a buyer passed over and never admitted (a gate that let the second buyer in
+  before the head, again and again, passed a whole show with `outOfOrderAdmissions: 0`); the check
+  now counts such buyers as well, and the same mutation then failed the show test. Two more mutation
+  runs failed the tests meant to catch them. The record's test count includes 6 tests of four
+  `Review*` classes that a third review of M3 left untracked in the working tree; M4 did not commit
+  them ("Found in M4"). Next: M5.
+
+### Verified in M4
+
+All from runs on 2026-12-04 (times in +08:00) on this Windows 11 machine (an 8-core, 16-thread AMD
+Ryzen 7 9850X3D, 31.1 GB of memory), from Windows PowerShell 5.1 after `. .\scripts\env.ps1`, on the
+JVM (Temurin 25.0.5.1+2, its default heap maximum of 7,952 MiB, G1). They describe this machine and
+the JVM, not production or the native image. The tests' JVM runs virtual threads on 2 carrier
+threads, as the engine does (Surefire's `argLine`; checked by `ShippedSettingsTests`). Results are
+the recorded `clean verify`'s on the final code unless said otherwise. An earlier `clean verify`
+(03:46:57 to 03:50:35: 200 tests, 0 failures) ran on the code before the change to the out-of-order
+check ("Found in M4") and is not the record.
+
+- `.\mvnw.cmd -B clean verify`, started 03:57:51: BUILD SUCCESS, 202 tests, 0 failures. Maven's
+  "Total time: 03:47 min", 228.31 s wall clock (`Measure-Command`), finished 04:01:40; inside it,
+  zonky's initdb took 3.831 s and the server start 0.335 s. No "terminating connection" line, and no
+  `postgres` process left. The 202: M3's 167; 6 in the four untracked `Review*` classes of a third
+  review of M3 ("Found in M4"); and 29 new: `ShowSettingsTests` 8, `ShowQueueTests` 6,
+  `WaitEstimatorTests` 5, `ShowCheckTests` 4, `SeatCountsTests` 2, `LiveShowTests` 1,
+  `InProcessShowTests` 1, the paying run of `SeatModelTests` 1, and 1 more in
+  `ShippedSettingsTests`. `SeatConcurrencyTests` keeps its 5, now paying. Surefire's times for the
+  slow classes: `InProcessShowTests` 36.20 s, `PaymentFaultInjectionTests` 29.94 s (22.12 s in M3's
+  record, when the tests' JVM ran virtual threads on the default 16 carriers here),
+  `SeatConcurrencyTests` 29.85 s, `PaymentOrderTests` 24.21 s, `SeatModelTests` 20.25 s,
+  `CallbackTests` 20.23 s, `IdempotencyTests` 12.16 s, `LiveShowTests` 7.832 s.
+- The shuffle (`ShowQueueTests`): master seed 20261204, fixed in the test and printed; 10,000 shows,
+  each a waiting room of 361 (the visitor in first, then 360 bots) shuffled with the engine's own
+  stream for the show's seed. The visitor's place: chi-squared 367.63 with 360 degrees of freedom,
+  p = 0.3793 (above 0.01); each place came 10 to 47 times (expected 27.70). The p-value code matched
+  values worked out by hand: 2 degrees of freedom, exp(-x/2) at x = 2 and 9.21; 1 degree, 0.05 at
+  3.841459; 360 degrees, 0.01 within 0.001 at 425.35 (the 1% point by the Wilson-Hilferty
+  approximation).
+- Admission order equals queue order (`ShowQueueTests`): 600 admissions from a waiting room of 361
+  and an arrival every 100 ms of show time, each the head of the queue: the i-th had sequence i and
+  place i; the 12th after any admission came at least 1 s of show time later. The gate held back at
+  40 choosing, and with 3 free seats for 3 choosing, and admitted with 4; with no token it waited
+  until 84 ms later. A buyer could not get a second place, before or after being admitted.
+- A fast-forward keeps the order (`ShowQueueTests`): the same queue run by a conductor that waits
+  for the next token or arrival on a show clock moved by hand, once at speed 1 and once at 8 from
+  its first second: 360 admissions each, the same buyers in the same order, with the same places,
+  sequences and show times (the last at 32,917 ms); 33,000 ms of wall time against 7,625 ms.
+- Estimates (`WaitEstimatorTests`): at the doors, 183 ahead: 15,250 ms (`gate_rate`); before 2 s of
+  history, the gate's rate still (12 ahead: 1,000 ms); 20 admissions in the first 4 s: 5 a second,
+  50 ahead: 10,000 ms (`measured`); 6 a second for 20 s, then 2 a second for 10 s: 2 a second, 10
+  ahead: 5,000 ms; no admission in the window: no estimate, basis `none` (first in line too); first
+  in line otherwise: 0.
+- A rate of 0 in a running show (`LiveShowTests`, real time; one seat, 30 bots arriving in the 3 s
+  after the doors, which open at 0.5 s; an estimate window of 1 s): the visitor, alone in the
+  waiting room, had place 1 and a first estimate of 0 (`gate_rate`), was admitted at the doors and
+  held the seat; no bot was admitted. The 19 bots that arrived over 1.1 s after the doors opened
+  were written with `estimate_basis = 'none'` and no `first_estimate_ms`; the 6 that arrived 0.3 to
+  0.8 s after with `measured`. The visitor then paid (`202`, staged) and retried (`201`): result
+  `sold_out`, sold 1, `outOfOrderAdmissions` 0, `checkComplete` true; all 30 bots' outcome
+  `sold_out`; a skip after the end was refused with `show_ended`.
+- The seeded in-process show (`InProcessShowTests`, seed 81273, the shipped settings, real time, the
+  reconciler and the callback sender running as in the engine, the visitor driven by the test): the
+  visitor got place 178 at the doors (first estimate 14,750 ms, `gate_rate`), skipped the wait at
+  4,000 ms of show time with 165 ahead, saw their turn at 18,626 ms, held seat 58 (row C, seat 10,
+  Front centre) with the suggested seat's fallback, and paid: `202 {reason: "bank_timeout", staged:
+  true}`; the retry with the same key: `201` with `chargeCount: 1`, `recoveredFromTimeout: true`,
+  `settledBy: "retry"`, `retryFoundCharge: true`. The result:
+
+  ```
+  {"endReason":"sold_out","seats":432,"sold":432,"durationWallMs":33052,"durationShowMs":45846,
+   "secondTicketsRefused":0,"seatLedgerMismatches":0,"chargedTwice":0,
+   "chargesWithoutTicketOrRefund":0,"ticketsWithoutOneCharge":0,"refunds":0,"triedTakenSeats":52,
+   "races":0,"paymentsRetried":46,"outOfOrderAdmissions":0,
+   "yourWait":{"estimateMs":14750,"actualMs":15619,"skipped":true},
+   "estimateError":{"buyers":12,"medianAbsMs":23,"p90AbsMs":24,
+    "fastForwarded":{"buyers":424,"medianAbsMs":874,"p90AbsMs":903},"noEstimate":0},
+   "checkComplete":true}
+  ```
+
+  The places read back in `admission_seq` order rose; `show_results` held the result and the show
+  was `ENDED`. Bots' failed attempts at held seats: 5; at the visitor's seat: 0. Wall time from
+  creating the show to the checked result: 36,138 ms; peak heap in use 185 MiB (sampled every 20 ms;
+  the whole test JVM, with the suite's other Spring contexts and their tests' garbage). Run alone,
+  04:01:57 to 04:02:45 (`.\mvnw.cmd -B -o -pl engine test "-Dtest=InProcessShowTests"`, one Spring
+  context): the same visitor's path and checks (all 0, sold 432, `sold_out`), `durationWallMs`
+  33,085, `durationShowMs` 46,034, `triedTakenSeats` 51, `races` 0, `paymentsRetried` 46, estimate
+  errors 12 buyers (median 20 ms, 90th percentile 21 ms) and fast-forwarded 424 (1,048 ms and
+  1,077 ms), the visitor's wait 14,750 ms said and 15,794 ms taken; 36,202 ms from creating the show
+  to the checked result; peak heap in use 85 MiB, peak committed 100 MiB, maximum 7,952 MiB, 12
+  collections taking 26 ms. The heap in use includes garbage not yet collected, so it says what G1
+  with a large heap used here, not what a 1 GiB container needs (M8b).
+- The concurrency test, its buyers paying through `PaymentService` (`SeatConcurrencyTests`): every
+  seed's captured payments equal its tickets, and its seat and money counts are all 0.
+
+  | Seed | races | triedTakenSeats | sold = captured payments = tickets | charges | refunds | cancelled payments | chargedTwice | chargesWithoutTicketOrRefund | ticketsWithoutOneCharge | paymentsRetried | crowd ms |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | 1 | 7028 | 2072 | 83 | 168 | 85 | 4 | 0 | 0 | 0 | 22 | 5863 |
+  | 2 | 7156 | 2231 | 93 | 162 | 69 | 1 | 0 | 0 | 0 | 16 | 5936 |
+  | 3 | 6709 | 2622 | 84 | 177 | 93 | 0 | 0 | 0 | 0 | 20 | 5616 |
+  | 4 | 6514 | 2612 | 95 | 177 | 82 | 0 | 0 | 0 | 0 | 16 | 5665 |
+  | 5 | 6934 | 2319 | 92 | 179 | 87 | 5 | 0 | 0 | 0 | 25 | 5660 |
+
+  Seed 1, for example: 647 first pay requests (37 staged, 35 with the answer lost, 22 dropped), 22
+  `202`s, 22 retries, 53 replays of a final answer, each the stored answer. Refunds are many because
+  holds last 200 ms of show time: under 5,000 threads and a pool of 10 connections, a hold often
+  runs out, and is swept or taken, while its payment is on its way. The callbacks and the
+  reconciler settled what was left in 0 or 1 round of the drain. The broken path's crowd of seed 1
+  (`CheckerMustFailTests`), whose seat plans the change keeps: `sold=4161
+  seatLedgerMismatches=4063 seatsWithTwoTickets=100` (M3's record: 4161, 4064, 100).
+- The model test (`SeatModelTests`): the seat-only run, master seed -6394909252144914721, 1,000
+  sequences and 30,000 steps, each matching. The paying run (new), master seed 835784098670120094:
+  300 sequences of 30 steps, one at a time; every step matched the model (the answer, the seats, the
+  stream, the tickets, every payment's row, the bank's rows and its events), and after the jobs
+  settled what was left each sequence's money and seat checks were clean and its captured payments
+  equalled its tickets. Steps: 1,750 pay, 580 retry, 867 callback, 957 reconcile, 1,986 hold, 536
+  extend, 531 release, 1,068 time, 542 sweep, 183 best seat; 18,127 ms. One sequence printed with
+  `-Dseatrush.seed=12345` (03:38, before the last changes, none of them in the seat or payment
+  code): among its steps a pay whose answer was lost (`202 bank_timeout`), a second key for the same
+  hold that took that payment (`202` again), the bank's charge event delivered (recorded), and a
+  retry with one of those keys answering `201` with `settledBy: "callback"` and
+  `recoveredFromTimeout: true`.
+- The checks can fail (`ShowCheckTests`, buyer rows planted past the queue's code): admitted in the
+  order of places 1, 3, 2, 4: 1 admitted after a later place; place 1 never admitted while 2, 3 and
+  4 were: 1 passed over; the visitor admitted after the bots stopped, behind bots that left: 0, and
+  2 had the visitor been admitted before the stop. Estimate errors of 100 to 500 ms: median 300,
+  90th percentile 500, and one admitted buyer without an estimate counted apart; fast-forwarded
+  errors of 1,000 and 3,000 ms: median 1,000, 90th percentile 3,000.
+- `SeatCountsTests`: a hold run out but not swept counted as free (counts 4 free, 0 held, 1 sold;
+  first in the snapshot); at a show's end the release freed seats 1 and 3 and left seat 2, whose
+  payment was `UNKNOWN`, with the two changes in the stream. `ShowSettingsTests`: the file's numbers
+  are the design's (432 seats, 3,000 bots, 360 waiting, 12 a second, 40 choosing, 8 times, 2:00
+  turns and holds, 10 extensions, 3 minutes away, 48 coins, 1 to 4 s, 8 in 100, 4 s and 6 s); the
+  earlier constants equal it; the jar's copy is the repository's file; an unknown field, a missing
+  one, 12.5 for a whole number, a late answer before the read timeout and a speed of 4 were each
+  refused. The statement check found 9 statements that use `:now` (M3's 7, the gate's counts and the
+  bots' snapshot) and no violation.
+- Mutation runs (copies of `engine/` and `shared/` in the scratchpad, one change each, run with
+  `-o -f <copy>\engine\pom.xml` from the repository root and the repository's embedded PostgreSQL
+  folder):
+  1. The gate letting the second buyer in the queue in before the head (03:52:32 to 03:53:25, on the
+     code of the earlier record): `ShowQueueTests` failed twice (expected place 1, was 2), but
+     `InProcessShowTests` passed, `outOfOrderAdmissions` 0 ("Found in M4"). On the final code
+     (03:56:45 to 03:57:38), `InProcessShowTests` failed as well: `outOfOrderAdmissions` was 1, and
+     the engine logged "0 buyers admitted after someone with a later place, 1 passed over".
+  2. A rate of 0 giving the gate's rate (03:54:17 to 03:54:37): `WaitEstimatorTests` (expected
+     `NONE`, was `GATE_RATE`) and `LiveShowTests` (expected `none`, was `gate_rate`) failed.
+  3. The reconciler voiding a key the bank never saw once it is 20 s old instead of 30 s (03:54:42
+     to 03:55:00): the paying model run failed at sequence seed -221919376209750682, step 29: the
+     model had two payments `UNKNOWN`, the engine had voided and cancelled them.
+- PostgreSQL logged 3,172 `ERROR:` lines in the recorded run, all from tests at work: 2,707
+  `seats_one_hold_per_buyer`, 387 `tickets_one_per_buyer` (M3's run: 295; the paying model now makes
+  sales that this constraint refuses, for buyers who already have a ticket), 74
+  `tickets_one_per_payment` (M3: 59), 1 `tickets_one_per_seat`, the
+  planted deadlock, `BuyerRowLockTests`' `NOWAIT` refusal, and 1 `payments_one_live_per_hold` from
+  the untracked `ReviewTwoKeysInsertRaceTests`.
+- M3's fault-injection run, in the same `clean verify`: master seed -7067540221602879958; charges
+  985, tickets 962, refunds 23, `chargedTwice=0 chargesWithoutTicketOrRefund=0
+  ticketsWithoutOneCharge=0`.
+
+### Found in M4, for later sessions
+
+- The out-of-order check (`ARCHITECTURE.md` 6.6). The statement as designed counts buyers admitted
+  after someone with a later place; a buyer passed over and never admitted has no sequence number,
+  so it never counts. Mutation 1 above showed it on a whole show. The check now has two parts,
+  `admittedAfterALaterPlace` and `passedOver`, summed into `outOfOrderAdmissions`; the second needs
+  the number of admissions made before the bots stopped, which the show passes in. The result's
+  field is unchanged.
+- In development (03:23), the first full show sold one seat in 3 minutes: the bots never saw a free
+  seat, because the conductor's "not yet" times were `Long.MIN_VALUE`, and `now - Long.MIN_VALUE`
+  overflows to a negative number, so the snapshot was never taken. They are now a large negative
+  constant (`LiveShow.NEVER`). The run was not a record.
+- `BuyerRowLockTests` (M3's second review) wrote `outcome = 'waiting'`, which V6's `CHECK` refuses;
+  it now writes `'stopped'`, an allowed value, and still shows the same thing.
+- A third review of M3 left four untracked test classes in the working tree (written 02:30 to 02:45
+  on 4 Dec): `ReviewLayerTwoRefundTests`, `ReviewReconcilerRetryTests`, `ReviewSettleLockTests` and
+  `ReviewTwoKeysInsertRaceTests`. They passed in every run here and are in the counts above (6
+  tests); M4 did not commit them and did not record that review, which is not in this file.
+  `ReviewTwoKeysInsertRaceTests` builds a `ShowSeats` through its 4-argument constructor by
+  reflection; M4 kept it.
+- With the tests' virtual threads on 2 carriers, `PaymentFaultInjectionTests` took 29.94 s (22.12 s
+  in M3's record); the whole `clean verify` 3:47 against M3's 2:05.
+- For M5. In-process API: `ShowService.create`, `LiveShow.view` (a `BuyerView` with what `/state`
+  needs: phase, place, ahead, behind, the estimate and its basis, the first estimate, the turn, the
+  hold, the payment, the queue and seat counts, `likelySoldOutBeforeYou`, `botAttemptsOnYourSeat`),
+  `skip`, `extendTurn`, `hold`, `suggestedSeat`, `extendHold`, `release`, `pay`; refusals are
+  `ShowActionRefused` with Section 5's codes (`not_in_queue`, `not_your_turn`, `no_extensions_left`,
+  `show_ended`). Not built: away and its pause, quiet, two shows at once, one show per visitor
+  (`replaced`), `leave` (`visitor_left`; the outcome `left` exists), the stream's `admitted` and
+  `changes` in the state, and the 0:30 warnings (the page's). Built and to keep: the 30-minute
+  ceiling (`time_cap`), the bots' stop at 3:00, and `endReason: "error"` for a failed conductor.
+  The visitor's first payment in a show is staged, decided by the show (`madePayment`). Bots still
+  ask the bank for `chargeCount` after each `201`.
+- For M8b: the in-process show's numbers above are the JVM's on 16 processors with 2 carriers and a
+  7.9 GiB heap; the container's are to be measured. At 8 times the speed the conductor's database
+  work is the bottleneck in show time (the fast-forwarded estimates were off by about a second).
+- For M10 and M11: `shared/show-settings.json` is read strictly, so the page cannot add fields the
+  engine does not read (the file has no comments; JSON has none). The bots' arrivals are spread
+  evenly over 60 s, a feel number. In the seeded show 424 of 436 admitted buyers waited through the
+  visitor's fast-forward, so the result's main estimate figures came from 12 buyers; and the bots
+  met no race (`races` 0) and few taken seats (about 50), so the engineer view's "at least {37}
+  times two went for the same seat" will often read 0.
+- The show tests' context (`@ShowTest`) runs Pretend Bank's sender, which sends every due event in
+  the one test database, other contexts' leftovers included; the show's engine answers those `404`,
+  and the bank counts them as sent. No test depends on another's leftover events.
 
 ### Verified in M3
 
@@ -1271,6 +1487,9 @@ callbacks, the reconciler stopped mid-step and rerun) prints charges, tickets an
 `chargedTwice=0`, `chargesWithoutTicketOrRefund=0` and `ticketsWithoutOneCharge=0`.
 
 ### M4. Queue, gate, show clock, estimate and bots (in-process)
+
+Built and checked 2026-12-04 (Status, "Verified in M4", "Found in M4"). Away, quiet, the show cap
+and one show per visitor are M5's, as its "Do" says.
 
 Do: `shared/show-settings.json` (seats, bots, waiting, gate rate, choosing cap, speed-up, hold and
 turn lengths, extensions, away limit, price, bot think times, staged timeout share, bank timeouts,

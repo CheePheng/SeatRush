@@ -15,8 +15,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>The reconciler serves only these shows. In the engine that is every show in the database,
  * since each wake starts with an empty one; in the tests, several Spring contexts share one
- * database, and each must settle only its own shows' payments. M4's show lifecycle decides when a
- * show leaves (not before its payments have settled).
+ * database, and each must settle only its own shows' payments. A show leaves once its end-of-show
+ * check has found its payments settled (M4).
  */
 @Component
 public class OpenShows {
@@ -30,6 +30,14 @@ public class OpenShows {
 	/** The show's seats, if this engine opened it. */
 	public Optional<ShowSeats> find(UUID showId) {
 		return Optional.ofNullable(this.shows.get(showId));
+	}
+
+	/**
+	 * The show leaves: the reconciler and the callbacks no longer serve it. Its end-of-show check
+	 * calls this only once the show's payments are settled (6.6).
+	 */
+	public void remove(UUID showId) {
+		this.shows.remove(showId);
 	}
 
 	/** The ids of the shows this engine has opened. */

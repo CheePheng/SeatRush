@@ -19,7 +19,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 /**
  * The engine's bank client with faults a test can switch on: a charge that never reaches the bank
- * (the connection dropped before the request), a charge held back before it is sent (a late
+ * (the connection dropped before the request), a charge whose answer is lost once the bank has made
+ * it (a timeout without the staged 4 s wait, from M4), a charge held back before it is sent (a late
  * charge), a refund whose answer is lost after the bank made it, an action run just before a void
  * is sent, and the reconciler stopped in the middle of a step. The payment test context uses it in
  * place of the plain client; with no fault switched on it is the plain client.
@@ -49,6 +50,8 @@ public class FaultyBank extends BankClient {
 
 	private final Set<UUID> loseNextRefundAnswerOf = ConcurrentHashMap.newKeySet();
 
+	private final Set<UUID> loseNextChargeAnswerOf = ConcurrentHashMap.newKeySet();
+
 	private final AtomicReference<@Nullable Runnable> beforeNextVoid = new AtomicReference<>();
 
 	private final Map<UUID, Runnable> afterNextFindChargeOf = new ConcurrentHashMap<>();
@@ -66,6 +69,7 @@ public class FaultyBank extends BankClient {
 		this.holdChargeOf.clear();
 		this.chargeHeldOf.clear();
 		this.loseNextRefundAnswerOf.clear();
+		this.loseNextChargeAnswerOf.clear();
 		this.beforeNextVoid.set(null);
 		this.afterNextFindChargeOf.clear();
 		this.stopReconciler = null;
@@ -74,6 +78,15 @@ public class FaultyBank extends BankClient {
 	/** The payer's next charge never reaches the bank: the engine sees a connection error. */
 	public void dropNextChargeOf(UUID payer) {
 		this.dropNextChargeOf.add(payer);
+	}
+
+	/**
+	 * The payer's next charge reaches the bank, which makes it (or replays it); its answer is lost,
+	 * as if the engine's read had timed out. The engine sees a timeout at once, without the staged
+	 * answer's real 4 s wait.
+	 */
+	public void loseNextChargeAnswerOf(UUID payer) {
+		this.loseNextChargeAnswerOf.add(payer);
 	}
 
 	/**
@@ -133,7 +146,12 @@ public class FaultyBank extends BankClient {
 			}
 			await(release);
 		}
-		return super.charge(key, showId, payer, amountCoins, staged);
+		BankCharge charge = super.charge(key, showId, payer, amountCoins, staged);
+		if (this.loseNextChargeAnswerOf.remove(payer)) {
+			throw new BankUnavailableException("Pretend Bank did not answer in time (a test fault: the charge was made)",
+					true, new IOException("Read timed out (a test fault)"));
+		}
+		return charge;
 	}
 
 	@Override

@@ -1,6 +1,7 @@
 package dev.seatrush.engine;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.time.Duration;
 import java.util.Properties;
 
@@ -10,6 +11,7 @@ import dev.seatrush.engine.payments.PaymentSettings;
 import dev.seatrush.engine.testdb.TestDatabaseContextCustomizerFactory;
 import dev.seatrush.engine.testdb.WithTestDatabase;
 import dev.seatrush.engine.web.PretendBankConnector;
+import jdk.management.VirtualThreadSchedulerMXBean;
 import org.junit.jupiter.api.Test;
 
 import org.springframework.beans.factory.annotation.Autowired;
@@ -91,6 +93,22 @@ class ShippedSettingsTests {
 		assertThat(shipped.getProperty(TestDatabaseContextCustomizerFactory.JOBS_AUTO_STARTUP)).isEqualTo("true");
 		assertThat(this.environment.getProperty(TestDatabaseContextCustomizerFactory.JOBS_AUTO_STARTUP))
 			.isEqualTo("false");
+	}
+
+	/**
+	 * The virtual-thread scheduler's parallelism is set explicitly (ARCHITECTURE.md Section 8): the
+	 * engine sets 2 unless the JVM has its own, and the tests' JVM gets the same from Surefire, so the
+	 * shows and bots in the tests run on as many carrier threads as the engine's.
+	 */
+	@Test
+	void virtualThreadsRunOnTwoCarrierThreads() {
+		assertThat(EngineApplication.DEFAULT_PARALLELISM).isEqualTo("2");
+		assertThat(System.getProperty(EngineApplication.PARALLELISM)).isEqualTo(EngineApplication.DEFAULT_PARALLELISM);
+		assertThat(ManagementFactory.getPlatformMXBean(VirtualThreadSchedulerMXBean.class).getParallelism())
+			.isEqualTo(2);
+		// A parallelism the JVM was started with is kept.
+		EngineApplication.setVirtualThreadParallelism();
+		assertThat(System.getProperty(EngineApplication.PARALLELISM)).isEqualTo("2");
 	}
 
 }

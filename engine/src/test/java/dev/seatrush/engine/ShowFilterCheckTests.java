@@ -18,11 +18,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ShowFilterCheckTests {
 
 	/**
-	 * The statements that use {@code :now}, SeatService's (M2) and the pay request's lock of its hold
-	 * (M3): the check must find these, so a reader that silently found nothing would fail. It may
-	 * find more.
+	 * The statements that use {@code :now}, SeatService's (M2), the pay request's lock of its hold
+	 * (M3), and the gate's seat counts and the bots' snapshot of free seats (M4): the check must find
+	 * these, so a reader that silently found nothing would fail. It may find more.
 	 */
 	private static final List<String> KNOWN = List.of(
+			"SELECT count(*) FILTER (WHERE status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now)) AS free, count(*) FILTER (WHERE status = 'HELD' AND held_until_ms > :now) AS held, count(*) FILTER (WHERE status = 'SOLD') AS sold FROM seats WHERE show_id = :showId",
+			"SELECT seat_id FROM seats WHERE show_id = :showId AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now)) ORDER BY best_rank",
 			"SELECT seat_id FROM seats WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD' AND held_until_ms > :now FOR NO KEY UPDATE",
 			"UPDATE seats SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL WHERE show_id = :showId AND held_by = :buyerId AND status = 'HELD' AND held_until_ms <= :now RETURNING seat_id",
 			"UPDATE seats SET status = 'HELD', hold_id = :holdId, held_by = :buyerId, held_until_ms = :now + :holdMs, hold_extensions = 0 WHERE show_id = :showId AND seat_id = :seatId AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))",

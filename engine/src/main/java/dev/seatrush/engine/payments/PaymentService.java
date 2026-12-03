@@ -367,6 +367,8 @@ public class PaymentService {
 			if (earlier != null) {
 				payment = findRequired(earlier);
 				created = false;
+				// The key of an earlier request that made the payment: a retry (paymentsRetried, M4).
+				show.countPaymentRetried(payment.id());
 			}
 			else {
 				Opened opened = open(show, buyerId, request.holdId(), request.amountCoins(), staged, claim);
@@ -380,6 +382,10 @@ public class PaymentService {
 					case Opened.Ready ready -> {
 						payment = ready.payment();
 						created = ready.created();
+						if (!created) {
+							// Another key for the hold's payment: a retry as well.
+							show.countPaymentRetried(payment.id());
+						}
 					}
 				}
 			}

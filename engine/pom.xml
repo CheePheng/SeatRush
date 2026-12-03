@@ -158,6 +158,33 @@
 				</configuration>
 			</plugin>
 			<plugin>
+				<!-- The show settings (ARCHITECTURE.md D32) live in shared/, outside the engine, because
+				     the page reads the same file. They are copied into the jar as
+				     shared/show-settings.json, the classpath resource the engine reads. -->
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-resources-plugin</artifactId>
+				<executions>
+					<execution>
+						<id>show-settings</id>
+						<phase>process-resources</phase>
+						<goals>
+							<goal>copy-resources</goal>
+						</goals>
+						<configuration>
+							<outputDirectory>${project.build.outputDirectory}/shared</outputDirectory>
+							<resources>
+								<resource>
+									<directory>${project.basedir}/../shared</directory>
+									<includes>
+										<include>show-settings.json</include>
+									</includes>
+								</resource>
+							</resources>
+						</configuration>
+					</execution>
+				</executions>
+			</plugin>
+			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-dependency-plugin</artifactId>
 				<executions>
@@ -174,8 +201,11 @@
 				<artifactId>maven-surefire-plugin</artifactId>
 				<configuration>
 					<!-- Mockito loaded as an agent, as its documentation asks for on JDK 21 and later,
-					     instead of attaching itself at run time, which newer JDKs will refuse. -->
-					<argLine>-javaagent:${org.mockito:mockito-core:jar}</argLine>
+					     instead of attaching itself at run time, which newer JDKs will refuse. The
+					     virtual-thread scheduler gets the engine's parallelism (EngineApplication sets
+					     it unless the JVM has one; ARCHITECTURE.md Section 8), so the tests' shows, bots
+					     and jobs run on as many carrier threads as the engine's. -->
+					<argLine>-javaagent:${org.mockito:mockito-core:jar} -Djdk.virtualThreadScheduler.parallelism=2</argLine>
 					<systemPropertyVariables>
 						<seatrush.test.db>${seatrush.test.db}</seatrush.test.db>
 						<seatrush.test.pg.dir>${seatrush.test.pg.dir}</seatrush.test.pg.dir>

@@ -4,6 +4,7 @@ import java.time.Clock;
 
 import dev.seatrush.engine.bank.PretendBankSettings;
 import dev.seatrush.engine.payments.PaymentSettings;
+import dev.seatrush.engine.show.ShowSettings;
 
 import org.springframework.aot.hint.RuntimeHints;
 import org.springframework.aot.hint.RuntimeHintsRegistrar;
@@ -13,13 +14,14 @@ import org.springframework.context.annotation.ImportRuntimeHints;
 import org.springframework.resilience.annotation.EnableResilientMethods;
 
 /**
- * The engine's own beans: the wall clock, the payment and bank settings, the retries of the
- * reconciler's bank calls ({@code @Retryable}, ARCHITECTURE.md 6.4), and the native-image hint for
- * Pretend Bank's migrations.
+ * The engine's own beans: the wall clock, the show settings ({@code shared/show-settings.json}, D32)
+ * and the payment and bank settings read from them, the retries of the reconciler's bank calls
+ * ({@code @Retryable}, ARCHITECTURE.md 6.4), and the native-image hints for Pretend Bank's
+ * migrations and the settings file.
  */
 @Configuration(proxyBeanMethods = false)
 @EnableResilientMethods
-@ImportRuntimeHints(EngineConfiguration.BankMigrationHints.class)
+@ImportRuntimeHints(EngineConfiguration.ResourceHints.class)
 class EngineConfiguration {
 
 	/**
@@ -31,25 +33,33 @@ class EngineConfiguration {
 		return Clock.systemUTC();
 	}
 
+	/** The settings the engine ships with, from {@code shared/show-settings.json}. */
 	@Bean
-	PaymentSettings paymentSettings() {
-		return PaymentSettings.STANDARD;
+	ShowSettings showSettings() {
+		return ShowSettings.standard();
 	}
 
 	@Bean
-	PretendBankSettings pretendBankSettings() {
-		return PretendBankSettings.STANDARD;
+	PaymentSettings paymentSettings(ShowSettings showSettings) {
+		return PaymentSettings.from(showSettings);
+	}
+
+	@Bean
+	PretendBankSettings pretendBankSettings(ShowSettings showSettings) {
+		return PretendBankSettings.from(showSettings);
 	}
 
 	/**
-	 * Spring Boot's Flyway support registers {@code db/migration/**} for a native image; Pretend
-	 * Bank's migrations live in {@code db/bank} (Section 7).
+	 * Resources a native image must include. Spring Boot's Flyway support registers
+	 * {@code db/migration/**}; Pretend Bank's migrations live in {@code db/bank} (Section 7), and the
+	 * show settings are read from the classpath ({@link ShowSettings#RESOURCE}).
 	 */
-	static class BankMigrationHints implements RuntimeHintsRegistrar {
+	static class ResourceHints implements RuntimeHintsRegistrar {
 
 		@Override
 		public void registerHints(RuntimeHints hints, ClassLoader classLoader) {
 			hints.resources().registerPattern("db/bank/**");
+			hints.resources().registerPattern(ShowSettings.RESOURCE);
 		}
 
 	}

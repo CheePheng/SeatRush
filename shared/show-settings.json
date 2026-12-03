@@ -1,0 +1,61 @@
+{
+  "settingsVersion": 1,
+  "hall": {
+    "rows": 18,
+    "seatsPerRow": 24
+  },
+  "priceCoins": 48,
+  "queue": {
+    "doorsOpenAtMs": 3000,
+    "gateRatePerSec": 12,
+    "choosingCap": 40,
+    "estimateWindowMs": 10000,
+    "estimateMinHistoryMs": 2000,
+    "fastForwardSpeed": 8
+  },
+  "timers": {
+    "turnMs": 120000,
+    "holdMs": 120000,
+    "extensions": 10,
+    "warningMs": 30000,
+    "awayLimitMs": 180000,
+    "sweepEveryMs": 1000
+  },
+  "bots": {
+    "count": 3000,
+    "waitingAtDoors": 360,
+    "arrivalsOverMs": 60000,
+    "thinkMinMs": 1000,
+    "thinkMaxMs": 4000,
+    "maxAttempts": 3,
+    "stagedPaymentsPer100": 8,
+    "retryMinMs": 1000,
+    "retryMaxMs": 3000,
+    "snapshotEveryMs": 1000,
+    "stopAfterWallMs": 180000
+  },
+  "payments": {
+    "connectTimeoutMs": 1000,
+    "readTimeoutMs": 4000,
+    "recheckAfterMs": 20000,
+    "leaseForMs": 30000,
+    "voidAfterMs": 30000,
+    "reconcileEveryMs": 2000,
+    "leaseBatch": 20,
+    "claimForMs": 15000
+  },
+  "bank": {
+    "lateAnswerMs": 6000,
+    "firstCallbackMs": 2000,
+    "firstCallbackAfterLateMs": 10000,
+    "secondCallbackMinMs": 1000,
+    "secondCallbackMaxMs": 3000,
+    "redeliverAfterMs": 1000,
+    "deliverEveryMs": 250
+  },
+  "limits": {
+    "showsAtOnce": 2,
+    "quietAfterWallMs": 60000,
+    "showCeilingWallMs": 1800000
+  }
+}

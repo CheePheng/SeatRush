@@ -4,6 +4,8 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.stream.IntStream;
 
+import dev.seatrush.engine.show.ShowSettings;
+
 /**
  * The seats of a show: rows of equal length, row A at the front. Seat ids run from 1, row by row:
  * row A seat 1 is 1, row B seat 1 is {@code seatsPerRow + 1} (ARCHITECTURE.md Section 5).
@@ -17,8 +19,11 @@ import java.util.stream.IntStream;
  */
 public record Hall(int rows, int seatsPerRow) {
 
-	/** Ninefold Hall: 18 rows (A to R) of 24, 432 seats (Section 15). */
-	public static final Hall STANDARD = new Hall(18, 24);
+	/**
+	 * Ninefold Hall: 18 rows (A to R) of 24, 432 seats (Section 15), from
+	 * {@code shared/show-settings.json} since M4.
+	 */
+	public static final Hall STANDARD = from(ShowSettings.standard());
 
 	private static final String[] BLOCK_DEPTHS = { "Front", "Middle", "Back" };
 
@@ -31,6 +36,11 @@ public record Hall(int rows, int seatsPerRow) {
 		if (seatsPerRow < 1) {
 			throw new IllegalArgumentException("A row has at least one seat, not " + seatsPerRow);
 		}
+	}
+
+	/** The hall of these show settings. */
+	public static Hall from(ShowSettings settings) {
+		return new Hall(settings.hall().rows(), settings.hall().seatsPerRow());
 	}
 
 	public int seatCount() {

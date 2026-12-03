@@ -2,6 +2,7 @@ package dev.seatrush.engine.show;
 
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * A show's own clock (ARCHITECTURE.md 6.1, D10): show time, in milliseconds since the show was
@@ -112,6 +113,47 @@ public final class ShowClock {
 		finally {
 			this.lock.unlock();
 		}
+	}
+
+	/**
+	 * Waits until show time reaches {@code showTimeMs}, or until {@code stop} says so: the show's
+	 * threads (its conductor and its bots) wait this way, so that ending a show never interrupts a
+	 * thread, which on a virtual thread would close a socket it blocks on. Whoever makes
+	 * {@code stop} true calls {@link #wakeAll()}, and the waiting threads look at it again at once.
+	 * {@code stop} runs under the clock's own lock, so it must take no lock itself: it reads a
+	 * volatile flag.
+	 * @return true once show time has reached {@code showTimeMs}, false if {@code stop} said so first
+	 * @throws InterruptedException if the thread is interrupted while it waits
+	 */
+	public boolean awaitShowTime(long showTimeMs, BooleanSupplier stop) throws InterruptedException {
+		long target = Math.multiplyExact(showTimeMs, NANOS_PER_MS);
+		this.lock.lockInterruptibly();
+		try {
+			while (true) {
+				if (stop.getAsBoolean()) {
+					return false;
+				}
+				long left = target - showNanosAt(this.wall.nanos());
+				if (left <= 0) {
+					return true;
+				}
+				long wallNanos = Math.ceilDiv(left, this.speed);
+				this.changed.awaitNanos(Math.max(1, this.wall.realWaitNanos(wallNanos)));
+			}
+		}
+		finally {
+			this.lock.unlock();
+		}
+	}
+
+	/** Wakes every thread waiting on this clock, so each one looks at its time, and its stop, again. */
+	public void wakeAll() {
+		wakeWaiters();
+	}
+
+	/** The wall clock this show clock runs on. */
+	public WallClock wall() {
+		return this.wall;
 	}
 
 	private long showNanosAt(long wallNanos) {

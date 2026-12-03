@@ -1,6 +1,8 @@
 package dev.seatrush.engine.seats;
 
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -39,6 +41,9 @@ public final class ShowSeats {
 	private final LongAdder triedTakenSeats = new LongAdder();
 
 	private final LongAdder secondTicketsRefused = new LongAdder();
+
+	/** Payments a request retried: the same key again, or another key for the hold's payment (M4). */
+	private final Set<UUID> retriedPayments = ConcurrentHashMap.newKeySet();
 
 	ShowSeats(UUID showId, Hall hall, ShowClock clock, SeatSettings settings) {
 		this.showId = showId;
@@ -82,6 +87,20 @@ public final class ShowSeats {
 	/** Tickets the database refused because the seat already had one: layer 2 at work (6.5). */
 	public long secondTicketsRefused() {
 		return this.secondTicketsRefused.sum();
+	}
+
+	/**
+	 * Payments that a pay request retried, each counted once ({@code paymentsRetried}, ARCHITECTURE.md
+	 * 6.6): a request with the key of an earlier one, or with another key for a hold whose payment
+	 * exists. A replay of a stored answer is not a retry.
+	 */
+	public long paymentsRetried() {
+		return this.retriedPayments.size();
+	}
+
+	/** Counts a retry of the payment, once per payment. */
+	public void countPaymentRetried(UUID paymentId) {
+		this.retriedPayments.add(paymentId);
 	}
 
 	void countRace() {
