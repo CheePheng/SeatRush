@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion>
+
+	<!-- Aggregator only: it lists the Java modules so one .\mvnw.cmd at the root builds them all.
+	     It is not their parent; the engine inherits from Spring Boot's starter parent. -->
+	<groupId>dev.seatrush</groupId>
+	<artifactId>seat-rush</artifactId>
+	<version>0.0.1-SNAPSHOT</version>
+	<packaging>pom</packaging>
+	<name>Seat Rush</name>
+	<description>Builds every Java module of Seat Rush.</description>
+
+	<modules>
+		<module>engine</module>
+	</modules>
+
+	<build>
+		<plugins>
+			<!-- A goal given by prefix from the root runs on every project of the reactor, this
+			     aggregator included. Without this declaration, `.\mvnw.cmd spring-boot:test-run`
+			     runs the dev engine in engine/, then fails here with "No plugin found for prefix
+			     'spring-boot'" (seen 2026-12-03). Declared with the engine's version and skipped,
+			     the goal runs in engine/ only. Other prefixed goals run from the root, such as
+			     native:compile, need the same treatment or -pl engine. -->
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+				<version>4.2.0</version>
+				<configuration>
+					<skip>true</skip>
+				</configuration>
+			</plugin>
+		</plugins>
+	</build>
+</project>

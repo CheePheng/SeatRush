@@ -1,0 +1,1848 @@
+# Architecture
+
+Seat Rush, designed 2026-12-03 from three research reports (Cloudflare Containers, the Java stack,
+the game) and revised the same day after a design review. Sources are listed in Section 16. This
+file says what is built, where it runs and why. `TASKS.md` says what is done and what is next.
+
+Sections 1 to 14 are for every session. Section 15 and Appendix A (the game screens and the copy
+deck) are only needed for work on the game. The Review notes at the end record where this design
+departs from its review, and why.
+
+Words used here:
+
+- **Show**: one visitor's game. One sale of 432 seats, with its own bots, queue and clock.
+- **Buyer**: anyone in a show's queue. One is the visitor; the rest are bots.
+- **Visitor**: the person playing. For limits only, a visitor is a daily-salted hash of their IP
+  address (an IPv6 address by its /64).
+- **Engine**: the Spring Boot app in the container.
+- **Gate**: the part of the engine that lets buyers out of the queue to pick a seat.
+- **Show time**: the show's own clock. It normally runs at wall-clock speed, and 8 times faster
+  while the visitor fast-forwards. Every show has its own.
+- **Settle**: finish a payment once the bank's outcome is known: sell the seat, or refund (6.4).
+
+## 1. Summary
+
+- The browser shows the game and decides nothing.
+- A Cloudflare Worker serves the page, sets the headers, refuses bad and excess requests itself,
+  and forwards the rest of `/api/v1/*` to one Durable Object.
+- That Durable Object (`EngineHost`) wakes, watches and stops one Cloudflare Container, and passes
+  requests to it. It keeps the daily awake-time budget and the per-visitor limits, and stops the
+  container once the engine reports that no show has run for 5 minutes.
+- The container runs the engine (Java 25 and Spring Boot 4.2, compiled ahead of time as a GraalVM
+  native image) and PostgreSQL 18 side by side. Each wake starts with an empty database.
+- The queue lives in the engine's memory. Seats, holds, payments and tickets live in PostgreSQL,
+  where conditional updates and unique constraints enforce the guarantees. Every path that can
+  finish a payment goes through one function, `settle()`, which locks the payment first.
+- Pretend Bank is a fake bank inside the same engine, on its own loopback-only port, with its own
+  schema and connection pool. The engine calls it over HTTP with a real timeout.
+- Bots are virtual threads inside the engine that call the same booking code as the visitor.
+- Images are built and deployed by GitHub Actions, never on this Windows machine.
+
+## 2. Decision log
+
+Each decision has its reason. Later sessions change a decision only by editing this table and
+saying why.
+
+| # | Decision | Reason |
+|---|---|---|
+| D1 | Java 25 LTS (Temurin 25.0.5.1+2), Spring Boot 4.2.0, Maven 3.10.2 via the Maven Wrapper (script-only). | 25 is the current LTS. JDK 27 is not LTS and has no GraalVM build. Boot 4.0's free support ends 31 Dec 2026. Maven 4 is still a release candidate, and `pom.xml` gives the `-Pnative` profiles for free. |
+| D2 | One container at most: every `/api/v1` request goes to the Durable Object named by one constant, `"engine"`, through one function that also gives the location hint (D35). A unit test asserts the name never comes from request input. | Under the `durable_object` policy there is no `max_instances` and no spend limit for Containers. A fixed name is the only cap on how many containers run. One engine also means one source of truth. |
+| D3 | `scheduling_policy: "durable_object"`, a plain `DurableObject` using `ctx.container`. No `@cloudflare/containers`. | The `default` policy and the `Container` class are deprecated (the class is maintained only to 31 Dec 2026). The policy cannot be changed later without a replacement app. |
+| D4 | Instance `basic` (1/4 vCPU, 1 GiB, 4 GB disk) to start. Fallback: `standard-1` (1/2 vCPU, 4 GiB, 8 GB), or a custom size if `start()` accepts a cheaper one, chosen from measurements in M8b and M9. Each size has its own daily budget (Section 10). | The smallest preset expected to fit a native engine plus PostgreSQL (to be measured). Past the included amounts, an awake hour costs about $0.010 with the CPU mostly idle and $0.028 at full CPU. |
+| D5 | Deploy a GraalVM native image (Community edition: Serial GC, no JIT). Keep the JVM build for development and tests, and measure both images in CI under a 1/4-CPU, 1 GiB limit before the first deploy (M8b). A weekly `nativeTest` job from M7 catches native-only failures early. If native blocks progress, ship the JVM build with an AOT cache and record why. The page says which one runs. | On 2 vCPU, the best JVM start was 1.4 to 2.0 s and native was 0.13 s; JVM start slows sharply with less CPU. Native also needs about half the memory. Its costs (Serial GC, no JIT, slow builds) are stated, not hidden. |
+| D6 | PostgreSQL 18 runs inside the same container, with `synchronous_commit=off`, and is thrown away when the container sleeps. The page says so. | No network hop, no secret, no outside free tier. PostgreSQL transactions, locks and constraints are what the guarantees should rest on, and what a reviewer expects to see. The disk is wiped on sleep anyway, so waiting for each commit to reach it would spend scarce CPU on nothing: the guarantees rest on isolation and constraints, not on surviving a crash. |
+| D7 | Hybrid engine: the queue and gate in memory; seats, holds, payments and tickets in PostgreSQL. | Bot numbers then never drive database load, and every guarantee that matters rests on database rules that tests can attack. |
+| D8 | Every guarantee in SQL uses explicit `JdbcClient` statements with Flyway migrations. No JPA. | Each guarantee is one visible statement that a reviewer can read. |
+| D9 | A seat hold is one conditional `UPDATE` (free, or hold run out). A sale is one conditional `UPDATE` plus a ticket insert under `UNIQUE(show_id, seat_id)`, inside `settle()` (D36). | Under Read Committed, PostgreSQL re-checks the `WHERE` on the newest row, so two buyers cannot both win. The constraint is the last line of defence. |
+| D10 | The show clock is passed into SQL as `:now` (milliseconds of that show's time). The SQL never calls `now()`. Every statement that uses `:now` also filters on `show_id = :showId`, and a test checks each one. | Fast-forward and tests both need a clock the engine controls. Two shows run at once with different clocks, so a statement without the show filter would act on the other show's rows at the wrong time. |
+| D11 | Wording: "charged at most once, recorded exactly once". The page says "You're charged once". | Exactly-once delivery over a network is impossible. The single charge comes from idempotency keys. |
+| D12 | `Idempotency-Key` header (IETF draft -09) required on every `POST` under `/api/v1/shows`, scoped to the buyer, stored with a request hash and the final response. A non-final answer (`202`, `5xx`) leaves the key free for a retry. | One rule for every action makes double taps and retries safe everywhere, not just at payment. |
+| D13 | Pretend Bank runs in the engine on a second HTTP connector bound to `127.0.0.1:8090`, with its own schema and its own pool of 3 connections. The engine calls it with `RestClient` and a 4 s read timeout, never inside a database transaction. Its key is the engine's payment id, never the client's key. | The timeout path is then a real socket timeout. The operating system, not a check of the caller's address, keeps the bank out of reach from outside. With its own pool, engine work cannot starve the bank's handlers into real timeouts. The bank never trusts client input. |
+| D14 | Polling, not a stream: the game asks `GET /state?since=` at the interval the server returns (`nextPollMs`, 1,000 ms while playing). Changes carry show-time stamps. Seat states apply as soon as an answer arrives; only movement is replayed about one second behind. | Short requests let the Durable Object go idle, make "the page went quiet" easy to detect and avoid unknowns about streaming through the container proxy. Once a second halves the requests of half-second polling and keeps the visitor's map about as fresh as the bots' snapshot (6.5). The server can slow clients down. |
+| D15 | One show per visitor at a time (432 seats, 3,000 bots): a new show from the same visitor ends their previous one. At most 2 shows at once to start. M8b measures how many fit under a 1/4-CPU limit in CI, and M14 confirms it on the live instance. | Each visitor gets a full sale. A reload or a second tab can't lock the visitor out with their own orphaned show, and one client can't take both slots. The cap protects a 1/4-vCPU instance until a measurement says more fit. |
+| D16 | Bots are one virtual thread each, calling the booking services in-process. Their waits go through the show clock. | The bot code reads like a buyer's script, and 3,000 parked virtual threads are cheap. |
+| D17 | Waiting room shuffled at doors open with the show's seed; first come, first served after that. The gate admits at most 12 buyers a second (show time), at most 40 choosing at once, and only while free seats (free, or held with the hold run out) outnumber buyers choosing. | The shuffle removes the reward for arriving first. The seat-aware gate means nobody is let in to an empty hall. |
+| D18 | Wait estimate = people ahead / admissions per second over the last 10 s of show time. Until 2 s of history exist, the gate's set rate is used, and the page says so. When the rate is 0 there is no estimate, and the page says it can't estimate. Each buyer's first estimate and real wait are stored and published, with waits that overlapped a fast-forward reported apart. | It is the honest, checkable estimate. Publishing the error keeps it honest; reporting fast-forwarded waits apart keeps one skip from blurring the rest. |
+| D19 | Holds and turns last 2:00 of show time, extendable by 2:00 up to 10 times, with a warning at 0:30. While the visitor's page is hidden, their own turn and hold pause, for up to 3 minutes in all per show. | WCAG 2.2.1 Timing Adjustable, through its Extend option: a warning more than 20 s ahead, one simple action to extend, at least 10 extensions. The pause means answering a message doesn't cost the seat. Bots get the same lengths. |
+| D20 | A payment whose hold was lost is refunded: at once by the request that finds out, otherwise by the reconciler. Holds are never extended automatically. | One simple rule for late money. Holds stay a fixed, visible promise. |
+| D21 | A show's bots stop at sell-out or 3:00 of wall time after doors open. A show ends when the visitor has finished, when the same visitor starts another show, 60 s after the visitor's last poll (or, if the page said it was hidden, once the visitor's 3 minutes of pause per show run out), or 30 min after it was created, whichever comes first. | It bounds the container's work per show while letting a visitor with extensions, or an interruption, finish. |
+| D22 | The game asks for an early wake (`POST /api/v1/wake`) only when the portfolio frames it (1 s after the first screen is visible) or on the visitor's first tap or key press; Join always wakes. A wake that starts no show is stopped 2 minutes after it is ready, and after 20 such wakes in a UTC day only Join wakes. Static pages, `GET` requests and status checks never wake the engine. | Visitors arriving from the portfolio read the first screen for a few seconds, which hides most of the cold start. Crawlers and link previews rarely tap or arrive framed by the portfolio, and the cap bounds what stray wakes can cost: about 45 minutes of the day's budget at most. |
+| D23 | The engine decides idleness. The Durable Object's alarm reads the engine's report on the management port and stops the container 5 min after the last show ended (2 min after a wake that started no show). Requests for `/status` and `/engine/stats` never keep it awake. Whatever the report says, the container is also stopped after 10 min with no request for a show. `setInactivityTimeout(5 min)` stays on as the last layer. | Only the engine knows whether a show is running. An open engineer view, or a client polling an ended show, must not keep the container awake, and the platform timeout restarts with every request the Durable Object handles. The 10-minute rule catches an engine that wrongly reports a show. |
+| D24 | Daily awake budget of about 3 h per UTC day, kept as awake intervals in the Durable Object's SQLite and checked on every request and every alarm. From 2 h 50 min, no new wakes or shows; at 3 h the container is stopped, whatever is running. | It caps the worst month at about $1.90 beyond the plan on `basic`, with the CPU at full quota (Section 10), while allowing far more play than expected. Working it out from stored intervals keeps it in force if the alarm stops. |
+| D25 | Visitor limits keyed by a hash of the IP (IPv6 by its /64) with a daily salt that the Durable Object generates and the Worker caches for the day: 10 shows an hour and 30 minutes of shows a day per visitor; Rate Limiting binding for bursts. No cookies. | Third-party cookies are blocked in iframes (Safari). The daily salt means raw IPs are never stored and hashes cannot be linked across days. An IPv6 client controls a whole /64. The daily allowance stops one client keeping a slot, or the budget, busy all day. |
+| D26 | The API is same-origin only: no CORS headers, `POST`s must carry the Worker's own `Origin`. | Only the game should drive shows. |
+| D27 | Security headers come from `game/public/_headers` (Workers static assets). `frame-ancestors 'self' https://portfolio.doctorwilddoctorwild.workers.dev`. | Static responses stay free of Worker invocations, and the same pattern already serves another demo inside the portfolio's frame. |
+| D28 | Deploy from GitHub Actions: `cloudflare/wrangler-action@v4`, in a `production` environment the owner must approve. No Workers Builds, no deploys from this machine. | The runner has Docker 28 and Java 25; this machine has neither Docker nor WSL. Workers Builds has an open Docker bug and no Java. The approval enforces the project rule. |
+| D29 | Tests: JUnit 6 against real PostgreSQL 18, through zonky embedded-postgres here and Testcontainers in CI. Property tests are seeded randomized JUnit tests that log the seed. No jqwik. | Real PostgreSQL locking is what the guarantees rest on. jqwik targets JUnit Platform 1.x and its author discourages use with AI agents. |
+| D30 | Error bodies are RFC 9457 problem details (`application/problem+json`) with a stable `code`. | Spring 7 supports it out of the box, and clients switch on `code`, not on prose. |
+| D31 | The game is Vite + TypeScript + Preact, self-hosted fonts, no third-party requests. | A few small screens; a tiny bundle loads fast on a phone in an iframe; JSX is familiar from the portfolio. |
+| D32 | Show settings (seats, bots, price, timings, caps) live in one file, `shared/show-settings.json`, read by the engine and the page. | The first screen's numbers stay true while the server sleeps. |
+| D33 | Load test results are written by the workflow that ran them and committed by that workflow, with the run URL. The README table and the page are generated from that JSON. | No person touches a number between the run and the page. |
+| D34 | No load test against the live deployment unless the owner approves it. | That use is billed. |
+| D35 | The Durable Object is created with a location hint, `get(idFromName("engine"), { locationHint })`: `apac` unless the owner picks another region in M9. It is the same function as D2, and nothing calls the object before the first deploy. | An object stays where it was first created, near its first caller, and only the first `get()` honours a hint. Without one, the first caller would be the US runner of the first deploy, and visitors elsewhere would cross an ocean twice on every request. |
+| D36 | All four paths that can finish a payment (the bank's answer, the visitor's retry, the bank's callback, the reconciler) call one `settle()`, which locks the payment row first and changes nothing if the payment is already settled. Bank voids are tombstones. | Without one gate, a slower path can take the refund branch for a payment a faster path already turned into a ticket, or a charge can land after a void. |
+| D37 | Three ports in the container: `8080` serves only `/api/v1/**`; `8081` is the management port (health, and the engine report the Durable Object reads); Pretend Bank and its callback route are on `127.0.0.1:8090`. | Cloudflare does not document which address the container sees for Durable Object traffic, so nothing may depend on it. A loopback bind is enforced by the operating system, and each port serves only its own routes. |
+| D38 | Workers invocation logs are off. The Worker forwards an allowlist of headers, never IP or location data. | Invocation logs record request headers, including the visitor's IP, and keep them for 7 days. The page promises that IPs are used only as a salted hash. |
+
+## 3. Components and what runs where
+
+| Component | Runs on | Does | Never does |
+|---|---|---|---|
+| Game (`game/`) | The visitor's browser | Draws screens and animation from what the server says. Generates idempotency keys. Polls while visible, and tells the server when it is hidden or closed. | Decide who gets a seat, compute a published number, store anything, set cookies. |
+| Worker (`worker/src/index.ts`) | Cloudflare Workers | Serves the static game (with `_headers`). Checks method, path, size and `Origin` on `/api/v1/*` and answers every refusal itself. Hashes the IP (IPv6 by its /64) with the day's salt, fetched once per isolate from the Durable Object. Applies rate limits. Forwards allowlisted headers only. | Wake the engine for a `GET`, hold game state, log or forward IPs. |
+| Durable Object `EngineHost` (`worker/src/engine-host.ts`) | Cloudflare Durable Objects, one instance, placed by a location hint | Starts, probes, proxies to and stops the container, deciding when from the engine's report. Keeps in its SQLite: awake intervals and the daily budget, wake times, show-less wakes, the daily salt, per-visitor show counts and show time. Answers `GET /api/v1/status` and `GET /api/v1/engine/stats` itself. | Run game logic. |
+| Engine (`engine/`) | Cloudflare Container, image `engine` | Shows, queue, gate, show clocks, bots, holds, payments, reconciler, end-of-show check, stats. Java 25, Spring Boot 4.2, native image. API on port 8080, management on 8081. | Reach the internet (`enableInternet: false`). |
+| PostgreSQL 18 | Same container, `127.0.0.1:5432` | Seats, holds, payments, tickets, refunds, idempotency records, bank ledger, wait log, show results. | Survive a sleep. Each wake starts empty. |
+| Pretend Bank | Inside the engine, `127.0.0.1:8090`, own schema and pool | Takes charges by key, answers late when told to, sends callbacks, answers status queries, refunds, voids. | Accept a connection from outside the container. |
+| Load generator (`loadtest/`) | GitHub Actions runner | Plays many HTTP buyers against the engine image on the same runner, with the engine held to the live size. Writes JSON. | Run against the live site without the owner's approval. |
+| CI and deploy (`.github/workflows/`) | GitHub Actions | Tests, builds the image, measures start-up, deploys after approval. | Deploy without the owner's approval. |
+
+### How the page says so
+
+- The "For engineers" view has a "What runs where" list with the rows above in plain words, the
+  Durable Object included (copy in Appendix A).
+- The engineer view's opening says every decision is made by the Java server and every number
+  about your show comes from it. Settings (432 seats, 3,000 bots) come from the settings file; the
+  wake time comes from the Durable Object; the load test from a committed JSON file. Each number
+  in that view is labelled with where it came from.
+- The page names the database, says it is thrown away when the server sleeps, and says it does not
+  wait for writes to reach the disk.
+- It says that Pretend Bank is a fake bank inside the same server, reached over HTTP.
+- It says the bots skip the internet path that the visitor's clicks take.
+- It says the first payment's timeout is staged, and says so when a timeout was not.
+- It says the server is Java compiled ahead of time with GraalVM (or the JVM, if D5 falls back).
+- It never claims a location. The Durable Object and the container may run in different places.
+
+## 4. Request flow
+
+### Page load
+
+1. Browser `GET /`. The Worker's static assets answer with `index.html`, the bundle and the
+   fonts. `_headers` adds the CSP and the other headers. No Worker code runs, nothing wakes.
+2. The game draws the first screen from `shared/show-settings.json` (bundled). It is complete
+   with the engine asleep.
+3. The game calls `GET /api/v1/status` once. The Durable Object answers from its own state: the
+   engine asleep, waking, ready or restarting; whether the box office is open; the typical wake
+   time and the budget. No wake.
+4. The game asks for an early wake (`POST /api/v1/wake`, D22) when the portfolio frames it
+   (`document.referrer` or `location.ancestorOrigins` names the portfolio origin) and the first
+   screen has been visible for 1 s, or on the visitor's first tap or key press. It skips this when
+   `navigator.webdriver` is true. Join always wakes.
+
+### Wake
+
+1. The Worker checks `Origin`, the rate limits and the body size, answering any refusal itself,
+   then forwards to the stub that `engineStub(env)` makes:
+   `env.ENGINE.get(env.ENGINE.idFromName("engine"), { locationHint: "apac" })` (D2, D35).
+2. The Durable Object re-arms its alarm if the container is running and `getAlarm()` returns
+   null, and works out today's awake time from its stored intervals (D24). From 2 h 50 min it
+   answers `503 closed_for_today`. For `POST /wake` it also counts today's show-less wakes; after
+   20 it answers `200 { engine: "asleep", prewake: false }` and does not wake (D22).
+3. If `ctx.container.running` is false, it calls `ctx.container.start({ image:
+   ctx.container.images.engine, instance: "basic", enableInternet: false, env })`, opens an awake
+   interval in SQLite, calls `ctx.container.setInactivityTimeout(300_000)`, starts
+   `ctx.container.monitor()` and sets an alarm. It answers `202 { engine: "waking" }` at once.
+4. Readiness is probed on the management port,
+   `ctx.container.getTcpPort(8081).fetch("http://engine/actuator/health/readiness")` (D37), on
+   every status request while waking and by an alarm every 2 s. `start()` returns before the app
+   is ready, so `running` alone is not trusted. A wake that is not ready after 90 s is stopped and
+   logged as failed.
+5. The first `200` marks the engine ready and stores the wake duration (start call to first
+   ready answer).
+6. In the container, `tini` runs `entrypoint.sh`, which starts PostgreSQL as the `postgres` user
+   (`pg_ctl -w`, data directory made at image build), then the engine. Flyway migrates the empty
+   schema at start-up. Readiness turns UP on `ApplicationReadyEvent`.
+
+### A show
+
+1. The visitor taps Join. `POST /api/v1/shows` with a fresh `Idempotency-Key`.
+2. Worker: checks, rate limit (show creation has its own, tighter limit), sets `X-Visitor` (the
+   salted hash) and builds the forwarded request from the header allowlist (Section 11). Forwards
+   to the Durable Object.
+3. Durable Object: checks the budget, the visitor's shows this hour and show time today, and
+   whether it is draining (Section 9). If the engine is not ready, it starts the wake and answers
+   `503 engine_waking` with `Retry-After`. The game then shows the waking screen, polls `/status`
+   each second and re-sends the same request (same key) when ready.
+4. When ready, the Durable Object adds `X-Engine-Api: 1`, notes the time (the 10-minute rule of
+   D23 counts only show requests) and proxies with `getTcpPort(8080).fetch(request)`. It counts
+   the show against the visitor only when the engine answers `201` without
+   `Idempotency-Replayed`, reading the show id from the answer.
+5. Engine: ends the visitor's running show, if there is one (`replaced`, D15), checks the show
+   cap, creates the show (seats rows, bots, seed), and answers with the show id, a buyer token and
+   the first state.
+6. The game polls `GET /api/v1/shows/{id}/state?since={cursor}` with `Authorization: Bearer
+   {buyerToken}` at the interval each answer gives (`nextPollMs`). When the page is hidden it
+   sends `POST /away` (with `keepalive`) and stops polling; the first poll after it is visible
+   again resumes the visitor's timers. On `pagehide` it sends `POST /leave` with `keepalive`.
+7. Actions (skip, hold, extend, release, pay) are `POST`s with an `Idempotency-Key`. A retry of the
+   same action reuses its key.
+8. The game stops polling on `404`, on `410`, and once the state carries `result`.
+
+### Payment with the staged timeout
+
+1. Pay: `POST /payments` with key K. The engine claims the idempotency record, inserts a
+   `PENDING` payment and commits. Then, outside any transaction, it calls Pretend Bank
+   `POST /bank/charges` (key = payment id) with a 4 s read timeout. For the visitor's first
+   attempt in a show it adds the staging header `X-Pretend-Bank-Scenario: answer-late`.
+2. Pretend Bank commits the charge, then waits 6 s before answering. Its callbacks for that charge
+   are due 10 s after the late answer (16 s after the charge). The engine's read times out at
+   4 s. The engine moves the payment `PENDING -> UNKNOWN`, marks K retryable, and answers
+   `202 { status: "unknown", reason: "bank_timeout", staged: true }`. The seat stays held.
+3. Try again: the same request with K. The engine finds the payment `UNKNOWN`, asks the bank again
+   with the same bank key, and the bank returns the existing charge with `replayed: true`.
+   `settle(payment, charge, "retry")` sells the seat and issues the ticket in one transaction. The
+   answer is `201` with the ticket, `chargeCount: 1`, `recoveredFromTimeout: true` and
+   `settledBy: "retry"`.
+4. The callback arrives about 10 s later. `settle()` finds the payment `CAPTURED` and changes
+   nothing; its second copy is dropped by the event table. So duplicate delivery happens in every
+   show the visitor pays in.
+5. Other orders end the same way, each with its own words on the page (Appendix A). A visitor who
+   waits more than about 12 s before trying again finds the payment already settled by the
+   callback (`settledBy: "callback"`), and Try again returns that ticket. A visitor who never
+   retries sees the ticket arrive in the state. If the hold was lost by then, the charge is
+   refunded. 6.4 lists every order and its test.
+
+## 5. API contract (v1)
+
+All under `/api/v1`, JSON in and out, same-origin only. Times are integers: `...AtMs` and `...Ms`
+are in show time, except `...WallMs` (wall-clock durations) and `serverTimeMs` (Unix ms). Seat ids
+are 1 to 432 (row A seat 1 is 1).
+
+### Endpoints
+
+| Method and path | Answered by | Auth | Wakes engine | Success |
+|---|---|---|---|---|
+| `GET /status` | Durable Object | none | no | `200` engine state, box office, typical wake, budget |
+| `POST /wake` | Durable Object | none | yes, unless today's show-less wakes are used | `202` waking, `200` ready, or `200 { prewake: false }` |
+| `POST /shows` | engine | none | yes (answers `503 engine_waking`) | `201` show, buyer token, first state |
+| `GET /shows/{showId}/state?since={cursor}` | engine | buyer | no | `200` state since cursor |
+| `POST /shows/{showId}/skip` | engine | buyer | no | `200 { speed: 8 }` |
+| `POST /shows/{showId}/turn/extend` | engine | buyer | no | `200 { turnEndsAtMs, extensionsLeft }` |
+| `POST /shows/{showId}/holds` `{ seatId, fallback? }` | engine | buyer | no | `201 { holdId, seatId, heldUntilMs, extensionsLeft, fellBack }` |
+| `POST /shows/{showId}/holds/{holdId}/extend` | engine | buyer | no | `200 { heldUntilMs, extensionsLeft }` |
+| `POST /shows/{showId}/holds/{holdId}/release` | engine | buyer | no | `200` |
+| `POST /shows/{showId}/payments` `{ holdId, amountCoins }` | engine | buyer | no | `201` captured with ticket, or `202` unknown |
+| `GET /shows/{showId}/payments/{paymentId}` | engine | buyer | no | `200` payment status |
+| `POST /shows/{showId}/away` | engine | buyer | no | `200 { pauseLeftWallMs }` (pauses the visitor's turn and hold) |
+| `POST /shows/{showId}/leave` | engine | buyer | no | `200` (ends the show early) |
+| `GET /engine/stats` | Durable Object, from its copy of the engine report | none | no (`503 engine_asleep`) | `200` stats since the server woke, with `ageMs` |
+
+While the engine is asleep, show routes get `404 show_not_found` from the Durable Object without
+waking it, or `503 closed_for_today` after a budget stop.
+
+"Buyer" auth is `Authorization: Bearer {buyerToken}`. The token is `{buyerId}.{mac}`, where `mac`
+is the HMAC-SHA256 of the buyer id under a key the engine generates at each start and keeps only
+in memory. The engine stores no token and no hash of one: it recomputes the mac to check a token,
+and to rebuild the token when it replays a stored `POST /shows` answer (stored without it). Routes
+outside this table get `404` from the Worker and never reach the engine, and on port 8080 the
+engine itself serves nothing but `/api/v1/**` (D37).
+
+`fallback: "next_best"` is sent only by the suggested-seat button (6.3).
+
+Load-test routes, only with the `loadtest` profile (Section 12): `POST /test/crowds` creates a
+crowd show (N seats, no bots, slow polling) and `POST /test/crowds/{showId}/buyers` adds an HTTP
+buyer and returns its token. The deployed engine starts without that profile, the Worker never
+routes `/test`, and a contract test checks both routes answer `404` without it.
+
+### Main payloads
+
+`POST /shows` answers:
+
+```json
+{ "showId": "uuid", "buyerId": "uuid", "buyerToken": "buyerId.mac", "seed": 81273,
+  "settingsVersion": 1, "state": { "...": "same shape as GET /state" } }
+```
+
+`GET /state` answers (arrays are `[showTimeMs, ...]` to keep polls small):
+
+```json
+{ "cursor": 1842, "serverTimeMs": 1764750000000, "showTimeMs": 23500, "speed": 1,
+  "phase": "doors | queue | turn | held | paying | done | ended", "nextPollMs": 1000,
+  "you": { "place": 184, "ahead": 183, "estimateMs": 15000, "estimateBasis": "measured",
+           "firstEstimateMs": 15000, "turnEndsAtMs": null, "turnExtensionsLeft": 10,
+           "paused": false, "hold": null, "payment": null, "ticket": null,
+           "botAttemptsOnYourSeat": 0, "likelySoldOutBeforeYou": false },
+  "queue": { "waiting": 2599, "behind": 2416, "choosing": 31, "gateRatePerSec": 11.6,
+             "admitted": [[23400, 3]] },
+  "seats": { "free": 212, "held": 17, "sold": 203, "changes": [[23410, 57, "held"]] },
+  "counters": { "triedTakenSeats": 4212, "races": 37, "botAttemptsOnHeldSeats": 612,
+                "paymentsRetried": 214, "secondTicketsRefused": 0 },
+  "result": null }
+```
+
+`estimateBasis` is `measured`, `gate_rate` (less than 2 s of history) or `none` (the rate is 0,
+and `estimateMs` is null). Once the visitor has paid, `you.payment` is `{ paymentId, status,
+staged, settledBy, refund }`.
+
+`result`, once the end-of-show check has run:
+
+```json
+{ "endReason": "sold_out | time_cap | visitor_left | replaced | quiet",
+  "seats": 432, "sold": 432, "durationWallMs": 46000, "durationShowMs": 61000,
+  "secondTicketsRefused": 0, "seatLedgerMismatches": 0,
+  "chargedTwice": 0, "chargesWithoutTicketOrRefund": 0, "ticketsWithoutOneCharge": 0,
+  "refunds": 0, "triedTakenSeats": 4212, "races": 37, "paymentsRetried": 214,
+  "outOfOrderAdmissions": 0,
+  "yourWait": { "estimateMs": 15000, "actualMs": 17100, "skipped": false },
+  "estimateError": { "buyers": 2950, "medianAbsMs": 1800, "p90AbsMs": 4000,
+                     "fastForwarded": { "buyers": 51, "medianAbsMs": 6100, "p90AbsMs": 9800 },
+                     "noEstimate": 0 },
+  "checkComplete": true }
+```
+
+`POST /payments` answers `201`:
+
+```json
+{ "paymentId": "uuid", "status": "captured", "chargeCount": 1, "recoveredFromTimeout": true,
+  "settledBy": "retry",
+  "ticket": { "ticketId": "7Q4-F12", "seatId": 132, "row": "F", "number": 12,
+              "block": "Front centre", "boughtAtServerMs": 1764750000000 } }
+```
+
+or `202`: `{ "paymentId": "uuid", "status": "unknown", "reason": "bank_timeout", "staged": true,
+"heldUntilMs": 141000 }`.
+
+- `settledBy` is `answer`, `retry`, `callback` or `reconciler`: which path settled the payment.
+- `staged` is true only when this attempt carried the scenario header. A real timeout says false.
+- `chargeCount` is Pretend Bank's count of this buyer's charges in this show, less refunds, read
+  from the bank after the sale. It is not a constant: a double charge would show here.
+
+### Errors
+
+Every error is RFC 9457 problem details, `Content-Type: application/problem+json`:
+
+```json
+{ "type": "/api/v1/problems/seat_taken", "title": "Seat taken", "status": 409,
+  "detail": "Another buyer holds or bought this seat.", "code": "seat_taken",
+  "nextBest": 134 }
+```
+
+`429` and `503` also send `Retry-After` and `retryAfterSeconds`. The game switches on `code` only.
+
+| Code | Status | When |
+|---|---|---|
+| `invalid_request` | 400 | Bad JSON, wrong types, body over 2 KB, unknown seat |
+| `idempotency_key_missing` | 400 | A `POST` under `/shows` without the header |
+| `unauthorized` | 401 | Missing or wrong buyer token |
+| `forbidden_origin` | 403 | `POST` with a foreign or missing `Origin` (Worker) |
+| `show_not_found` | 404 | Unknown show, or the engine slept since |
+| `not_in_queue`, `not_your_turn` | 409 | Action not allowed in this phase |
+| `seat_taken` | 409 | The hold lost the race (no `fallback` asked, or no free seat left for it); carries `nextBest` |
+| `already_holding` | 409 | The buyer already holds a seat |
+| `sold_out` | 409 | No free seats |
+| `hold_expired` | 409 | Pay or extend after the hold ran out; carries `refund.status` (`refunded` or `will_refund`) if a charge was made |
+| `payment_in_progress` | 409 | Release while a payment is `PENDING` or `UNKNOWN` |
+| `no_extensions_left` | 409 | The 11th extension |
+| `request_in_progress` | 409 | The same key is still being processed; retry after 1 s |
+| `show_ended` | 410 | The show has ended; carries `endReason` |
+| `idempotency_key_reused` | 422 | Same key, different request |
+| `amount_mismatch` | 422 | `amountCoins` differs from the price |
+| `rate_limited` | 429 | Worker rate limit |
+| `visitor_hourly_limit` | 429 | 10 shows in the last hour for this visitor |
+| `visitor_daily_limit` | 429 | 30 minutes of shows today for this visitor; carries `reopensAt` |
+| `engine_asleep` | 503 | `/engine/stats` while asleep (never wakes it) |
+| `engine_waking` | 503 | `POST /shows` while waking; retry with the same key |
+| `engine_restarting` | 503 | The engine is draining before a restart: a new image, another API version or the uptime cap (Section 9) |
+| `server_full` | 503 | Show cap reached; carries `running`, `max`, `retryAfterSeconds` |
+| `closed_for_today` | 503 | Daily awake budget used; carries `reopensAt` (UTC ISO time) |
+| `internal_error` | 500 | Anything else; carries an `errorId` that is also logged |
+
+### Idempotency keys
+
+- Header `Idempotency-Key`, a UUID made by the game (`crypto.randomUUID()`) per action. A retry of
+  the same action sends the same key; a new action gets a new key.
+- Required on every `POST` under `/shows`. `POST /wake` needs none; it is idempotent by nature.
+- Scope: the buyer for show actions; the visitor hash for `POST /shows`. Stored in
+  `idempotency_records` with the method and path, the SHA-256 of the body, a state
+  (`in_progress`, `retryable` or `done`), `claimed_until`, the resource it made (for example the
+  payment id) and, once `done`, the response status and body. Primary key `(scope, key)`.
+- A request claims its key: it inserts the row as `in_progress` with `claimed_until` 15 s ahead,
+  or takes over a `retryable` row, or an `in_progress` row past `claimed_until`, with the same
+  request hash.
+- Same key and same request, `done`: the stored response is replayed, with
+  `Idempotency-Replayed: true`. Same key, different request: `422 idempotency_key_reused`. Same
+  key `in_progress` and still claimed: `409 request_in_progress`.
+- Final answers (`200`, `201` and the engine's own `4xx`) set the row `done` with the response.
+  Every other answer (a `202 unknown` payment, any `5xx`) sets it `retryable`, so the next try with
+  the same key resumes the work (6.4) instead of meeting `409 request_in_progress`.
+- A stored `POST /shows` answer is kept without its buyer token, which is rebuilt on replay.
+- Records live as long as the database: until the container sleeps.
+
+### Versioning
+
+The path carries the major version. The Durable Object adds `X-Engine-Api: 1`. An engine that
+speaks another version answers `503 engine_restarting`, and the Durable Object drains and restarts
+the container on the current image (Section 9).
+
+## 6. Engine rules and how each guarantee is enforced
+
+### 6.1 Show lifecycle and the show clock
+
+- `POST /shows` creates the show: 432 `seats` rows, 3,000 bot plans from the show's seed, and the
+  visitor. Doors open at 3 s of show time. 360 bots are in the waiting room at doors open; the
+  other 2,640 arrive after that on the seeded schedule.
+- If the same visitor (`X-Visitor`) already has a running show, that show ends first with reason
+  `replaced`: its bots stop, its holds are released and its payments settle as usual. One visitor
+  has at most one running show (D15). Requests for a show are serialized per visitor, so two tabs
+  cannot both slip in.
+- The show clock (`ShowClock`) gives show time in ms. Speed is 1, or 8 while the visitor
+  fast-forwards. Every timer in the show (bot think times, the gate, turns, holds, the sweeper)
+  waits on this clock, and every SQL statement gets `:now` from it (D10). A speed change wakes all
+  waiting threads so they recompute their wake-up time.
+- Bots stop at sell-out or 3:00 of wall time after doors open (D21).
+- The show ends, and the end-of-show check runs, when the bots have stopped and the visitor is
+  done (ticket, sold out, turn lost, left or replaced). It also ends 60 s after the visitor's last
+  poll (`quiet`), and in every case 30 min of wall time after it was created. Ending frees the
+  show's slot. Holds still open are released.
+- Away (D19): `POST /away` pauses the visitor's own turn and hold. Pauses add up to at most 3
+  minutes per show. The engine stores what was left of each timer, pushes the hold's
+  `held_until_ms` ahead by the pause time the visitor has left, so neither the sweeper nor another
+  buyer can take it, and stops any fast-forward. A turn that starts while the visitor is away
+  starts paused. The first poll after that restores the remaining times and counts the pause used.
+  If no poll comes back before the pause time runs out, the show ends as `quiet`.
+- At most 2 shows run at once (D15). Each show's work is bounded: 3,000 bots, 432 seats, 30 min.
+
+### 6.2 Fair queue, the gate and the honest wait estimate
+
+Rules:
+
+- One place per buyer. Nobody re-enters. The visitor and the bots obey the same rules.
+- At doors open the waiting room is shuffled (Fisher-Yates with the show's seeded
+  `SplittableRandom`). After that, arrivals join the back: first come, first served.
+- The gate runs on show time. It admits the buyer at the head of the queue when a token is
+  available (12 a second), fewer than 40 buyers are choosing, and free seats outnumber buyers
+  choosing. A held seat whose hold has run out counts as free, so a stalled sweeper cannot stall
+  admissions. Admitted buyers get a 2:00 turn.
+- The gate writes each admission's sequence number to `buyers.admission_seq`. The end-of-show
+  check recomputes out-of-order admissions in SQL from `place` and `admission_seq` (6.6), apart
+  from the gate's own code.
+
+Estimate (D18):
+
+- `estimateMs = ahead / rate`. `rate` is admissions over the last 10 s of show time. Until 2 s of
+  history exist, it is the gate's set rate (12 a second), with `estimateBasis: "gate_rate"`, and
+  the page says the estimate comes from the gate's speed. When the rate is 0 (the gate is waiting
+  for seats to free up or for choosing buyers to finish), `estimateMs` is null and
+  `estimateBasis` is `none`; the page says it can't estimate right now, and the wait log marks the
+  buyer.
+- Each buyer's first estimate (at doors open, or on arrival) and real wait (admitted minus
+  max(arrived, doors open), in show time) are stored in `buyers`, with a flag when the wait
+  overlapped a fast-forward. The end-of-show check publishes the median and 90th-percentile
+  absolute error for waits that did not overlap a fast-forward, the same apart for those that did,
+  the number of buyers who never got an estimate, and the visitor's own pair.
+- Fast-forward does not change the order or the show-time wait. The page then says "in queue
+  time". Show time runs 8 times faster, but bank calls and database work stay in wall time, so
+  estimates made before a fast-forward are less accurate during it; that is why those waits are
+  reported apart.
+- When `ahead` is at least the free plus held seats, the state carries
+  `likelySoldOutBeforeYou: true`, and the page says so plainly.
+
+Tests: admission order equals queue order after the shuffle; the visitor's place over 10,000
+shuffles from a fixed, printed master seed is spread evenly (chi-squared); estimates are logged for
+every buyer; a rate of 0 gives no estimate; skip changes no order.
+
+### 6.3 Holds and turns that expire
+
+- A hold is one conditional update (D9):
+
+```sql
+UPDATE seats
+   SET status = 'HELD', hold_id = :holdId, held_by = :buyerId,
+       held_until_ms = :now + :holdMs, hold_extensions = 0
+ WHERE show_id = :showId AND seat_id = :seatId
+   AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now));
+-- 1 row: the seat is yours. 0 rows: someone else holds it or bought it.
+```
+
+- Every statement that compares a `*_ms` column with `:now` also filters on
+  `show_id = :showId`, because each show has its own clock (D10). A unit test finds every SQL
+  statement that uses `:now` and fails if one lacks the filter.
+- An expired hold can be taken at once through that `WHERE`, even before the sweeper runs. Each
+  show runs its own sweeper every second of its own show time:
+
+```sql
+UPDATE seats
+   SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
+ WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now
+RETURNING seat_id;
+```
+
+  It emits the changes into its own show's stream only, and catches and logs its own exceptions,
+  so a failed sweep is simply repeated a second later. Expiry never depends on the sweeper: the
+  hold statement takes expired holds, and the gate counts them as free.
+- A partial unique index allows one held seat per buyer: `UNIQUE (show_id, held_by) WHERE status
+  = 'HELD'`. The hold transaction first frees that buyer's own expired hold (same show filter).
+- Holds and turns last 2:00 of show time. `extend` adds 2:00, up to 10 times (D19). Bots never
+  extend.
+- Release is refused while that hold has a payment `PENDING` or `UNKNOWN`.
+- A buyer whose hold ran out goes back to choosing with a new 2:00 turn. A buyer whose turn ran out
+  leaves the queue.
+- The suggested seat: the "Take row F, seat 12" button sends `{ seatId, fallback: "next_best" }`.
+  If that seat is gone, the same request holds the best free seat left, in one statement, and the
+  answer says `fellBack: true`:
+
+```sql
+UPDATE seats
+   SET status = 'HELD', hold_id = :holdId, held_by = :buyerId,
+       held_until_ms = :now + :holdMs, hold_extensions = 0
+ WHERE show_id = :showId
+   AND seat_id = (SELECT seat_id FROM seats
+                   WHERE show_id = :showId
+                     AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))
+                   ORDER BY best_rank LIMIT 1
+                   FOR UPDATE SKIP LOCKED)
+   AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))
+RETURNING seat_id;
+```
+
+  A seat picked on the map is held exactly as picked, with no fallback. Bots don't use the
+  fallback; they pick from their snapshot (6.5).
+- When a hold attempt fails, the engine classifies it. It keeps, per seat in memory, the time the
+  current hold or sale committed. A failed attempt that started before that time is a `race` (two
+  buyers went for the seat at the same moment); one that started after is a try at a seat someone
+  already had (`triedTakenSeats`). A commit and its timestamp are a few microseconds apart, so
+  `races` is a lower bound. The same read feeds `botAttemptsOnHeldSeats` and
+  `botAttemptsOnYourSeat`.
+
+### 6.4 Payments taken once, and recovery from a provider timeout
+
+States: `PENDING` (recorded; the bank has not answered), `UNKNOWN` (the bank call timed out or
+failed), `CAPTURED` (charged, ticket issued), `REFUND_DUE` (charged, but the hold was lost),
+`REFUNDED`, and `CANCELLED` (the bank never charged it, and its key is voided). Moves:
+`PENDING -> UNKNOWN`; `PENDING | UNKNOWN -> CAPTURED | REFUND_DUE | CANCELLED`;
+`REFUND_DUE -> REFUNDED`. Every move is a conditional `UPDATE ... WHERE status IN (...)`, so
+states only move forward and a duplicate signal does nothing.
+
+Four paths can learn that a charge went through: the bank's answer to the pay request, the
+visitor's retry, Pretend Bank's callback and the reconciler. They can arrive in any order, and
+every one of them calls `settle()` (D36).
+
+`settle(paymentId, charge, source)`, one short transaction:
+
+1. `SELECT ... FROM payments WHERE id = :paymentId FOR UPDATE`. A second settle of the same
+   payment waits here, then reads the newest row.
+2. If the payment is already `CAPTURED`, `REFUND_DUE`, `REFUNDED` or `CANCELLED`, return its
+   outcome (for `CAPTURED`, the existing ticket and the `settledBy` it was settled by) and change
+   nothing.
+3. Otherwise run `UPDATE seats SET status = 'SOLD', sold_to = :buyerId WHERE show_id = :showId
+   AND seat_id = :seatId AND hold_id = :holdId AND status = 'HELD'`. A hold past its time that has
+   not yet been swept or retaken still counts; with the sweeper running, it is at most a second
+   of show time late.
+   - 1 row: insert the ticket, set the payment `CAPTURED` with `settled_by = :source`, commit,
+     answer `201`.
+   - 0 rows: the hold is gone (it ran out, was released, or its show ended). Set `REFUND_DUE`
+     with `next_check_at` now, and commit. Then, outside the transaction, refund at the bank and,
+     if that works, move `REFUND_DUE -> REFUNDED` with a `refunds` row (`UNIQUE (payment_id)`).
+     The answer is `409 hold_expired` with `refund.status` `refunded`, or `will_refund` if the
+     refund call failed; the reconciler then finishes it, and the next poll shows it.
+4. If the ticket insert hits a unique constraint, the transaction rolls back and the constraint
+   decides what happened:
+   - `UNIQUE (payment_id)`: this payment already has its ticket. Return it. (The row lock should
+     make this impossible; it is defence in depth.)
+   - `UNIQUE (show_id, seat_id)`: another payment's ticket holds the seat, so layer 1 failed
+     (6.5). `secondTicketsRefused` counts it, the engine logs one line, and the payment takes the
+     refund path in a new transaction.
+   - `UNIQUE (show_id, buyer_id)`: the buyer already has a ticket from another payment. Refund
+     path.
+
+On the request paths (the answer and the retry) the outcome becomes the HTTP answer; on the
+callback and reconciler paths it reaches the visitor through the next poll of `/state`.
+
+`cancel(paymentId)` locks the payment the same way and moves `PENDING | UNKNOWN -> CANCELLED`,
+only after the bank has confirmed a void.
+
+How a payment runs:
+
+1. Claim the idempotency record (Section 5). In one short transaction, insert a `PENDING`
+   payment under `UNIQUE (hold_id) WHERE status <> 'CANCELLED'`: one live payment per hold,
+   whatever keys the client sends. The record keeps the payment id. Commit before the bank call,
+   so the local record exists whatever happens next.
+2. Call Pretend Bank (`POST /bank/charges`, key = payment id; connect 1 s, read 4 s).
+3. A charge in the answer: `settle(…, "answer")`.
+4. Timeout or connection error: in a short transaction, set the payment `UNKNOWN` with
+   `next_check_at` 20 s ahead, `WHERE status IN ('PENDING', 'UNKNOWN')` (a retry that times out
+   finds it `UNKNOWN` already). If that changes 0 rows, another path has settled the payment:
+   answer with its outcome. Otherwise mark the key retryable and answer `202 unknown`, with
+   `staged` true only if this attempt carried the scenario header. The hold is kept and not
+   extended (D20).
+5. A retry with the same key finds the payment through its idempotency record. If the payment is
+   settled, it answers with the outcome. If it is `PENDING` or `UNKNOWN`, it calls the bank again
+   with the same bank key (the bank's `POST` is idempotent per key), then `settle(…, "retry")`. If
+   the bank says the key was voided, it calls `cancel()`; then, if the hold is still the buyer's,
+   it starts a new payment for the hold (a new id, so a new bank key) and records it on the
+   idempotency record.
+6. Pretend Bank's callbacks reach a route on the loopback port (D37). Each is recorded once
+   (`INSERT INTO payment_events (event_id, ...) ON CONFLICT (event_id) DO NOTHING`); only a new
+   row goes on, to `settle(…, "callback")` for a charge event or to `REFUND_DUE -> REFUNDED` for
+   a refund event.
+
+No HTTP call inside a transaction: the bank client asserts that
+`TransactionSynchronizationManager.isActualTransactionActive()` is false before every call, and a
+test checks that a call from inside a transaction fails. A `@Transactional` pay method, or a
+reconciler holding row locks across bank calls, cannot slip in.
+
+Pretend Bank (in-process, own schema `bank`, own pool of 3 connections, `127.0.0.1:8090`):
+
+- `POST /bank/charges` with a key: `INSERT ... ON CONFLICT (key) DO NOTHING`; if nothing was
+  inserted, it reads the existing row (a new statement, so the committed row is seen) and returns
+  it with `replayed: true`, or with `voided: true` if the row is a void. One key, at most one
+  charge.
+- `GET /bank/charges/{key}`: the row, or `404`. `GET /bank/payers/{payerRef}/charges?show={id}`:
+  that payer's charges, for `chargeCount`.
+- `POST /bank/charges/{key}/refund`: one refund per charge (`bank.refunds UNIQUE (charge_id)`).
+- `POST /bank/charges/{key}/void`: `INSERT (key, status 'VOIDED') ON CONFLICT (key) DO NOTHING`,
+  then returns whichever row exists. If a charge got there first, the answer is that charge and
+  the caller settles it; if the void got there first, any later charge with that key is refused.
+  A void never changes a charge.
+- Staging (said on the page): the scenario header `answer-late` makes it commit, then answer after
+  6 s. The engine sends it on the visitor's first payment in each show and on 8 in 100 bot
+  payments (seeded).
+- Callbacks come from `bank.outbox`, two copies of each event: the first due 2 s after the bank
+  answered (10 s after a late answer, so the visitor's retry normally comes first), the second 1
+  to 3 s after that (seeded). For a refunded charge, the refund event is sometimes sent before the
+  charge event. Duplicate delivery therefore happens in every show the visitor pays in; reordered
+  delivery whenever a charge is refunded, and in the fault-injection tests.
+
+The reconciler runs every 2 s of wall time and serves every show, so `next_check_at` is wall-clock
+time from an injected `Clock`:
+
+1. It leases up to 20 payments in one short transaction, and commits:
+
+```sql
+UPDATE payments
+   SET next_check_at = :wallNowMs + 30000, attempts = attempts + 1
+ WHERE id IN (SELECT id FROM payments
+               WHERE status IN ('PENDING', 'UNKNOWN', 'REFUND_DUE')
+                 AND next_check_at <= :wallNowMs
+               ORDER BY next_check_at LIMIT 20
+               FOR UPDATE SKIP LOCKED)
+RETURNING id, status, created_at_wall_ms;
+```
+
+   No row stays locked while the bank is called, so a visitor's retry never waits on the
+   reconciler.
+2. For each leased payment, outside any transaction:
+   - `PENDING` or `UNKNOWN`: `GET /bank/charges/{key}`. A charge: `settle(…, "reconciler")`. No
+     charge and the payment is under 30 s old: nothing yet (the lease brings it back). No charge
+     and older: void the key; a void answer leads to `cancel()`, a charge answer to
+     `settle(…, "reconciler")`.
+   - `REFUND_DUE`: refund at the bank (keyed, so a repeat is harmless), then `REFUNDED`.
+3. Its bank calls use Spring Framework 7's `@Retryable` (3 tries, jitter), outside transactions;
+   the 30 s lease outlasts them.
+
+The money invariants, checked at the end of every show (6.6): every ticket has exactly one net
+charge at the price (`ticketsWithoutOneCharge`); no buyer's net charges exceed the price times
+their tickets (`chargedTwice`); every charge has a ticket or a refund
+(`chargesWithoutTicketOrRefund`).
+
+Each order of events has its own test (M3): the callback before the engine's timeout, between the
+timeout and the retry, and after the retry; the reconciler before the retry; the retry and the
+reconciler at the same moment; a void racing a late charge, in both orders; a capture after the
+hold was lost; and a retry after a `202`, which must not meet `409 request_in_progress`.
+
+### 6.5 No seat sold twice
+
+- Layer 1: a seat changes state only through one conditional update that checks its current state
+  (6.3, and `HELD -> SOLD` only for the same `hold_id`). Under Read Committed, a concurrent update
+  waits, then re-checks the `WHERE` on the newest row, so only one buyer can win.
+- Layer 2: `tickets` has `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)` and
+  `UNIQUE (payment_id)`. If layer 1 ever failed, the database would refuse the second ticket for
+  the seat, the sale would roll back, the payment would be refunded, and `secondTicketsRefused`
+  would count it (6.4).
+- The end-of-show check (6.6) compares the seat rows with the tickets: seats `SOLD` without a
+  ticket, and tickets whose seat is not `SOLD` to the ticket's buyer (`seatLedgerMismatches`).
+  Both must be 0. It also counts seats with more than one ticket, but only for the broken-path
+  test: with the constraint in place that count is 0 whatever the booking code does, so the page
+  does not offer it as proof.
+- The check itself is tested against a deliberately broken booking path (test-only schema without
+  the constraint, a hold without the state check, a sale without the `hold_id` check). The test
+  must see seats with two tickets. A checker that cannot fail proves nothing.
+- Bots pick from a shared snapshot of free seats up to 1 s old, as a real seat map would show.
+  That is why their clashes are real. `SKIP LOCKED` is used only where any qualifying row will do:
+  the reconciler's lease and the visitor's next-best fallback (6.3). Bots using it would never
+  clash.
+
+### 6.6 End-of-show check
+
+It runs in SQL, once the reconciler has settled the show's payments (it waits up to 30 s, then
+reports `checkComplete: false`). It writes `show_results` and fills `result`:
+
+- `sold`: tickets.
+- No seat sold twice: `secondTicketsRefused` (counted by the sale code when layer 2 acts) and
+  `seatLedgerMismatches` (6.5).
+- Charged once: `chargedTwice`, `chargesWithoutTicketOrRefund` and `ticketsWithoutOneCharge`,
+  found by comparing `bank.charges` and `bank.refunds` with `payments` and `tickets`. The two
+  ledgers have no foreign keys between them, so the check compares them instead of trusting a link.
+- Fair queue: `outOfOrderAdmissions`, recomputed from what the queue and the gate wrote rather than
+  from the gate's own counter: buyers admitted after someone with a later place.
+
+```sql
+SELECT count(*) FROM (
+  SELECT place,
+         max(place) OVER (ORDER BY admission_seq
+                          ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS max_before
+    FROM buyers
+   WHERE show_id = :showId AND admission_seq IS NOT NULL) t
+ WHERE place < max_before;
+```
+
+- `refunds`, `triedTakenSeats`, `races`, `paymentsRetried`, the estimate errors (fast-forwarded
+  waits apart), the visitor's wait, `durationWallMs` and `durationShowMs` (doors open to the end
+  of the sale), and the end reason.
+
+The browser never computes a published number. If a check finds a problem, the page says so in
+the words of Appendix A, and the engine logs one line with the show id. Each published number
+links to the test that shows it can be non-zero on a broken path.
+
+### 6.7 Alternatives considered
+
+- **Optimistic locking** (`@Version`, read then update): a retry loop for something one
+  conditional update does in one round trip.
+- **Pessimistic `SELECT ... FOR UPDATE` on seats**: holds a row lock across a read and a write;
+  no gain over one conditional update. It is used on the payment row in `settle()`, where several
+  paths must take turns.
+- **Serializable isolation**: correct, but every conflict becomes an error to retry (SQLSTATE
+  40001).
+- **One owner thread per show, all in memory (LMAX style)**: simpler and faster, but crashes lose
+  state without a journal, and the guarantees would rest on our own code instead of the database.
+  It is used for the queue, where losing state on a crash costs only a replayed show.
+
+## 7. Data model and where data lives
+
+### PostgreSQL 18 in the container (engine schema `public`, bank schema `bank`)
+
+| Table | Key columns | Rules |
+|---|---|---|
+| `shows` | `id`, `seed`, `settings_version`, `status`, `speed`, `doors_open_at_ms`, `ended_at_ms`, `end_reason`, `visitor_buyer_id`, `visitor_hash` | One row per show |
+| `buyers` | `id`, `show_id`, `kind` (`VISITOR`/`BOT`/`LOAD`), `arrived_at_ms`, `place`, `admission_seq`, `admitted_at_ms`, `first_estimate_ms`, `estimate_basis`, `wait_overlapped_skip`, `outcome` | The queue's record; the live queue is in memory. Bot rows are inserted in batches. No token is stored |
+| `seats` | `(show_id, seat_id)`, `best_rank`, `status` (`FREE`/`HELD`/`SOLD`), `hold_id`, `held_by`, `held_until_ms`, `hold_extensions`, `sold_to` | PK; `CHECK` on status; partial `UNIQUE (show_id, held_by) WHERE status = 'HELD'` |
+| `payments` | `id`, `show_id`, `buyer_id`, `hold_id`, `seat_id`, `amount_coins`, `status`, `staged`, `settled_by`, `attempts`, `created_at_wall_ms`, `next_check_at` (wall clock, ms) | Partial `UNIQUE (hold_id) WHERE status <> 'CANCELLED'`; index on `(status, next_check_at)` |
+| `payment_events` | `event_id`, `payment_id`, `kind`, `received_at_ms` | PK `event_id` (callback dedupe) |
+| `tickets` | `id` (short code), `show_id`, `seat_id`, `buyer_id`, `payment_id`, `issued_at_ms` | `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)`, `UNIQUE (payment_id)` |
+| `refunds` | `id`, `payment_id`, `bank_refund_id`, `reason` | `UNIQUE (payment_id)` |
+| `idempotency_records` | `(scope, key)`, `method_path`, `request_hash`, `state` (`in_progress`/`retryable`/`done`), `claimed_until`, `resource_id`, `response_status`, `response_body` | PK `(scope, key)` |
+| `show_results` | `show_id`, `result` (jsonb), `checked_at` | One row per checked show |
+| `bank.charges` | `id`, `key`, `show_id`, `payer_ref`, `amount_coins`, `status` (`CHARGED`/`REFUNDED`/`VOIDED`) | `UNIQUE (key)`. A `VOIDED` row is a tombstone that moved no money |
+| `bank.refunds` | `id`, `charge_id` | `UNIQUE (charge_id)` |
+| `bank.outbox` | `event_id`, `charge_id`, `kind`, `due_at`, `copies_sent` | Callbacks still to send; schedule in 6.4 |
+
+There are no foreign keys from `public` to `bank`. The bank is a separate party, so the
+end-of-show check compares the two ledgers instead of trusting a link. Flyway owns the schema
+(`engine/src/main/resources/db/migration`). A show's rows stay until the container sleeps.
+
+### Elsewhere
+
+| Data | Where | Kept |
+|---|---|---|
+| Live queue, gate, show clocks, bot threads, counters, per-seat commit times | Engine memory | Until the show ends; counters copied into `show_results` |
+| Buyer-token key | Engine memory | Until the container stops |
+| Awake intervals and the daily budget; wake log (requested, ready, stopped, reason, exit code, image, instance); show-less wakes per day | Durable Object SQLite | 90 days |
+| Daily salt; per salted visitor hash: shows in the last hour, show time today | Durable Object SQLite (the salt is also cached in Worker memory for the day) | Salt 1 day; counts 2 days |
+| Last show request time, engine state, the last engine report (the stats copy), where the object landed (`hostColo`) | Durable Object memory and storage | Until replaced |
+| Show settings | `shared/show-settings.json` (repo), bundled into page and engine | In git |
+| Start-up and load-test results, the recorded show | `results/*` (repo), written by CI | In git |
+
+Nothing about a visitor is kept after their show except the hashed hourly and daily counts, and
+the salt that makes them unlinkable is deleted after a day.
+
+## 8. Bots, and how they are shown
+
+- Each bot is a virtual thread running a buyer's script: arrive, wait in the queue, think (1 to
+  4 s of show time), pick a seat, hold it, pay, done. Plans (arrival time, think time, seat
+  preference, which payments are staged to time out) come from the show's seed.
+- Bots call the same Spring services as the HTTP controllers, in-process (D16). They skip the
+  internet path (browser, Worker, Durable Object, HTTP into the container). Their payments still
+  go through the loopback HTTP call to Pretend Bank.
+- Seat choice: front and centre preferred, with seeded randomness, from a snapshot of free seats
+  up to 1 s old (6.5). A failed hold makes the bot try the next best seat, at most 3 times; then it
+  leaves.
+- 8 in 100 bot payments are staged to time out; those bots retry with the same key after 1 to 3 s.
+- Caps: 3,000 bots a show and 2 shows at once, so at most 6,000 bot threads. Database work is
+  bounded by the gate (at most 40 choosing per show) and the engine's Hikari pool of 10
+  connections. Pretend Bank has its own pool of 3 (D13), so the engine's work cannot starve it.
+- Virtual threads run on a scheduler with explicit parallelism
+  (`-Djdk.virtualThreadScheduler.parallelism=2`, tuned in M8b), so on a fractional CPU one carrier
+  stuck in native code cannot stall the bots, HTTP and the gate together. M8b looks for pinning
+  with JFR's `jdk.VirtualThreadPinned` event in the JVM image.
+- On the page they are called "bots" (in the engineer view, "simulated buyers"). Every count comes
+  from the server's state. A crowd graphic that cannot draw one dot per buyer says how many buyers a
+  dot stands for. With reduced motion, only the numbers are shown.
+- The engineer view shows the seed, the bots' rules and the note that their races are real: the
+  seed fixes their plans, not which thread wins a race, so a seed does not replay a show exactly.
+
+## 9. Start-up and cold start
+
+### The image (`engine/Dockerfile`, linux/amd64)
+
+- Built with the repository root as its context: `build_context: "."` in `wrangler.jsonc` (the
+  default would be `engine/`, which has no `mvnw`, `.mvn/` or `shared/`). Every workflow builds
+  through one script, `scripts/build-image.sh`, with that context and command. A root
+  `.dockerignore` keeps out `.git`, `.private`, `.tools`, `node_modules` and `target`. Base images
+  are pinned by digest; M8a records them here.
+- Stage `native-build`: a GraalVM Community 25 builder runs `./mvnw -B -Pnative native:compile
+  -DskipTests` with the root `pom.xml`, `.mvn/` and `shared/show-settings.json` in the context. The
+  binary is built inside the Dockerfile so that the C library it links against is chosen in the
+  same file as the runtime image. Found in M1: a goal given by prefix from the root also runs on
+  the aggregator, so either add `-pl engine` or declare `native-maven-plugin` in the root
+  `pom.xml` with the engine's version, as M1 did for `spring-boot:test-run`. Undeclared, the root
+  resolved the newest plugin (1.1.20) while the engine uses 1.1.18 from Boot's parent.
+- Stage `jvm` (measured in M8b, deployed only if D5 falls back): the same PostgreSQL base with a
+  Java 25 runtime, the extracted jar and an AOT cache from a training run. The training profile
+  turns off Flyway and database connections, because training runs start the app.
+- Final stage (deployed): the official PostgreSQL 18 image (which includes `gosu`), `tini`, the
+  binary and `entrypoint.sh`. The data directory is made by `initdb` at build time. PostgreSQL
+  listens on 127.0.0.1 only, with small memory settings (for example `shared_buffers` 64 MB,
+  `max_connections` 20; M8b tunes them), `dynamic_shared_memory_type=mmap` (so it does not depend
+  on the size of `/dev/shm` in Cloudflare's VM) and `synchronous_commit=off` (D6).
+- Processes: `tini` is PID 1; it reaps zombies and passes signals on. It runs `entrypoint.sh`,
+  which starts PostgreSQL as the `postgres` user through `gosu` (PostgreSQL refuses to run as
+  root; `pg_ctl -w` returns once it accepts connections), then starts the engine with an explicit
+  heap and waits on it. On `SIGTERM` the script stops the engine first, then PostgreSQL
+  (`pg_ctl stop -m fast`). If the engine exits by itself, the script stops PostgreSQL and exits
+  with the engine's code, so the container stops and `monitor()` reports it.
+- Flyway migrates the empty schema at start-up. If M8b measures more than 300 ms for that, the
+  schema is baked in at build time.
+- Engine settings: `spring.threads.virtual.enabled=true`, `spring.main.keep-alive=true`, the
+  readiness probe on, quiet logging (Section 11), `RestClient` timeouts, the engine's Hikari pool
+  of 10 and the bank's of 3, the virtual-thread parallelism (Section 8). Boot 4.2 turns the
+  liveness and readiness groups on by itself: M1's `/actuator/health` already listed both, and
+  `/actuator/health/readiness` answered `200`, with no setting.
+
+### Ports (D37)
+
+| Port | Bound to | Serves | Anything else |
+|---|---|---|---|
+| 8080 | all interfaces | `/api/v1/**` | `404` |
+| 8081 | all interfaces | The management server: `/actuator/health` (no details; its liveness and readiness groups included) and `/actuator/engine` | not exposed |
+| 8090 | `127.0.0.1` | Pretend Bank (`/bank/**`) and its callback route | `404` |
+
+A filter checks each request's local port against this table. Tests check that `/bank/*` and
+`/actuator/*` answer `404` on 8080, and `/api/*` answers `404` on 8081 and 8090. Nothing depends
+on the address the traffic comes from. The engine logs the remote address of its first API request
+once per start, and M9 records what it is.
+
+The engine report, `GET /actuator/engine` on 8081: `{ apiVersion, runningShows, idleForMs,
+showRanSinceStart, shows: [{ showId, visitor, runningForMs }], stats }`. `idleForMs` is the time
+since the last show ended, or since start if none has run, and 0 while one runs. It is a duration,
+so the Durable Object's clock and the container's never need to agree.
+
+### Waking and stopping (the Durable Object)
+
+- Only `POST /wake` and `POST /shows` start the container (D22). Readiness is a `200` from the
+  management port; each wake's duration is stored.
+- `setInactivityTimeout(300_000)` is called after every start and again in the Durable Object's
+  constructor, because a deploy or restart clears it. The constructor also calls `monitor()` again
+  if a container is running.
+- `monitor()` is started after `start()`. When it settles, the Durable Object closes the awake
+  interval, records the exit code or error and returns to asleep, so a crash or an out-of-memory
+  kill never leaves a stale "ready".
+- The alarm runs every 2 s while waking, every 60 s while awake, and at the exact time a stop falls
+  due. Its body sits in `try`/`finally`, and while a container is running the `finally` always sets
+  the next alarm, whatever the body threw. Asleep, no alarm is needed. Each run:
+  1. updates the open awake interval and checks the budget (D24);
+  2. reads the engine report, which refreshes the stats copy, each visitor's show time today and
+     whether any show has run since the wake;
+  3. stops the container when any of these holds: no show is running and the engine has been
+     idle 5 min (2 min if no show has run since the wake); no request for a show for 10 min,
+     whatever the report says; three failed reports in a row; 3 h awake today; a drain that is
+     over.
+- Every request repeats the budget and uptime checks and, if the container is running and
+  `getAlarm()` returns null, sets the alarm again. The guards therefore hold even if the alarm
+  stops for good after 6 failed retries.
+- Draining: after 45 min of continuous uptime, after a deploy changes the image
+  (`ctx.container.inspect()` shows an image other than `ctx.container.images.engine`), or when the
+  engine answers another API version, the Durable Object takes no new shows on this container
+  (`503 engine_restarting`). It stops the container once no show runs, or 30 min later at the
+  latest, so no show is cut short by a drain. The next request starts a fresh container.
+- Stopping: `ctx.container.signal(15)`, then `destroy()` if it is still running 10 s later.
+- The stats copy: `GET /engine/stats` is answered from the last engine report. It is refreshed at
+  most every 5 s, and only while some show has had a request in the last minute. Stats requests
+  never count as show traffic.
+
+### What the visitor sees meanwhile
+
+- The first screen and the engineer view come from the Worker at once. They need no engine.
+- The early wake starts while a visitor from the portfolio reads the first screen (D22). If the
+  engine is ready before the tap, nobody hears about it.
+- If it is not ready at the tap, the waiting room says "Waking up the ticket server…" with a real
+  elapsed counter, why it sleeps, the typical wake time and the five promises. The typical time is
+  the median of the last 20 wakes in the Durable Object, shown with the date of the latest. With no
+  measurement yet, that sentence is left out.
+- The moment it is ready, the page says "Ready." and the countdown starts.
+- After 20 s: "Still waking. That's slower than usual." After 60 s: "The ticket server didn't wake
+  up." with Try again, See how it works and Watch a recorded show.
+- Budget used: the "box office closed" screen, with the time it opens again (00:00 UTC, shown in
+  the visitor's local time), See how it works and Watch a recorded show.
+- Server full, or restarting: the page says so, tries again by itself after the `Retry-After`
+  time, and offers the recording meanwhile.
+- If the engine restarts mid-show (`show_not_found`): "The ticket server hit a problem and stopped
+  this show." with Play again.
+- The recorded show (`results/replays/`, from a live run in M14, with its date) plays through the
+  same screens under a banner that says it is a recording. Until a recording exists, the option is
+  hidden.
+
+### Targets (to be measured, not facts)
+
+- Median wake (start call to ready) at most 5 s on the chosen instance. Above 10 s, M9 tries a
+  larger instance and records the numbers.
+- The first deploy may take several minutes before the container is available.
+
+## 10. Cost bounds on Workers Paid
+
+Prices are Cloudflare's, as of 13 Nov 2026 and checked again on 3 Dec 2026 (Section 16). Usage
+within the included amounts costs nothing beyond the $5 plan; past them it is billed, not refused.
+
+### The guards
+
+| Guard | Setting | Where |
+|---|---|---|
+| One container | One constant Durable Object name, made by one function with the location hint (D2, D35) | Worker, with a unit test |
+| Instance size | `basic`: 1/4 vCPU, 1 GiB, 4 GB disk (D4) | `ctx.container.start()` |
+| Sleep when idle | The engine reports running shows; stop 5 min after the last show ended, 2 min after a wake with no show, and after 10 min with no show request whatever the report says. Status and stats requests never count. Platform `setInactivityTimeout` 5 min as the last layer (D23) | Durable Object |
+| The alarm itself | `try`/`finally` always sets the next alarm; every request re-arms a missing one; the budget and uptime are worked out from stored intervals on every request; `monitor()` records exits | Durable Object |
+| Continuous uptime | After 45 min, drain: no new shows, stop when none runs, 30 min later at the latest | Durable Object |
+| Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
+| Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
+| Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
+| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object); burst limits below (approximate) | Durable Object, Worker |
+| No outbound internet | `enableInternet: false` | `start()` |
+| Worker CPU | A per-invocation `limits.cpu_ms`, set in M6 from measured use | `wrangler.jsonc` |
+| Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |
+| Load tests | Run on GitHub runners; never against the live site without approval (D34) | Process |
+| Account alerts and blocks | Budget alerts at $1 and $3; spend limits as the owner chooses in M9 (below) | Owner, M9 |
+
+Rate Limiting binding (approximate, counted per Cloudflare location; periods of 10 or 60 s), keyed
+by the salted visitor hash and checked in the Worker, so a limited request never reaches the
+Durable Object (the day's salt comes from it once per isolate):
+
+- all `/api/v1` requests: 240 per 60 s per visitor (one show polls about 60 times a minute, and an
+  open engineer view adds about 12);
+- `POST /wake` and `POST /shows`: 5 per 60 s per visitor, and 60 per 60 s for everyone together.
+
+### What the guards do not bound: request floods
+
+- Every request to `/api/v1/*` runs the Worker and is billed, including the ones the Worker
+  refuses: the Rate Limiting binding runs inside the Worker. Static assets are free and unlimited.
+- `workers.dev` is not a zone the owner controls, so no WAF or rate-limiting rule can sit in front
+  of the Worker.
+- A flood of 1,000 requests a second for one day is 86.4 million Worker requests: about $22.92
+  past the 10 million included ($0.30 a million). Requests the limiter lets through also cost
+  Durable Object requests ($0.15 a million past 1 million). The portfolio's own `/api/*` has the
+  same exposure.
+- Spend limits cover Workers and Durable Objects (not Containers). Each can block or only alert,
+  and a block applies to the whole account for the billing period. Reporting lags, so spend can
+  pass a limit before the block takes effect.
+- The owner chooses in M9: (a) blocking spend limits on Workers and on Durable Objects at a
+  catastrophe level, for example $25 each, accepting that a block stops every Worker on the
+  account, the portfolio included, until the owner raises it or the next billing period starts;
+  (b) a separate Cloudflare account for Seat Rush (another $5 plan), so a block there cannot stop
+  the portfolio; or (c) alerts only, accepting the exposure. This design recommends (a): a flood
+  is unlikely, and an outage after $25 is better than an unbounded bill.
+- Whichever is chosen, a game makes few requests (polls once a second), the Worker answers every
+  refusal itself, and the Durable Object answers status and stats from memory.
+
+### Monthly cost, beyond the $5 plan
+
+Unit prices past the included amounts: memory $0.0000025 per GiB-second, CPU $0.000020 per
+vCPU-second (active use only), disk $0.00000007 per GB-second. Included each month: 25 GiB-hours,
+375 vCPU-minutes, 200 GB-hours.
+
+One awake hour of `basic`:
+
+- memory 1 GiB x 3,600 s x $0.0000025 = $0.0090;
+- disk 4 GB x 3,600 s x $0.00000007 = $0.0010;
+- CPU at full quota, 0.25 vCPU x 3,600 s x $0.000020 = $0.0180; if the CPU is mostly idle (10% of
+  the quota), $0.0018. Shows with 3,000 bots and PostgreSQL are expected to hold the CPU near its
+  quota, so worst cases use full quota. M9 and M14 measure the real figure.
+
+Memory covers the first 25 awake hours, disk the first 50, CPU the first 25 at full quota (250 at
+10%). After that, an awake hour costs about $0.010 with the CPU idle and $0.028 at full quota.
+
+| Month | Awake hours | CPU mostly idle (10%) | CPU at full quota |
+|---|---|---|---|
+| Light: 100 wakes of about 7 min (2 min play + 5 min idle) | 12 | $0.00 | $0.00 |
+| Busy: 600 wakes | 70 | about $0.43 | about $1.24 |
+| Budget used every day (3 h, plus up to 70 s of stop lag, x 31) | 93.6 | about $0.66 | about $1.90 |
+| Every guard fails, awake all month | 730 | about $7.89 | about $19.72 |
+
+- Each instance size gets the daily budget that keeps the worst month at that budget, with CPU at
+  full quota, under $2: `basic` 3 h (about $1.90); `standard-1` 1 h (about $1.61; at 3 h it would
+  be about $6.16). A custom size, if `start()` accepts one, is worked out the same way before it is
+  used. Changing size means changing the budget in the same commit.
+- These figures assume no other app on the account uses Containers, since the included amounts
+  are shared. M9 checks that with `wrangler containers list`.
+- Durable Object duration is billed at 128 MB while the object is active or waiting on I/O, which
+  includes a pending `monitor()` (up to 15 minutes at a time), so it follows the container's awake
+  time: about 42,000 GB-s a month at the budget, 328,500 GB-s awake all month. 400,000 GB-s are
+  included for the whole account, so this fits unless other apps use Durable Object duration. Past
+  it, $12.50 per million GB-s: at most about $4.11 even awake all month. M9 checks the account's
+  other Durable Object use.
+- Requests: a game makes about 90 API requests (polls once a second for about 75 s, status checks
+  and actions), each a Worker request and a Durable Object request, and the alarm adds about 60
+  Durable Object requests per awake hour. 10 million Worker requests and 1 million Durable Object
+  requests are included, so about 11,000 games a month cost nothing extra; past that, $0.30 per
+  million Worker requests and $0.15 per million Durable Object requests. Each `setAlarm()` is one
+  SQLite row written, far inside the 50 million included.
+- Container egress: 1 TB a month is included in North America and Europe and 500 GB elsewhere; a
+  game moves well under 1 MB. Negligible.
+- Registry storage: each deploy pushes a new image of several hundred MB. The pricing page states
+  no price or limit for it; `deploy.yml` deletes all but the two newest engine images after a
+  successful deploy, and M9 records the account's image list.
+- Logs: 50 GB of ingestion is included across products; with invocation logs off and quiet
+  logging, usage stays far below it.
+- GitHub Actions: free on standard runners in a public repo.
+- The Rate Limiting binding's price is not stated anywhere found. M14 checks the billing page after
+  the first week.
+
+## 11. Security and privacy
+
+### Headers (D27)
+
+`game/public/_headers` is generated at build time from one template, so production can only ever
+list the portfolio. Production values:
+
+```
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'self' https://portfolio.doctorwilddoctorwild.workers.dev; base-uri 'none'; form-action 'none'; object-src 'none'
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Content-Type-Options: nosniff
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+```
+
+- No `X-Frame-Options`: it would block the portfolio's frame.
+- `style-src` starts without `'unsafe-inline'` (a React demo in the same portfolio needed it for
+  style attributes). If M10 finds a CSP violation that only inline styles can fix, it is added for
+  styles only, never for scripts.
+- A test asserts that the production `frame-ancestors` is exactly `'self'` plus the portfolio
+  origin. A dev-only build adds `http://localhost:5174` for the local cross-origin frame check.
+- API responses from the Worker add `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`
+  and `Cross-Origin-Resource-Policy: same-origin`.
+
+### Requests
+
+- No CORS headers on any route (D26). `OPTIONS` gets `405`. A `POST` whose `Origin` is not the
+  Worker's own origin gets `403 forbidden_origin`. The portfolio's sandbox includes
+  `allow-same-origin`, so the framed game keeps its own origin and passes.
+- The Worker forwards only the paths in Section 5, rejects bodies over 2 KB and non-JSON `POST`s,
+  and answers every refusal itself. Refusals for method, path, size and `Origin` come before any
+  Durable Object call; rate-limit refusals need the day's salt, which the Worker fetches from the
+  Durable Object once per isolate.
+- The Worker builds the forwarded request from an allowlist of headers: `Authorization`,
+  `Idempotency-Key` and `Content-Type`, plus the `X-Visitor` it sets. Nothing else crosses, so no
+  IP, `X-Forwarded-For`, location or `cf` data reaches the Durable Object or the engine. The
+  Durable Object adds `X-Engine-Api`.
+- Show actions need the buyer token (an HMAC the engine recomputes; nothing about it is stored).
+- Abuse limits: Section 10's rate limits, 10 shows an hour and 30 minutes a day per visitor, one
+  running show per visitor, 2 shows at once, the show-less wake cap, the daily budget.
+
+### Inside the container
+
+- `enableInternet: false`. The engine has no reason to call out.
+- PostgreSQL listens on 127.0.0.1. Pretend Bank and its callback route are on a connector bound to
+  `127.0.0.1:8090`, which nothing outside the container can reach. Port 8080 serves only the API,
+  and 8081 only health and the engine report (D37). None of this depends on the source address of
+  the platform's traffic, which is not documented; M9 records what the engine sees.
+- The engine trusts `X-Visitor` and `X-Engine-Api` because only the Durable Object can reach the
+  container's ports, and the Worker forwards allowlisted headers only.
+
+### Secrets
+
+- None in the repo. `.dev.vars`, `.env*` and `.tools/` are gitignored.
+- The only secrets are the deploy credentials, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`,
+  stored in the GitHub `production` environment by the owner. The token has Account > Workers
+  Scripts > Edit and Account > Containers > Edit, for this one account.
+- The visitor-hash salt is made by the Durable Object and the buyer-token key by the engine at
+  each start. Neither is configured, so there is no app secret.
+- GitHub Actions are pinned to commit SHAs, and base images to digests. Maven versions come from
+  the Spring Boot BOM; npm from `package-lock.json`. The Maven Wrapper refuses a Maven download
+  whose SHA-256 differs from `distributionSha256Sum`, and on this machine every Maven download
+  comes from Maven Central (`.mvn/settings.xml`, Section 13).
+
+### Privacy
+
+- No cookies, no local or session storage, no analytics, no third-party requests (fonts are
+  self-hosted).
+- IPs are used only in the Worker, as a daily-salted hash (IPv6 by its /64), for limits.
+  Rate-limit keys use the same hash.
+- Workers invocation logs are off (`observability.logs.invocation_logs: false`, D38): they would
+  record request headers, the visitor's IP included, for 7 days. Console logs from the Worker, the
+  Durable Object and the engine never contain IPs, buyer tokens, idempotency keys or visitor
+  hashes. M5 checks the engine's log and M9 the Cloudflare logs.
+- Nothing in the repo or on the page names the owner beyond the public portfolio origin in the CSP.
+
+## 12. Testing
+
+Run Java builds from PowerShell with the portable JDK (`scripts/env.ps1`). Run everything with
+`./mvnw` or `npm`; nothing needs Docker on this machine.
+
+| Layer | What | Where it runs |
+|---|---|---|
+| Unit (JUnit 6) | `ShowClock`, gate, estimate (a rate of 0 included), shuffle, seat suggestion, request hashing, problem details, the buyer-token HMAC, the local-port filter | Here and CI |
+| Seeded randomized | Random sequences of hold, extend, release, expire, pay, callback, reconcile and away against a small model. The seed is printed; `-Dseatrush.seed=N` reruns one (D29) | Here and CI |
+| Database integration | The same tests on real PostgreSQL 18: zonky embedded-postgres 2.2.2 with the binaries BOM pinned to 18.7.0, which runs PostgreSQL 18.7 (`-Dseatrush.test.db=zonky`, the default) | Here |
+| | Testcontainers 2.0.5, `postgres:18`, started by the same extension (`-Dseatrush.test.db=testcontainers`) | CI |
+| Concurrency | 5,000 virtual threads race for 100 seats with random holds, payments and expiries; SQL checks: no seat with two tickets, sold no more than capacity, captured payments equal tickets, every charge has a ticket or a refund; races and tries at taken seats counted | Here and CI |
+| Payment orders | Every order of the four settle paths (6.4), a void racing a late charge in both orders, a retry after `202`; the assertion that no bank call runs inside a transaction | Here and CI |
+| Two shows | Two shows with different clocks, one fast-forwarded: no sweeper or statement touches the other show's rows or change stream; every SQL statement that uses `:now` filters on `show_id` | Here and CI |
+| Fault injection | Bank answers late, connection dropped, callbacks duplicated and reordered, reconciler stopped mid-step and rerun | Here and CI |
+| Checker must fail | The end-of-show check run against a deliberately broken booking path must report seats with two tickets (6.5) | Here and CI |
+| API contract | Every endpoint and every error code over HTTP on random ports; `/bank/*` and `/actuator/*` are `404` on the API port and `/api/*` on the other two; the load-test routes are `404` without their profile; one example `/state` response, checked by the engine's tests and parsed by the game's tests | Here and CI |
+| Native | `./mvnw -PnativeTest test` with a `postgres:18` service container | CI, weekly from M7 and on `pom.xml` changes |
+| Worker | Vitest on pure modules: routing, origin check, header allowlist, IPv6 /64 keys, limits, the budget from stored intervals, idle-stop decisions from engine reports (an open engineer view included), the uptime cap and drain, show-less wakes, a throwing alarm handler (the next alarm is still set; a request re-arms a missing one), salt and hash, header template, the constant name and location hint; a fake container port | Here and CI |
+| End to end, local | `wrangler dev` with the dev config, the engine on `localhost:8080` and `8081`, `node scripts/play.mjs http://localhost:8787` plays a full show and prints the result | Here |
+| Game | Type checks, state-machine unit tests, and browser checks in the installed Edge or Chrome (Playwright): 390x844, 844x390, 1440x900, reduced motion, a cross-origin frame with the portfolio's sandbox attributes, keyboard-only play, the first screen with the engine stopped, focus moves that don't scroll the host page, `away` and `leave` sent with `keepalive`, no console errors or CSP violations | Here and CI |
+
+The engine's database tests pick zonky or Testcontainers through one JUnit 6 extension, not
+`embedded-database-spring-test`, which lists Spring Boot only up to 4.0. The extension
+(`TestDatabaseExtension`, applied with `@WithTestDatabase`) starts one database per run in JUnit's
+root store, which stops it at the end of the run, and hands its URL to Spring as
+`spring.datasource.*` system properties. Changed in M1: the Testcontainers branch uses the same
+hand-over instead of `@ServiceConnection`, because `@ServiceConnection` ties a container to a
+Spring context, and the plan is one database per run whichever branch runs. zonky keeps its
+binaries and data under `engine/target/embedded-pg`, never in the system temp folder, and each
+start first stops any PostgreSQL that a killed JVM left there.
+
+### Load test (D33, D34)
+
+- `loadtest/`: Java 25, `java.net.http.HttpClient`, one virtual thread per buyer. It uses a crowd
+  show (Section 5, `loadtest` profile only): N seats, no bots, and HTTP buyers that join through
+  `POST /test/crowds/{showId}/buyers`. In the queue they poll every 5 s (`nextPollMs`), then every
+  second once admitted; they hold, pay (1 in 10 first payments staged to time out) and finish. The
+  contract for these routes is fixed in M5, with the rest of API v1.
+- `load-test.yml` (run by hand) builds the engine image with `scripts/build-image.sh` (same
+  Dockerfile, context and commit as a deploy) on a GitHub `ubuntu-latest` runner and runs it under
+  `docker run --cpus=0.25 --memory=1g`, the live size. The generator runs on the same runner,
+  outside that limit. Native builds are not bit-for-bit reproducible, so the result records its own
+  image digest and base image digests, and the page calls it "built from the same code", not "the
+  deployed image".
+- First size: set from M8b's capacity numbers; the plan is 2,000 buyers for 432 seats. Later runs
+  grow it while the 95th-percentile hold time stays under 100 ms and every invariant holds. The
+  page publishes what was run, never an extrapolation.
+- Booking latency (hold and pay, request to answer) is reported apart from polling (latency and
+  rate), so the number describes booking, not polling.
+- Tomcat's `max-connections` and `accept-count` are raised for the test, and the values are
+  published with the result.
+- Output, `results/load-tests/<date>-<commit>.json`: date, commit, run URL; runner (`nproc`,
+  `lscpu`, `free`); the engine's CPU and memory limit; JDK, Spring Boot and PostgreSQL versions;
+  image digest and base image digests; settings; buyers, seats, duration; p50, p95 and p99 for hold
+  and pay, and for polls apart; errors by code; invariants (`secondTicketsRefused`,
+  `seatLedgerMismatches`, `chargedTwice`, `chargesWithoutTicketOrRefund`,
+  `ticketsWithoutOneCharge`, `outOfOrderAdmissions`).
+- The workflow regenerates `results/load-tests/latest.json` and the README table by script and
+  commits them with the result, as github-actions[bot], with the run URL in the message.
+- The engineer view shows `latest.json` from the build, or "Not run yet."
+
+### Start-up and capacity measurement (M8b)
+
+CI runs each image (native and JVM) 5 times under `docker run --cpus=0.25 --memory=1g`, the size of
+`basic`. It times start to the first ready answer on the management port, records peak memory, and
+finds how many shows can run at once with the 95th-percentile hold time under 100 ms. It writes
+`results/startup/<date>-<commit>.json`. A CPU quota on a runner is not a Cloudflare instance, so
+M9 and M14 repeat the wake measurement on the real platform.
+
+## 13. Repository, deployment and the owner's one-time actions
+
+### Layout
+
+```
+engine/            Spring Boot app: pom.xml, src/, Dockerfile, entrypoint.sh
+loadtest/          Java load generator
+worker/            Worker and Durable Object (TypeScript), Vitest tests
+game/              Vite + TypeScript + Preact game; public/_headers is generated
+shared/            show-settings.json, the example /state response
+results/           startup/, load-tests/ and replays/ JSON, written by CI only
+scripts/           setup-jdk.ps1, env.ps1, build-image.sh, play.mjs, check-live.mjs, results table generator
+.github/workflows/ ci.yml, image.yml, native.yml, deploy.yml, load-test.yml
+pom.xml            Maven aggregator (engine, loadtest), with mvnw, mvnw.cmd and .mvn/
+.dockerignore      keeps .git, .private, .tools, node_modules and target out of image builds
+wrangler.jsonc     production config; wrangler.dev.jsonc for local work
+```
+
+### This machine (Windows, no Docker)
+
+- `scripts/setup-jdk.ps1` downloads Temurin 25 from
+  `https://api.adoptium.net/v3/binary/latest/25/ga/windows/x64/jdk/hotspot/normal/eclipse`, checks
+  it with `Get-FileHash` against the published `.sha256.txt`, and extracts it into `.tools/jdk-25`.
+  `scripts/env.ps1` sets `JAVA_HOME`, `PATH` and `MAVEN_USER_HOME=.tools/m2` for the session, and
+  `MAVEN_ARGS` with `-s .mvn/settings.xml` and a local repository in `.tools/m2/repository`. Added
+  in M1: Flyway's parent POM declares two more repositories, which Maven contacted until the
+  settings mirrored everything to Maven Central, and Maven's default local repository is outside
+  the project. A new Windows PowerShell window here has the Restricted execution policy, so run
+  `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in it before dot-sourcing.
+- Engine: `.\mvnw.cmd spring-boot:test-run` starts a dev app (in `src/test`) with zonky PostgreSQL
+  18, the API on `localhost:8080`, management on `localhost:8081` and Pretend Bank on
+  `127.0.0.1:8090`. `scripts/play.mjs` sends `X-Visitor` and `X-Engine-Api` itself when it talks
+  to the engine directly. If another program holds a port, add
+  `"-Dspring-boot.run.arguments=--server.port=18080"` (M1 had to: another program here listens on
+  `127.0.0.1:8080`). Stop it with Ctrl+C. A forced stop, or closing its console window, kills the
+  JVM before its shutdown hook stops PostgreSQL; the next test run or dev start stops that
+  PostgreSQL, or `pg_ctl -D <data-dir> -m fast stop` from `engine/target/embedded-pg/PG-*/bin`.
+- Worker: `npx wrangler dev -c wrangler.dev.jsonc`. That config has no `containers` block; its
+  Durable Object uses an HTTP transport to `ENGINE_URL` and `ENGINE_MGMT_URL`
+  (`http://localhost:8080` and `http://localhost:8081`, from `.dev.vars`) instead of
+  `ctx.container`. Both transports sit behind one small interface.
+- Game: `npm run dev` (Vite) proxies `/api` to `wrangler dev` on port 8787.
+- Nothing here builds or pushes an image.
+
+### Production config (sketch)
+
+From the containers research (Cloudflare's get-started template of 19 Nov 2026), with the keys
+checked against wrangler's configuration reference on 3 Dec 2026. M6 checks every key against
+wrangler's current schema; the rate-limit entries get whatever ids it requires.
+
+```jsonc
+{
+  "name": "seat-rush",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-12-03", // M6 sets the date of that session
+  "assets": { "directory": "game/dist", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
+  "durable_objects": { "bindings": [{ "name": "ENGINE", "class_name": "EngineHost" }] },
+  "exports": { "EngineHost": { "type": "durable-object", "storage": "sqlite" } },
+  "containers": [{ "class_name": "EngineHost", "scheduling_policy": "durable_object",
+                   "images": { "engine": { "dockerfile": "./engine/Dockerfile",
+                                           "build_context": "." } } }],
+  "ratelimits": [ /* API_PER_VISITOR 240/60 s, STARTS_PER_VISITOR 5/60 s, STARTS_GLOBAL 60/60 s */ ],
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } },
+  "limits": { "cpu_ms": 0 /* set in M6 from measured use */ }
+}
+```
+
+The location hint is a constant in `worker/src/engine-stub.ts`, next to the name, not a config
+value: changing it after the object exists would have no effect (D35).
+
+The public address will be `https://seat-rush.<account subdomain>.workers.dev`, the same subdomain
+as the portfolio. M9 records the real one.
+
+### Workflows (GitHub Actions, `ubuntu-24.04`)
+
+| Workflow | Trigger | Does |
+|---|---|---|
+| `ci.yml` | push, pull request | Engine `./mvnw -B verify -Dseatrush.test.db=testcontainers` (Java 25 via `setup-java`); Worker and game tests and builds; browser checks against the engine jar and a `postgres:18` service |
+| `image.yml` | push to `main` touching `engine/`; by hand | Builds the native and JVM images with `scripts/build-image.sh`; smoke test (`scripts/play.mjs` against `docker run`) and port checks; from M8b, start-up and capacity measurement under `--cpus=0.25 --memory=1g`. By hand with `publish: true`, it commits `results/startup/*.json` |
+| `native.yml` | weekly, from M7; `pom.xml` changes | `./mvnw -PnativeTest test` with GraalVM Community 25 (`graalvm/setup-graalvm@v1`) and a `postgres:18` service |
+| `deploy.yml` | by hand only; environment `production` (owner must approve) | Builds the game; `cloudflare/wrangler-action@v4` with `command: deploy`, which builds `engine/Dockerfile` with the repository root as context, pushes it to `registry.cloudflare.com` and uploads the Worker; `WRANGLER_SEND_METRICS=false`; then deletes all but the two newest engine images; then `scripts/check-live.mjs` (headers, `/status`, no wake). With input `play: true` it also plays one show; with `record: true` it records that show and commits it to `results/replays/` |
+| `load-test.yml` | by hand | Section 12 |
+
+Not used: Workers Builds (open Docker bug, no Java, token lacks Containers), GHCR (unsupported),
+Docker Hub (only under the deprecated policy).
+
+Fallback, untested, only if GitHub Actions is unavailable: build the image with Jib (no Docker),
+push it to `registry.cloudflare.com` with credentials from `wrangler containers registries
+credentials --push`, put the digest-pinned reference in `images.engine.image`, and run `wrangler
+deploy`. Test it once before relying on it.
+
+### The owner's one-time actions (in the order they are needed)
+
+| Milestone | Action |
+|---|---|
+| M7 | Create the GitHub repo, public if possible (free 4-CPU, 16 GB runners; required reviewers on environments with GitHub Free). Choose the licence and confirm the first push. |
+| M8a | In the repo's Actions settings, let workflows write contents, so CI can commit measured results. |
+| M9 | Create a Cloudflare API token for this account only: Account > Workers Scripts > Edit and Account > Containers > Edit. |
+| M9 | Create the GitHub environment `production` with yourself as required reviewer, and add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` there. |
+| M9 | Set Cloudflare budget alerts at $1 and $3, and choose how request floods are bounded (Section 10): blocking spend limits on Workers and Durable Objects at a catastrophe level (recommended), a separate account, or alerts only. |
+| M9 | Confirm the Durable Object's location hint: `apac`, unless most visitors are expected from another region. |
+| M9 | Approve the first deploy (a placeholder page plus the API). |
+| M10 | Approve the invented names and the look (Section 15). They live in one copy file, so a change later is cheap. |
+| M14 | Approve the production deploy of the game, a short live capacity check (a few scripted shows), and recording one live show for the replay. |
+| M15 | Approve the portfolio entry, the CV line and the portfolio deploy, and try the game on your own phone. |
+| Only if needed | Add an SSH public key for `wrangler containers ssh`; approve a live load test (not planned). |
+
+## 14. Unknowns and how they get settled
+
+| Unknown | Settled in | How |
+|---|---|---|
+| Wake time on `basic` for the native and JVM images | M8b, M9 | CI under a 1/4-CPU quota; then the Durable Object's measured wakes on Cloudflare |
+| Whether native engine + PostgreSQL + 2 shows fit in 1 GiB | M8b, M9 | Peak memory under `--memory=1g`; Cloudflare metrics |
+| `availableProcessors()`, the GC chosen and carrier threads on a 1/4 vCPU | M9 | The engine logs them once at start; the engineer view shows them |
+| Whether `start()` accepts a custom size with a fractional `vcpu` (the API page says `memoryMib` and `diskMb` must be positive integers and says nothing about `vcpu`) | M9, only if `basic` misses its targets | Try one; else `standard-1` |
+| The exact token permissions for a container deploy | M9 | First deploy; add the permission an error names |
+| Whether `wrangler dev` can reach `localhost:8080` and `8081`, or run containers without Docker | M6 | `npx wrangler dev --help`; the dev config's end-to-end run |
+| Exact wrangler keys (`exports`, `ratelimits`, `limits`, `build_context`, `observability.logs.invocation_logs`) | M6, M9 | Wrangler's validation; the first deploy |
+| Whether other apps on the account use Containers or Durable Object duration | M9 | `wrangler containers list`; the billing page |
+| Where the Durable Object landed | M9 | On its first start the object fetches `https://www.cloudflare.com/cdn-cgi/trace` once and stores the `colo` line as `hostColo`, shown in `/status` (best effort; else the round trip of `/status` from a phone in the hinted region) |
+| Which remote address the engine sees for Durable Object traffic | M9 | The engine's once-per-start log line; no design decision depends on it (D37) |
+| Whether requests or alarms keep the container awake | M9 | Harmless by design (D23); M9 leaves the engineer view open and checks the container stops within 7 minutes of the last show |
+| Base image digests for the GraalVM builder and PostgreSQL 18 | M8a | Pull them in CI; the binary must run in the final image |
+| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M7, M8a | Weekly `nativeTest` from M7; the native smoke test in M8a |
+| `/dev/shm` size, the user and signals in Cloudflare's VM | M9 | Checked on the first live wake; `mmap` shared memory and `tini` make the first two harmless |
+| Registry storage price and limit | M9 | `wrangler containers images list` and the billing page |
+| zonky's Windows PostgreSQL 18 binaries on this machine | M1 | Settled 3 Dec 2026: PostgreSQL 18.7 (binaries 18.7.0, zonky 2.2.2) ran here, and the database tests pass |
+| Tomcat connection defaults on Boot 4.2 | M13 | Read the 4.2 property reference; set both values explicitly |
+| How many shows run at once within targets | M8b, M14 | Measured; the cap follows |
+| Feel numbers: 360 waiting, 12 a second, 8 times, 1 to 4 s think time | M11 | Play-tests; tuned in `shared/show-settings.json` |
+| Tabular figures in the two fonts | M10 | Inspect the font features; else fixed-width digit cells |
+| One dot per buyer legible at 390 px | M10 | Screenshot; else "each dot = N buyers" |
+| Reduced motion and `dvh` inside a cross-origin frame | M10, M14 | Browser checks in a cross-origin frame; a real phone |
+| Whether `away` and `leave` with `keepalive` reach the server when a phone locks or a frame reloads | M11, M14 | Network log in the frame harness; a real phone |
+| Rate Limiting binding price | M14 | The billing page after a week |
+| Real CPU use while awake (worst cases assume full quota) | M9, M14 | Container metrics (`cpuTimeSec`) |
+
+Not pursued: CRaC (needs platform support; container snapshots keep only the disk, not a running
+process, so they don't help start-up), Neon or another outside database (D6), jqwik (D29),
+`@cloudflare/containers` (D3).
+
+## 15. The game in brief
+
+Only needed for game work. The full words are in Appendix A.
+
+### The show and the look
+
+- **Pocket Thunder** (band), live at **Ninefold Hall**, tonight, doors 8 pm. "Tonight" is the
+  visitor's own date, printed on the ticket with the real time of purchase. Money is **coins**; the
+  bank is **Pretend Bank**. Searches on 3 Dec 2026 found no band, venue or bank with these names.
+  The owner approves them in M10.
+- The hall: 432 seats in nine blocks (front, middle, back = rows A-F, G-L, M-R; left, centre, right
+  = seats 1-8, 9-16, 17-24). 18 rows of 24, curving round the stage. One price: 48 coins.
+- Colours: paper `#F3EEE4`, ink `#191714`, ink-2 `#5B544C`, and one spot colour, vermilion
+  `#F0451A`, which only ever means "you" (your dot, your seat, your hold ring, the Paid once
+  stamp). Buttons are solid ink with paper text. Vermilion is never used for small text on paper
+  (3.26:1); ink on paper is 15.47:1, ink-2 on paper 6.45:1.
+- Type: Big Shoulders (band name and big numbers, weight 800-900) and Atkinson Hyperlegible Next
+  (everything you read, 17-20 px). Both OFL, self-hosted Latin WOFF2 subsets. If the owner finds
+  Big Shoulders too narrow, the band name uses Atkinson Hyperlegible Next ExtraBold.
+- One motif, the dot: a free seat is an ink ring, a taken seat a solid ink dot, yours vermilion.
+  The first-screen poster art is the hall itself (432 rings fanning out from the stage), and it
+  becomes the live seat map when the doors open.
+- Square corners, 1.5 px ink rules, faint paper grain on the background only. The ticket is the one
+  inverted object (ink card, paper type) and the only thing with a shadow.
+- Not used: gradients, glass or blur, all-caps eyebrow labels, mono labels, dot-joined meta
+  strings, card grids, emoji, confetti, any flash.
+
+### First screen (390 x 844)
+
+Top bar "Seat Rush" with the "For engineers" switch at the right (44 px hit area). The hall drawing.
+"Pocket Thunder" (Big Shoulders 900, about 84 px), "Tonight at Ninefold Hall", "Get a seat before
+3,000 bots do.", then one full-width 56 px ink button, **Join the queue**, in the lower third, and
+"About a minute. No sign-up." It is complete with the engine asleep.
+
+- Below 700 px of height the drawing shrinks to a band; below 520 px the page scrolls, with the
+  button still in the first view.
+- Landscape: drawing left, text and button right. Never a "rotate your phone" block.
+- Desktop width (the portfolio's default): the hall spreads about 900 px wide behind a 420 px
+  column; the band name grows to about 120 px.
+- The early wake (D22) fires only when the portfolio frames the page, or after the first tap or key
+  press.
+
+### The flow (one action per screen, about 50 s)
+
+| Time | Screen | The one action |
+|---|---|---|
+| 0:00 | First screen | Join the queue |
+| 0:00-0:03 | Waiting room: "Doors open in 3, 2, 1", your dot among 360 bots (or the waking screen) | none |
+| 0:03 | Doors open: the dots shuffle into a line; "You're number 184." | none |
+| 0:04-0:19 | Queue: "183 ahead of you", "Your turn in about 15 seconds", the gate strip, bots behind you | Skip the wait (hidden under 3 s left) |
+| 0:19 | Your turn: the live map, seats left, best seat ringed in vermilion | Take row F, seat 12 (if a bot gets there first, you get the next best) or tap a block, then a seat |
+| 0:25 | Held: bottom sheet over the live map, "Held for you: 1:58" | Pay 48 coins (text button: Pick a different seat) |
+| 0:27-0:31 | "Asking Pretend Bank…" until the engine answers (its 4 s bank timeout) | none |
+| 0:31 | "Your bank timed out." The hall fills with ink; bots that tried your seat are counted live | Try again |
+| 0:36 | "Paid. Charged 48 coins once, not twice." | Get your ticket |
+| 0:39 | The ticket feeds up; the stub fills in from the end-of-show check | Play again (link: See how it works) |
+
+About 35 s with Skip and about 65 s at worst (place 361, no skip). The turn and the hold each last
+2:00, with a 0:30 warning and "More time" (+2:00, up to 10 times). No step asks you to type.
+
+The signature moment is the hold: while the bank stalls, the hall fills with ink seat by seat from
+the server's own changes, a thin ring pulses from your seat for each bot that tries it, and the
+count updates. With reduced motion the seats change without movement and only the count changes.
+
+### "For engineers"
+
+- A switch at the top right of every screen; `#engineers` in the address opens it. On a phone it is
+  a full-height `<dialog>` over the game, which keeps running; Close or Escape returns to the same
+  moment. In frames 960 px or wider it is a side column.
+- Sections: Right now (one sentence about what the server is doing at your step); the five
+  promises, each with how it is kept, the test that checks it (linked) and this show's proof
+  numbers; What runs where (Section 3); Live from the server; Latest load test; Staged on purpose;
+  Read the code; footer.
+- It works with the engine asleep: everything except the live numbers comes from the page.
+- Live numbers come from the Durable Object's copy of the engine report, asked for every 5 s, and
+  only while the visitor has a running show. Otherwise the view says when they were last updated.
+
+### Frame, phone, motion and access
+
+- In the portfolio's iframe (sandbox without `allow-modals`, top navigation or `web-share`): no
+  `alert`, `confirm`, `prompt` or `print`; links open a new tab with `rel=noopener` and say so to
+  screen readers; no Share button; no cookies or storage (the buyer token lives in memory, so a
+  reload starts a new show, and the server ends the old one: one show per visitor); no autofocus or
+  `scrollIntoView` on load; sized to the frame with `dvh`, from 320 x 480 up.
+- Phone: every control at least 44 x 44 px; primary buttons 56 px; on the overview map only the
+  blocks are targets; nothing needs hover, long-press, drag or pinch; safe-area insets,
+  `theme-color #F3EEE4`, pinch-zoom allowed; no sound or vibration.
+- Reduced motion: no moving crowd, rolling digits, shuffle, pulses or ticket feed; states swap
+  instantly or with a 120 ms fade; the hold ring steps once a second. Nothing flashes in any mode.
+- Keyboard: map blocks are buttons ("Front centre, 9 free"); inside a block, seats form a grid
+  (arrows, Home, End, Enter); "Take row F, seat 12" means nobody has to use the map.
+- Screen readers: one polite status region, throttled in the queue to every 10 s plus milestones;
+  focus moves to the new heading at Your turn, the timeout and the ticket, always with
+  `focus({ preventScroll: true })` so the portfolio page never scrolls; if Skip has focus when it
+  hides (under 3 s left), focus moves to the queue heading first; the 0:30 warnings are alerts;
+  seats are named "Row F, seat 12, free".
+- Colour never works alone; focus is a 3 px ink ring with a 2 px paper gap; text zooms to 200%;
+  `lang="en-GB"`; each step sets the page title.
+- Time limits (D19): when the page is hidden (a locked phone, another app), the game sends
+  `POST /away` with `keepalive` and stops polling; the visitor's own turn and hold pause, for up to
+  3 minutes in all per show, and resume at the first poll after the page is visible. On `pagehide`
+  the game sends `leave` with `keepalive`. What is claimed is WCAG 2.2.1's Extend option plus this
+  pause, nothing more.
+- Polling (D14): the page asks for news once a second while visible. Seat states apply as soon as
+  an answer arrives, so the visitor's map is never staler than the last poll; movement (the queue,
+  the crowd, the pulses) is replayed about one second behind the server's timestamps, so it looks
+  continuous.
+- When the box office is closed, the server is full, or the wake failed, the page offers a
+  recorded real show (`results/replays/`, with its date), under a banner that says it is a
+  recording.
+
+## 16. Sources
+
+Checked by the research on 3 Dec 2026, and some again by the review the same day; dates are the
+pages' own. Re-check a source before relying on it for a new decision.
+
+Cloudflare and GitHub:
+
+- Containers GA, 13 Apr 2026: https://developers.cloudflare.com/changelog/post/2026-04-13-containers-sandbox-ga/
+- Scheduling policies (`durable_object`; `default` deprecated; no `max_instances`; image rules),
+  24 Nov 2026: https://developers.cloudflare.com/containers/configuration/scheduling-policy/
+- `durable_object` policy beta, 30 Sep 2026: https://developers.cloudflare.com/changelog/post/2026-09-30-durable-object-scheduling-policy/
+- Get started template, 19 Nov 2026: https://developers.cloudflare.com/containers/get-started/
+- Durable Object container API (`start()` options, `monitor()`, `setInactivityTimeout()`,
+  `getTcpPort()`), 30 Nov 2026: https://developers.cloudflare.com/containers/api/durable-object-container/
+- Migrating off `@cloudflare/containers`, 9 Nov 2026: https://developers.cloudflare.com/containers/guides/migrate-to-durable-object-container-api/
+- `Container` class maintained to 31 Dec 2026, 30 Sep 2026: https://blog.cloudflare.com/faster-agent-sandboxes/
+- Image management and deploys (Docker needed only to build), 30 Nov and 22 Sep 2026:
+  https://developers.cloudflare.com/containers/guides/image-management/ and https://developers.cloudflare.com/containers/guides/deploy/
+- Local development needs Docker, 24 Nov 2026: https://developers.cloudflare.com/containers/guides/local-dev/
+- Limits and instance types, 30 Nov 2026: https://developers.cloudflare.com/containers/platform/limits/
+- Containers pricing (CPU on active use; egress tiers), 13 Nov 2026: https://developers.cloudflare.com/containers/pricing/
+- Architecture and FAQ (cold starts, ephemeral disk, no maximum runtime), 24 Nov 2026:
+  https://developers.cloudflare.com/containers/concepts/architecture/ and https://developers.cloudflare.com/containers/faq/
+- Workers pricing ($0.30 per million requests past 10 million; static assets free), 18 Nov 2026:
+  https://developers.cloudflare.com/workers/platform/pricing/
+- Durable Objects pricing (duration on 128 MB, 400,000 GB-s included; alarms are requests;
+  pending I/O keeps an object in memory), 13 Nov 2026: https://developers.cloudflare.com/durable-objects/platform/pricing/
+- Durable Object location hints (only the first `get()` honours one; objects don't move):
+  https://developers.cloudflare.com/durable-objects/reference/data-location/
+- Durable Object alarms (up to 6 retries, then none until the next `setAlarm()`), 18 Nov 2026:
+  https://developers.cloudflare.com/durable-objects/api/alarms/
+- Rate Limiting binding, 12 Nov 2026: https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/
+- Spend limits (Workers and Durable Objects; block or alert; account-wide per billing period),
+  13 Nov 2026: https://developers.cloudflare.com/changelog/post/2026-11-13-spend-management/
+- Workers Logs (`invocation_logs`, 7-day retention): https://developers.cloudflare.com/workers/observability/logs/workers-logs/
+- Wrangler configuration (`images.<name>.build_context` defaults to the Dockerfile's folder;
+  `compatibility_date` required): https://developers.cloudflare.com/workers/wrangler/configuration/
+- Observability pricing, 11 Nov 2026: https://developers.cloudflare.com/observability/pricing/
+- `wrangler containers` commands: https://developers.cloudflare.com/workers/wrangler/commands/containers/
+- Workers Builds Docker bug (open): https://github.com/cloudflare/developer-platform/issues/137
+- Token permissions that worked for container deploys (third-party, Sep 2026):
+  https://github.com/jasonkolodziej/anemoi/pull/174 and https://github.com/info-rbp/ProInspect-Booking-Portal-Application/pull/6
+- GitHub runner image (Docker 28, Java 25.0.5, Maven 3.10.2), 22 Nov 2026:
+  https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
+- GitHub-hosted runner sizes: https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+
+Java and PostgreSQL:
+
+- Spring Boot 4.2.0, 19 Nov 2026: https://spring.io/blog/2026/11/19/spring-boot-4-2-0-available-now/
+- Boot 4.2 requirements and managed versions: https://docs.spring.io/spring-boot/system-requirements.html and
+  https://docs.spring.io/spring-boot/appendix/dependency-versions/coordinates.html
+- Actuator on a separate management port: https://docs.spring.io/spring-boot/reference/actuator/monitoring.html
+- Temurin 25 for Windows and checksums: https://api.adoptium.net/v3/assets/latest/25/hotspot?os=windows&architecture=x64&image_type=jdk
+  and https://adoptium.net/installation/ci-scripts/
+- Maven 3.10.2 and the Wrapper: https://maven.apache.org/download.cgi and https://maven.apache.org/wrapper/
+- AOT cache in Boot: https://docs.spring.io/spring-boot/reference/packaging/aot-cache.html
+- Native images in Boot 4.2: https://docs.spring.io/spring-boot/how-to/native-image/developing-your-first-application.html
+- GraalVM Community releases: https://www.graalvm.org/release-calendar/
+- Start-up benchmarks (2 vCPU), 12 Oct 2026: https://ankurm.com/spring-boot-jdk-aot-cache-jep-514-515-startup-benchmarks/;
+  Paketo, 4 May 2026: https://blog.paketo.io/posts/spring-boot-performance/; start-up against CPU
+  limits, 2023: https://piotrminkowski.com/?p=14406
+- JDK 25 GC ergonomics: https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html
+- Virtual threads in Boot: https://docs.spring.io/spring-boot/reference/features/spring-application.html
+- `@Retryable` and `@ConcurrencyLimit`: https://docs.spring.io/spring-framework/reference/core/resilience.html
+- PostgreSQL isolation and `SKIP LOCKED`: https://www.postgresql.org/docs/current/transaction-iso.html and
+  https://www.postgresql.org/docs/current/sql-select.html
+- Idempotency-Key header, draft -09, 21 Nov 2026: https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/
+- Idempotency design background, 2017: https://brandur.org/idempotency-keys
+- Single-writer design (LMAX), 2011: https://martinfowler.com/articles/lmax.html
+- zonky embedded-postgres: https://github.com/zonkyio/embedded-postgres
+- Testcontainers PostgreSQL: https://java.testcontainers.org/modules/databases/postgres/
+- jqwik release notes: https://jqwik.net/release-notes.html
+
+The game:
+
+- The portfolio's viewer sandbox and phone frame: the portfolio repo's `src/showcase/SiteViewer.tsx`
+  (read 3 Dec 2026). Its library cards (`src/showcase/LibraryCard.tsx`) load live previews on
+  hover, so Seat Rush is listed under Integrations only, which shows static thumbnails.
+- Sandboxed iframes: https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe
+- Safari blocks third-party cookies: https://webkit.org/tracking-prevention/
+- Shuffling a pre-queue at event start: https://blog.cloudflare.com/waiting-room-event-scheduling/
+- WCAG 2.2 and Timing Adjustable: https://www.w3.org/TR/WCAG22/ and
+  https://www.w3.org/WAI/WCAG22/Understanding/timing-adjustable.html
+- Fonts: https://github.com/xotypeco/big_shoulders and Atkinson Hyperlegible Next on Google Fonts (OFL)
+
+## Appendix A. Copy deck
+
+From the game research, with every `[confirm]` settled by this design. `{Braces}` are filled from
+the server, the Durable Object or `shared/show-settings.json`. British spelling, sentence case,
+timers as m:ss. Lines marked *(new)* were added by this design, and *(review)* by its revision.
+All copy lives in one file in the game, so names can change in one place.
+
+### Everywhere
+
+- Seat Rush: get a seat before the bots do *(tab title)*
+- A one-minute ticket rush. Queue with 3,000 bots, pick a seat, survive a bank timeout and leave
+  with a ticket. A live Java server keeps it fair. *(link preview)*
+- Seat Rush
+- For engineers
+- Seat Rush needs JavaScript to run.
+
+### First screen
+
+- Pocket Thunder
+- Tonight at Ninefold Hall
+- Get a seat before {3,000} bots do.
+- Join the queue
+- About a minute. No sign-up.
+- The hall: {432} seats in nine blocks facing the stage. *(drawing alt text)*
+
+### Waking and limits
+
+- Waking up the ticket server…
+- {4} seconds
+- It sleeps when no one is playing, so it costs nothing while idle. It usually wakes in about {N}
+  seconds. *(second sentence only when a measured wake exists)*
+- While you wait, here's what it promises:
+- A fair queue. Nobody can push in.
+- An honest wait time.
+- Your seat is held while you pay.
+- You're charged once, even if the bank times out.
+- No seat is ever sold twice.
+- Ready.
+- Still waking. That's slower than usual.
+- The ticket server didn't wake up.
+- Try again
+- See how it works
+- Watch a recorded show *(review; only once a recording exists)*
+- A recording of a real show on {3 Dec 2026}. Nothing here is live. *(review; banner)*
+- The ticket server is already running {2} shows, the most it runs at once. Trying again in {30}
+  seconds. *(review; replaces a start-time estimate the server had no basis for)*
+- The ticket server is restarting. Trying again in {30} seconds. *(review; `engine_restarting`)*
+- That's {10} shows this hour, the most the server runs for one visitor. The next one is free in
+  {12} minutes.
+- That's {30} minutes of shows today, the most the server runs for one visitor. You can play again
+  after {8:00 am}. *(review; `visitor_daily_limit`, the visitor's local time)*
+- You're offline. Seat Rush needs the internet to reach its ticket server.
+- The box office has closed for today. *(new)*
+- The ticket server runs for about {3} hours a day to keep its bill small. It opens again at
+  {8:00 am}. *(new; the visitor's local time)*
+
+### Waiting room and doors
+
+- Doors open in
+- {3}
+- {360} bots are waiting with you.
+- Doors open!
+- You're number {184}.
+- Everyone already waiting got a random place, so being fast didn't help the bots.
+
+### Queue
+
+- {183}
+- ahead of you
+- Your turn in about {15} seconds
+- Worked out from how fast the line is moving right now. *(`estimateBasis: measured`)*
+- Worked out from the gate's speed: {12} buyers a second. *(review; `gate_rate`, before the line
+  has moved for 2 seconds)*
+- Can't estimate right now: the line is waiting for seats to free up. *(review; `none`)*
+- {2,416} bots behind you, and counting.
+- Everyone else in line is a bot run by the server. Same rules as you.
+- Skip the wait
+- Fast-forwards the queue. You keep your place.
+- Fast-forwarding…
+- You're next.
+- You're first in line.
+- There may be no seats left by your turn. *(new; when `likelySoldOutBeforeYou`)*
+
+### Your turn
+
+- Your turn. Pick a seat.
+- {212} seats left
+- Stage
+- Front left / Front centre / Front right / Middle left / Middle centre / Middle right / Back left /
+  Back centre / Back right
+- {Front centre}, {9} free
+- Free / Taken / Yours
+- Take row {F}, seat {12}
+- Best seat left. Or tap a block to choose.
+- Back to the whole hall
+- A bot got row {F}, seat {12} first, so you got row {F}, seat {14}. *(review; `fellBack`)*
+- A bot got row {F}, seat {12} first. Next best: row {F}, seat {14}. *(a seat picked on the map)*
+- Just taken. Pick another.
+- Still there? Your turn ends in {0:30}.
+- More time
+- Your turn ran out, so your place went to the next buyer. The bots get the same rule.
+- Sold out. Every seat went before your turn.
+- Play again
+
+### Held
+
+- Row {F}, seat {12}
+- {Front centre}
+- 48 coins
+- Held for you: {1:58}
+- Pay 48 coins
+- Pretend Bank. Pretend money.
+- Pick a different seat
+- Your hold ends in {0:30}.
+- Your hold ran out, so the seat went back on sale.
+- Pick another seat
+- Your hold ran out, so the seat went back on sale. Your payment has been refunded. *(review;
+  `refund.status: refunded`)*
+- Your hold ran out, so the seat went back on sale. Your payment will be refunded in a moment.
+  *(review; `will_refund`; the screen changes to the line above when the state shows the refund)*
+
+### Paying and the timeout
+
+- Asking Pretend Bank…
+- Your bank timed out.
+- Pretend Bank didn't answer in time.
+- Your seat is still held: {1:54}
+- {14} bots have tried to take it. / No bot has tried for it yet.
+- Try again
+- You won't pay twice. We caused this timeout on purpose; what happens next is the real server at
+  work. *(`staged: true`)*
+- You won't pay twice. This timeout wasn't staged: the server was slow. Trying again works the
+  same way. *(review; `staged: false`)*
+- Checking with Pretend Bank…
+- Paid.
+- Charged 48 coins once, not twice.
+- Your first try did reach the bank. Its answer came back too late, so the retry found that payment
+  instead of making a new one. *(`settledBy: retry`; review: the answer was late, not lost)*
+- Pretend Bank sent word that your first try went through, so trying again just fetched your
+  ticket. *(review; `settledBy: callback` after Try again)*
+- Pretend Bank confirmed your first try, so you didn't need to try again. *(review; `callback`
+  while the visitor waited)*
+- The server checked with Pretend Bank and found your first try had gone through. *(review;
+  `settledBy: reconciler`)*
+- {37} bots tried for your seat while you paid. It stayed yours. / No bot tried for your seat this
+  time.
+- Get your ticket
+
+### Ticket
+
+- Pocket Thunder
+- Ninefold Hall
+- Tonight, {Thu 3 Dec 2026}. Doors 8 pm.
+- Row {F} / Seat {12} / {Front centre}
+- Admit one
+- Paid once *(stamp)*
+- Ticket {7Q4-F12}
+- Bought at {14:52}
+
+### Result (on the stub)
+
+- Selling the last seats… {23} left.
+- {432} seats sold in {46} seconds. *(wall-clock time, `durationWallMs`)*
+- None sold twice. *(only when the check found no second ticket refused and no seat record that
+  disagrees with its ticket)*
+- Your wait: we said {15.0} seconds, it took {17.1}.
+- Variants:
+  - {430} of {432} seats sold in 3 minutes.
+  - {432} seats sold in {31} seconds, part of it fast-forwarded. *(review; after Skip)*
+  - Your wait in queue time: we said {15.0} seconds, it took {17.1}. *(after Skip)*
+  - You didn't have to wait.
+  - We couldn't estimate your wait. *(review; no estimate)*
+  - The database refused {1} second ticket for a seat. That's a bug in the first safeguard, and
+    the server has logged it. *(review)*
+  - {1} seat's record doesn't match its ticket. That's a bug, and the server has logged it.
+    *(review)*
+  - {1} buyer was charged twice. That's a bug, and the server has logged it. *(new)*
+  - {1} ticket doesn't have exactly one payment behind it. That's a bug, and the server has
+    logged it. *(review)*
+  - The double-sale check didn't finish, so we can't say.
+- Play again
+- See how it works
+
+### Problems
+
+- Lost touch with the ticket server. Trying again…
+- Your seat stays held until {14:54}.
+- The ticket server hit a problem and stopped this show.
+- Your show ended while you were away. *(new; `quiet`)*
+- This show ended because a new one started on your connection. *(review; `replaced`)*
+- The ticket server reached its time limit for today and stopped this show. *(review; budget stop)*
+- Error {id} *(engineer view only)*
+
+### Screen reader only
+
+- Doors open. You're number {184}. Your turn in about {15} seconds.
+- {100} ahead of you. About {8} seconds.
+- Your turn. Suggested seat: row {F}, seat {12}.
+- Row {F}, seat {12} is held for you for 2 minutes.
+- Paid. Charged 48 coins once.
+- Your ticket: Pocket Thunder at Ninefold Hall, tonight. Row {F}, seat {12}. Paid once.
+- {432} seats sold in {46} seconds. None sold twice. Your wait: we said {15} seconds, it took {17}.
+- (opens in a new tab)
+
+### For engineers
+
+- How Seat Rush works
+- The game runs in your browser. Every decision about the queue, the seats and the payments is made
+  by a Java server, and every number about your show comes from it. *(changed from "every number
+  here": the wake time and the load test come from elsewhere and are labelled)*
+
+Right now:
+
+- The server is asleep. It wakes when someone plays.
+- The server is starting up.
+- The server is restarting. It will take new shows in a moment. *(review)*
+- Your show has {432} seats and {3,000} bots. The doors open in a moment.
+- You're in the queue. Your wait is your place in line divided by how fast buyers are leaving it.
+- You and {38} bots are picking seats right now. When two go for the same seat, only one gets it.
+- Your seat is held. Your payment carries a one-time key, so trying again can't charge you twice.
+- Your show is over. These are its numbers.
+- This is a recording of a show on {3 Dec 2026}. Its numbers are that show's. *(review)*
+
+Promises, and how they're kept:
+
+- A fair queue. Nobody can push in, and being fast before the doors open doesn't help.
+  - How it's kept: Everyone in the waiting room gets a random place when the doors open; after
+    that it's first come, first served. Each buyer holds one place, and the gate only lets someone
+    in while there are more free seats than buyers choosing.
+  - This show: {3,001} buyers queued. Rechecked in the database after the show: {0} let in out of
+    order. *(review: recomputed from places and admission order, not the gate's own count)*
+- An honest wait time. The wait you see is worked out, not made up.
+  - How it's kept: Your place divided by how many buyers left the queue per second over the last
+    {10} seconds. Every buyer's first estimate is saved and compared with their real wait.
+  - This show: half the estimates were within {1.8} seconds, and 9 in 10 within {4.0}. Waits that
+    were fast-forwarded are counted apart: half within {6.1} seconds. *(review)*
+- Your seat is held while you pay. Once you take a seat, nobody else can buy it for 2 minutes.
+  - How it's kept: A hold is one database update that only succeeds if the seat is free or its
+    hold has run out. Holds that run out go back on sale.
+  - This show: bots tried held seats {612} times and got none of them.
+- You're charged once. If the bank's answer comes back too late and you try again, you aren't
+  charged again.
+  - How it's kept: Each payment gets a key when you first press Pay. A retry sends the same key,
+    and Pretend Bank returns the first result for that key instead of charging again. The database
+    allows one payment per hold, and every way a payment can finish goes through one locked step.
+  - This show: {214} payments retried. Charged twice: {0}. Tickets without exactly one payment
+    behind them: {0}. Both come from comparing the bank's records with the server's. *(review)*
+- No seat is sold twice. Two buyers can't end up with the same seat.
+  - How it's kept: A seat moves from free to held to sold only in a single database update that
+    checks its current state, and the database refuses a second ticket for the same seat. After
+    every show the server checks every sold seat against its ticket.
+  - This show: buyers tried a seat someone already had {4,212} times, and at least {37} times two
+    went for the same seat at the same moment. The database had to refuse a second ticket {0}
+    times. Seats whose record and ticket disagree: {0}. *(review: "at once" was not what the old
+    count measured)*
+  - The database can't store two tickets for one seat, so counting them would prove nothing. We
+    count how often it had to refuse one. *(review)*
+- Checked by {test name} *(link; each number links to the test that shows it can be non-zero on a
+  broken path)*
+
+What runs where:
+
+- Your browser: the screens and the animation. It shows what the server says and decides
+  nothing. While you play, it asks the server for news about once a second. *(review: was twice)*
+- Cloudflare Worker: sends you this page, turns away requests that break the rules, and passes the
+  rest on. *(review)*
+- Cloudflare Durable Object: one small program that wakes the Java server and puts it to sleep,
+  keeps the daily time limit and the per-visitor limits, and passes your requests to the server.
+  *(review)*
+- Cloudflare Container: Java 25, compiled ahead of time (GraalVM native image), and Spring Boot.
+  The queue, seat holds, payments, the bots and Pretend Bank run here. *(review; says "on the JVM"
+  if D5 falls back)*
+- Pretend Bank: a fake bank inside the same Java server, on a port only the server itself can
+  reach. The server calls it over HTTP and stops waiting after 4 seconds. *(new)*
+- Database: PostgreSQL 18, inside the same container. Each wake starts with an empty database, and
+  nothing is kept after the server sleeps, so it doesn't wait for each write to reach the disk.
+  The guarantees come from its locks and rules, not from surviving a crash. *(review)*
+- The Java server sleeps {5} minutes after the last show ends and wakes in about {N} seconds (the
+  middle of its last {20} wakes, latest {date}).
+- It runs on a {basic} instance: {a quarter} of a processor and {1 GiB} of memory. Java sees {1}
+  processor and uses the {Serial} garbage collector. *(new; from the engine's start-up log)*
+- Limits that keep the bill bounded: 1 container, at most {2} shows at once and one per visitor,
+  {10} shows an hour and {30} minutes a day per visitor, bots stop within 3 minutes, the server
+  sleeps {5} minutes after the last show, and it runs for about {3} hours a day at most. *(changed:
+  "every show ends within 3 minutes" is untrue once a visitor asks for more time)*
+
+Live from the server:
+
+- Server: awake for {3} minutes / Server: asleep / Server: waking up / Server: restarting
+- This show: In the queue {1,204} / Seats sold {388} of {432} / Tried a taken seat {4,212} / Same
+  seat, same moment {37} / Payments retried {214} / Second tickets refused {0} *(review)*
+- Since the server woke: {6} shows, {18,006} buyers, {0} second tickets refused. *(review)*
+- Shows running now: {2}
+- Speed: 95 in 100 seat requests answered within {12} ms, measured inside the server.
+- Updated {4} seconds ago.
+- Live numbers pause when you have no show running. *(review)*
+
+Latest load test:
+
+- Not run yet.
+- {date}, on a GitHub runner, with the server held to {a quarter} of a processor and {1 GiB}:
+  {2,000} buyers for {432} seats in {2 min 10 s}. Second tickets refused: {0}. Charged twice: {0}.
+  95 in 100 seat requests answered within {18} ms; polls are measured apart. *(review)*
+- The test ran on the same machine as the server, outside its limits. It was built from the same
+  code as the live server, not the same build. *(review)*
+- Raw results
+- Run it yourself
+
+Staged on purpose:
+
+- Your first payment always times out. Pretend Bank takes the money, then holds back its answer
+  until the server has stopped waiting. The retry and the single charge are the real server code.
+  If a payment times out without being staged, the page says so. *(review: last sentence)*
+- Pretend Bank sends each message twice, a few seconds apart, and sends its message about a late
+  payment 10 seconds after its late answer, so your retry usually gets there first. *(review)*
+- The bots are simulated buyers. They follow the same rules as you and go through the same booking
+  code, without the network. Each one waits {1 to 4} seconds before choosing, prefers seats near
+  the stage, and {8 in 100} have a payment time out and retry.
+- Bots see the seat map up to a second late, as a real app would, which is why they often go for
+  seats already taken. Your map is about as fresh: it updates once a second. If your suggested seat
+  goes first, the server gives you the next best in the same request. *(new; review: last two
+  sentences)*
+- This show's seed is {81273}. It fixes the bots' plans, not who wins each race, so the same seed
+  won't replay a show exactly. *(new)*
+
+Read the code:
+
+- The whole project on GitHub / The queue / Seat holds / Payments and Pretend Bank / The
+  double-sale check / The bots / The load test / Tests for the five promises
+- Close
+- An independent, open-source project. The band, the hall, the bank and the bots are made up. No
+  real money changes hands.
+
+## Review notes
+
+A design review on 3 Dec 2026 raised four must-fix issues and sixteen others. The four must-fix
+issues are resolved above: one `settle()` for every path that finishes a payment (D36, 6.4);
+`show_id` on every statement that uses `:now`, checked by a test (D10, 6.3); separate ports, so
+nothing depends on the address container traffic comes from (D37, Section 9); and idleness decided
+by the engine, with status and stats requests never counting (D23). The other issues were adopted
+as the review proposed, except for these, kept for the reasons given:
+
+- **Rate limits keyed by buyer token** (so that two people behind one office address don't share a
+  limit): not adopted. With one running show per visitor (D15), one address has at most one show,
+  which polls about 60 times a minute against a limit of 240. Keys taken from tokens would also
+  give every forged token a fresh bucket and let a flood through to the Durable Object and the
+  engine. The cost of the rule: two people on one network can't play at the same moment.
+- **Keeping the buyer token in sessionStorage so a reload resumes the show**: not adopted. The page
+  promises no storage. One show per visitor, plus `leave` on `pagehide`, frees the slot instead; a
+  reload starts a new show, as before.
+- **Long polling**: not adopted. A request held open keeps the Durable Object billed for duration
+  and holds a connection through two proxies. Polling once a second halves the requests instead.
+- **Resolving the suggested seat on the server**: adopted only for the "Take row F, seat 12" button
+  (`fallback: "next_best"`). A seat picked on the map is taken exactly as picked, and bots keep
+  their one-second-old snapshot, so their races stay real.
+- **The load test's machine**: the engine runs under the live limits (`--cpus=0.25
+  --memory=1g`) rather than unthrottled with a label, so the number describes the live size. The
+  deployed binary is a separate build of the same commit and Dockerfile; the page says so rather
+  than calling it the tested image. Deploying the tested image by digest is listed under Later in
+  `TASKS.md`.
+- **The continuous-uptime cap**: adopted at 45 minutes, as a drain rather than a hard stop, so it
+  never cuts a show short; the hard stop belongs to the daily budget. The 10-minute rule of D23
+  also stops an engine that wrongly reports a running show.
+- **Request floods**: no guard in this design bounds them, as the review says. Blocking spend
+  limits (account-wide), a separate account, or alerts only is the owner's choice in M9; Section
+  10 recommends blocking limits.

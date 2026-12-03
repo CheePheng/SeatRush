@@ -1,0 +1,50 @@
+package dev.seatrush.engine;
+
+import java.util.List;
+
+import dev.seatrush.engine.testdb.WithTestDatabase;
+import org.junit.jupiter.api.Test;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.simple.JdbcClient;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@WithTestDatabase
+@SpringBootTest
+class EngineApplicationTests {
+
+	@Autowired
+	private JdbcClient jdbc;
+
+	@Test
+	void contextLoads() {
+	}
+
+	@Test
+	void runsOnPostgreSql18() {
+		String version = this.jdbc.sql("SELECT version()").query(String.class).single();
+		System.out.println("SELECT version() = " + version);
+		assertThat(version).startsWith("PostgreSQL 18");
+	}
+
+	@Test
+	void storesTextAsUtf8() {
+		// initdb takes the machine's locale (a Windows code page on Windows); the encoding must
+		// still be UTF-8, as on the production PostgreSQL.
+		assertThat(this.jdbc.sql("SHOW server_encoding").query(String.class).single()).isEqualTo("UTF8");
+	}
+
+	@Test
+	void flywayAppliedTheBaseline() {
+		List<String> applied = this.jdbc.sql("""
+				SELECT version FROM flyway_schema_history
+				WHERE success AND version IS NOT NULL
+				ORDER BY installed_rank""").query(String.class).list();
+		assertThat(applied).containsExactly("1");
+		String note = this.jdbc.sql("SELECT note FROM schema_baseline WHERE id = 1").query(String.class).single();
+		assertThat(note).isEqualTo("Seat Rush engine schema");
+	}
+
+}

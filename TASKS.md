@@ -1,0 +1,604 @@
+# TASKS
+
+Last updated: 2026-12-03 (M1 built and checked, one check waits for port 8080; M2 next).
+
+## Status
+
+- 2026-12-03: project created with `CLAUDE.md` (rules and the owner's decisions) and this file.
+- 2026-12-03: design done. `ARCHITECTURE.md` was written from three research reports (Cloudflare
+  Containers, the Java stack, the game), with sources checked as of 3 Dec 2026. Section 14 lists
+  what is still unknown and the milestone that settles it. No code yet.
+- 2026-12-03: design reviewed and revised. The review found four must-fix gaps: payments finished
+  by a slower path taking the refund branch, a hold sweeper without a show filter, a readiness
+  probe aimed at loopback-only endpoints, and an idle stop that engineer-view polling defeats. All
+  four are resolved in `ARCHITECTURE.md` (D36, D10, D37, D23), most of the other sixteen issues
+  were adopted, and the few disagreements are recorded in its Review notes. The decision log now
+  runs D1 to D38. No code yet.
+- 2026-12-03: M1 built and checked on this machine: the portable JDK, the Maven Wrapper, the
+  engine skeleton, the test database extension and the dev engine. Every "Done when" item passed
+  except one, which could not run as written: another program on this machine listens on
+  `127.0.0.1:8080`, so the dev engine's API port was moved to 18080 for the check (details under
+  Verified). Rerun that check on 8080 when the port is free. Next: M2.
+
+### Verified
+
+All of M1's results come from runs on 2026-12-03 (times in +08:00) on this Windows 11 machine,
+from Windows PowerShell 5.1 after `. .\scripts\env.ps1`. They describe this machine, not
+production.
+
+- JDK (17:06): `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-jdk.ps1`.
+  The Adoptium API redirected to `OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip`, build
+  25.0.5.1+2 (the build the research saw), 141,295,462 bytes. The setup log
+  (`.tools/jdk-download-20261203-170634/setup-jdk.log`) shows the published SHA-256 (from the
+  `.sha256.txt`) and the one `Get-FileHash` computed, both
+  `849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b`. Installed at `.tools/jdk-25`.
+- `java -version`: `openjdk version "25.0.5.1" 2026-11-17 LTS`, `OpenJDK Runtime Environment
+  Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)`.
+- `.\mvnw.cmd -v`: `Apache Maven 3.10.2 (61b8bc355f4c4325463c22aa9afe4e7811a290f8)`, `Java
+  version: 25.0.5.1, vendor: Eclipse Adoptium`. The wrapper is 3.3.4, script-only; its `mvnw` and
+  `mvnw.cmd` match Maven Central's `maven-wrapper-distribution-3.3.4-only-script.zip` (line
+  endings aside), whose SHA-1 matched Central's. It checks the Maven zip against
+  `distributionSha256Sum` `7d69999d218e025cf1c14691ba748a09706e47999bd505009403cef9d757c2df`,
+  computed from a download whose SHA-1 and SHA-512 matched the ones Central publishes (Central
+  publishes no SHA-256 for it).
+- Versions resolved (`.\mvnw.cmd -B -pl engine dependency:list -DincludeScope=test`): Spring Boot
+  4.2.0, Spring Framework 7.1.0, Tomcat 11.0.27, HikariCP 7.1.0, Flyway 12.11.0, PostgreSQL JDBC
+  42.7.14, JUnit 6.1.3, Testcontainers 2.0.5, zonky embedded-postgres 2.2.2 with binaries 18.7.0,
+  native-maven-plugin 1.1.18.
+- `.\mvnw.cmd -B verify`, started 17:35:27 with `engine/target` deleted first: BUILD SUCCESS, 7
+  tests, 0 failures. `EngineApplicationTests`: the context loads; `SELECT version()` returned
+  `PostgreSQL 18.7 on x86_64-windows, compiled by msvc-19.44.35229, 64-bit`; `server_encoding`
+  is UTF8; Flyway's history holds V1 and nothing else, and V1's table has its row.
+  `ManagementPortTests` (random ports): health `UP` on the management port, with no details, and
+  readiness `200`; `/actuator/health` `404` on the API port; info, env, beans, configprops,
+  metrics, loggers, threaddump and heapdump `404` on the management port. Run time: Maven's
+  "Total time: 17.115 s", 18.6 s wall clock (`Measure-Command`). Inside it, zonky's initdb took
+  4.261 s and the server start 0.685 s.
+- Dev engine (17:36:07): `.\mvnw.cmd -B spring-boot:test-run
+  "-Dspring-boot.run.arguments=--server.port=18080"`, then a Node `fetch`:
+  `http://localhost:8081/actuator/health` answered `200`
+  `{"groups":["liveness","readiness"],"status":"UP"}` and the script printed `UP`;
+  `http://localhost:18080/actuator/health` answered `404` (Spring's JSON error). Spring logged
+  "Started EngineApplication in 2.189 seconds (process running for 7.534)": this Windows machine,
+  JVM; the process time includes starting the embedded PostgreSQL.
+- Not checked as written: `/actuator/health` on 8080 itself. The plain `.\mvnw.cmd
+  spring-boot:test-run` (17:23) stopped with "Web server failed to start. Port 8080 was already
+  in use.", because another program on this machine listens on `127.0.0.1:8080`, and it was not
+  stopped. The engine then stopped its PostgreSQL by itself.
+- `git check-ignore .tools engine/target` printed `.tools` and `engine/target`.
+- zonky's Windows PostgreSQL 18 binaries run here (the Section 14 unknown is settled). The
+  research's read-only check had found the Visual C++ 2013 runtime installed (`msvcr120.dll`,
+  `msvcp120.dll`); whether the binaries need it was not tested.
+
+### Found in M1 (2026-12-03), for later sessions
+
+- A new Windows PowerShell window here has the Restricted execution policy: run
+  `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in it (that window only) before
+  `. .\scripts\env.ps1`.
+- Flyway's parent POM (`flyway-parent-12.11.0`) declares two more repositories (GitHub Packages
+  and a vendor feed). Maven contacted both (each answered 401) until `.mvn/settings.xml` mirrored
+  everything to Maven Central. `env.ps1` passes those settings and a local repository in
+  `.tools/m2/repository`; nothing was written to `%USERPROFILE%\.m2`.
+- Boot 4.2 serves the liveness and readiness groups under `/actuator/health` without a setting.
+- Mockito attached its agent at run time, which JDK 25 warns that future JDKs will refuse.
+  Surefire now loads it with `-javaagent`, as Mockito's documentation says. One harmless JVM
+  notice remains in test runs: "Sharing is only supported for boot loader classes because
+  bootstrap classpath has been appended".
+- By default zonky put its data directory, and an empty `embedded-pg` folder, in the system temp
+  folder. Both now live in `engine/target/embedded-pg`.
+- Stopping the dev engine. A normal JVM exit was tested (a run with
+  `--spring.main.web-application-type=none`, 17:34): the shutdown hook closed the engine, then
+  stopped PostgreSQL, and none was left. Ctrl+C could not be tested from the agent's shell (its
+  child processes ignore Ctrl+C). A forced stop (`taskkill /T /F`) or closing the console window
+  ends the JVM before the hook runs and left 9 `postgres` processes; the next `.\mvnw.cmd -B
+  verify` (17:32) logged "Stopping a PostgreSQL left behind in ..." and none was left.
+- `-Dseatrush.test.db=testcontainers` reaches the Testcontainers branch: Testcontainers 2.0.5
+  stopped with "Could not find a valid Docker environment", as expected with no Docker here (17:32).
+  Its first real run is in CI (M7).
+- The root `pom.xml` declares `spring-boot-maven-plugin`, skipped, because a goal given by prefix
+  from the root also runs on the aggregator. Without it, `spring-boot:test-run` ran the dev engine
+  and then failed on the root with "No plugin found for prefix 'spring-boot'" (17:34). M8a's
+  `native:compile` from the root needs the same or `-pl engine` (`ARCHITECTURE.md` Section 9).
+- In the agent's shell, `cmd /c` needs `.\mvnw.cmd`, not `mvnw.cmd`
+  (`NoDefaultCurrentDirectoryInExePath` is set).
+- zonky embedded-postgres 2.2.3 is on Maven Central (its metadata was updated 2026-11-21). M1 used
+  2.2.2, as planned; 2.2.3 was not evaluated.
+
+### Checked in Cloudflare's docs on 3 Dec 2026 (reading only, nothing run)
+
+- `ctx.container.start()`: presets `lite` (the default), `basic`, `standard-1` to `standard-4`,
+  or a custom `{ vcpu, memoryMib, diskMb }` in which `memoryMib` and `diskMb` must be positive
+  integers; nothing is said about `vcpu`.
+- A pending `monitor()` keeps the Durable Object in memory until the container exits or for up to
+  15 minutes; it rejects with an `exitCode` on a non-zero exit.
+- With `setInactivityTimeout()` set, any request the Durable Object handles keeps the container
+  running; nothing documents which source address the container sees for `getTcpPort()` traffic.
+- Only the first `get()` of an object honours `locationHint`, and objects don't move.
+- An alarm handler that keeps throwing is retried up to 6 times, then not again until the next
+  `setAlarm()`; `getAlarm()` returns null when none is set.
+- Spend limits cover Workers and Durable Objects (not Containers), can block or only alert, apply
+  account-wide per billing period, and can be passed before the block takes effect.
+- `images.<name>.build_context` defaults to the Dockerfile's folder; `compatibility_date` is
+  required; `observability.logs.invocation_logs: false` turns invocation logs off (kept 7 days on
+  Workers Paid).
+- Prices: Worker requests $0.30 per million past 10 million; Durable Object duration billed on
+  128 MB with 400,000 GB-s included, then $12.50 per million GB-s; alarms count as requests;
+  container egress 1 TB included in North America and Europe, 500 GB elsewhere; the Containers
+  pricing page states nothing about registry storage.
+
+### Settled by the design (the old "Next steps")
+
+- Build and deploy route from this Docker-less machine: GitHub Actions with
+  `cloudflare/wrangler-action@v4`, approved by the owner per deploy (D28). Not Workers Builds.
+- Cloudflare Containers: `durable_object` scheduling policy, one container whose Durable Object is
+  created with a location hint, `basic` instance, an idle stop decided from the engine's report, a
+  daily budget of about 3 hours, a 45-minute uptime drain, and prices and worst cases at full CPU
+  (D2 to D4, D22 to D24, D35, Section 10).
+- Java stack: Java 25, Spring Boot 4.2.0, Maven Wrapper, PostgreSQL 18 inside the container,
+  native image, tests on real PostgreSQL without Docker here (D1, D5 to D11, D29).
+- Payments: one `settle()` for the bank's answer, the retry, the callback and the reconciler; void
+  tombstones; Pretend Bank on its own loopback port and pool (D13, D36, D37, 6.4).
+- Account: Workers Paid has been active since 2026-09-06 (CLAUDE.md), so the old step "ask the
+  owner to upgrade" is gone. The Workers AI audit was done on 2026-12-03 (CLAUDE.md). Whether
+  another app on the account uses Containers or Durable Object duration, which would share the
+  included amounts, is checked in M9.
+- The game: `ARCHITECTURE.md` Section 15 and Appendix A (copy deck).
+
+### Open owner decisions (both needed before M9's deploy)
+
+- How request floods are bounded (`ARCHITECTURE.md` Section 10): blocking spend limits on Workers
+  and on Durable Objects at a catastrophe level, for example $25 each, which would stop every
+  Worker on the account, the portfolio included, if reached (recommended); a separate Cloudflare
+  account for Seat Rush (another $5 plan); or alerts only.
+- The Durable Object's location hint: `apac`, unless most visitors are expected from another
+  region (D35). It cannot be changed later without renaming the object.
+
+## Milestones
+
+Each milestone is meant to fit one session. At the end of each:
+
+- Move what was verified into Status, with the commands run, the numbers and their dates.
+- Update `ARCHITECTURE.md` where a measurement or a finding changes a decision, and say why.
+- Never fabricate, round up or hand-edit a number. If something was not run, say so.
+- Ask the owner before any public deploy, any spend beyond the approved plan, creating or
+  publishing a repo, and adding or changing secrets (CLAUDE.md). Owner actions are listed in the
+  milestone that needs them.
+- Run Java builds from PowerShell after `. .\scripts\env.ps1`. Write files with LF endings.
+  Nothing from `.private/` goes into a tracked file.
+
+### M1. Portable JDK and a Spring Boot skeleton that builds and tests here
+
+Built and checked 2026-12-03 (Status). One check is left: `/actuator/health` answering `404` on
+8080 itself, once no other program holds that port.
+
+Do:
+
+- `scripts/setup-jdk.ps1`: download the Temurin 25 Windows x64 JDK zip through the Adoptium API
+  (`https://api.adoptium.net/v3/binary/latest/25/ga/windows/x64/jdk/hotspot/normal/eclipse`) into
+  a new, empty folder under `.tools/`, check it with `Get-FileHash` against the published
+  `.sha256.txt`, then extract it. The research saw build 25.0.5.1+2 (141,295,462 bytes, SHA-256
+  `849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b`); if a newer build is served,
+  record what was installed.
+- `scripts/env.ps1`: sets `JAVA_HOME`, `PATH` and `MAVEN_USER_HOME=.tools/m2` for the session.
+- Generate the engine with Spring Initializr: `type=maven-project`, `javaVersion=25`,
+  `bootVersion=4.2.0`, groupId `dev.seatrush`, artifactId `engine`, dependencies `web, jdbc,
+  flyway, postgresql, actuator, validation, testcontainers, native`. The request carries only
+  these neutral names. Put it in `engine/`, add a root aggregator `pom.xml`, and the Maven Wrapper
+  (3.3.4, script-only) at the root, pinned to Maven 3.10.2.
+- Add `flyway-database-postgresql`; in test scope, zonky `embedded-postgres` 2.2.2 with
+  `embedded-postgres-binaries-bom` pinned to PostgreSQL 18.x (18.7.0 was the latest seen).
+- A JUnit 6 extension that starts one embedded PostgreSQL 18 per run, selected by
+  `-Dseatrush.test.db=zonky` (the default). The `testcontainers` branch is written now and first
+  run in CI (M7).
+- `V1__baseline.sql` with one table, so Flyway runs.
+- The management server on its own port from the start: `management.server.port=8081`, exposing
+  only `health` (D37).
+- A dev app in `src/test` for `.\mvnw.cmd spring-boot:test-run` (zonky PostgreSQL plus the engine on
+  ports 8080 and 8081).
+- `.gitattributes`: LF for everything except `*.cmd` (CRLF, so `mvnw.cmd` runs in cmd).
+
+Done when:
+
+- `java -version` (after `env.ps1`) reports Temurin 25, and the setup log shows the computed and
+  published SHA-256 matching.
+- `.\mvnw.cmd -v` reports Maven 3.10.2 and Java 25.
+- `.\mvnw.cmd -B verify` passes in PowerShell with at least: the context loads; `SELECT version()`
+  starts with `PostgreSQL 18`; Flyway applied V1. The run time is recorded.
+- With `spring-boot:test-run` running, a Node `fetch` of `http://localhost:8081/actuator/health`
+  prints `UP`, and the same path on 8080 answers `404`. The Spring log's "Started ... in N
+  seconds" is recorded, labelled "this Windows machine, JVM".
+- `git check-ignore .tools engine/target` prints both.
+
+### M2. Seats, holds and tickets: "never sold twice"
+
+Do: migration V2 (`shows`, `buyers` with `admission_seq`, `seats` with `best_rank` and the partial
+unique index, `tickets`); `ShowClock` with a manual clock for tests; `SeatService` (hold, hold with
+the next-best fallback, extend, release, sweep, and the sale step that `settle()` will call in M3)
+with the exact statements of `ARCHITECTURE.md` 6.3 and 6.5, every statement that uses `:now`
+filtered on `show_id`; a per-show sweeper that catches its own exceptions; the race and
+taken-seat classification; the seat part of the end-of-show check (`secondTicketsRefused`,
+`seatLedgerMismatches`, and `seatsWithTwoTickets` for the broken path); the test-only broken
+booking path.
+
+Done when:
+
+- `.\mvnw.cmd -B verify` is green.
+- The concurrency test (5,000 virtual threads, 100 seats, random holds, expiries and sales) runs
+  with 5 seeds and prints, per seed, `races`, `triedTakenSeats`, `secondTicketsRefused=0`,
+  `seatLedgerMismatches=0` and `seatsWithTwoTickets=0`.
+- The two-show test passes: two shows whose clocks differ (one fast-forwarded 8 times), and each
+  sweeper frees only its own show's expired holds and emits changes only into its own stream.
+- The statement check passes: every SQL statement that uses `:now` also filters on `show_id`, and
+  the check fails on a planted statement without it.
+- The checker-must-fail test passes: the broken path produces seats with two tickets, and the check
+  reports them.
+- The seeded randomized model test runs at least 1,000 sequences; `-Dseatrush.seed=N` reruns one
+  (shown once in the session).
+
+### M3. Payments and Pretend Bank: "charged once"
+
+Do:
+
+- Pretend Bank on a second connector bound to `127.0.0.1:8090`, with its own DataSource (3
+  connections) and schema `bank`: charges by key, the `answer-late` scenario, the outbox (two
+  copies of each event, the first due 2 s after the answer or 10 s after a late answer, refund
+  events sometimes first), refunds, the payer query for `chargeCount`, and void as a tombstone
+  insert (`ARCHITECTURE.md` 6.4).
+- A local-port filter: 8080 serves `/api/v1/**` only, 8090 the bank and callback routes only.
+- `payments` (partial `UNIQUE (hold_id) WHERE status <> 'CANCELLED'`), `payment_events`,
+  `refunds`, `idempotency_records` (`in_progress`, `retryable`, `done`, `claimed_until`).
+- `RestClient` with connect 1 s and read 4 s, and the assertion that no bank call runs inside a
+  transaction.
+- `settle()`, `cancel()` and the payment flow of 6.4, with `staged` and `settledBy`; the
+  reconciler (a lease in one short transaction, bank calls outside it, `@Retryable`); the money
+  invariants of 6.6 (`chargedTwice`, `chargesWithoutTicketOrRefund`, `ticketsWithoutOneCharge`).
+
+Done when tests show:
+
+- a late bank answer then a retry with the same key: one charge, `recoveredFromTimeout: true`,
+  `settledBy: "retry"`, and the retry never meets `409 request_in_progress`;
+- each order of 6.4 ends with one ticket and one charge, and the slower path returns the same
+  ticket: the callback before the timeout, between the timeout and the retry, and after the retry;
+  the reconciler before the retry; the retry and the reconciler at the same moment;
+- a void racing a late charge, in both orders: either the charge is settled, or there is no charge
+  and the payment is `CANCELLED`, never a charge with neither ticket nor refund; a retry after
+  `CANCELLED` makes a new payment for the hold and charges once;
+- duplicate callbacks: one capture; a refund event before its charge event: correct final state;
+- a capture after the hold was lost: `REFUNDED`, exactly one refund, and `409 hold_expired` with
+  `refund.status: "refunded"`;
+- the same key twice at once: one result plus `409 request_in_progress`; the same key with a
+  different body: `422`;
+- a payment the bank never saw: voided, then `CANCELLED`;
+- a bank call made inside a transaction fails the assertion;
+- `/bank/*` answers `404` on port 8080, and port 8090 accepts connections on `127.0.0.1` only.
+
+And a seeded fault-injection run of 1,000 payments (10% late answers, duplicate and reordered
+callbacks, the reconciler stopped mid-step and rerun) prints charges, tickets and refunds with
+`chargedTwice=0`, `chargesWithoutTicketOrRefund=0` and `ticketsWithoutOneCharge=0`.
+
+### M4. Queue, gate, show clock, estimate and bots (in-process)
+
+Do: `shared/show-settings.json` (seats, bots, waiting, gate rate, choosing cap, speed-up, hold and
+turn lengths, extensions, away limit, price, bot think times, staged timeout share, bank timeouts,
+callback delays, show caps); the clock's speed change; waiting room and shuffle; the gate (a held
+seat whose hold has run out counts as free; `admission_seq` written per admission); estimates with
+`estimateBasis` and the rate-0 case; the wait log with the fast-forward flag; turns; bots as virtual
+threads with seeded plans and the 1 s seat snapshot; the scheduler parallelism set explicitly; the
+full `result` of 6.6, with out-of-order admissions recomputed in SQL.
+
+Done when:
+
+- the shuffle test (10,000 shuffles from a fixed master seed, which it prints; chi-squared, p above
+  0.01) passes; admission order equals queue order; fast-forward keeps the order; estimate cases
+  pass, a rate of 0 included (no estimate, and the buyer is marked in the wait log);
+- a seeded in-process show, with the visitor driven by the test, completes and prints its `result`:
+  sold, `secondTicketsRefused 0`, `seatLedgerMismatches 0`, `chargedTwice 0`,
+  `ticketsWithoutOneCharge 0`, `outOfOrderAdmissions 0` (from the SQL check), estimate errors with
+  fast-forwarded waits apart, `durationWallMs` and `durationShowMs`; plus wall time and peak heap
+  on this machine.
+
+### M5. HTTP API v1, the management port and a full show over HTTP
+
+Do: the endpoints, payloads and error codes of `ARCHITECTURE.md` Section 5 (problem details,
+idempotency on every `POST` under `/shows`, HMAC buyer tokens with nothing stored, `/state` with
+cursor and `nextPollMs`, `/away`, `fallback: "next_best"`, `staged`, `settledBy`, `chargeCount`
+from the bank, `X-Visitor`, `X-Engine-Api`); the engine report `/actuator/engine` on port 8081;
+the load-test crowd routes under the `loadtest` profile only (`POST /test/crowds`,
+`POST /test/crowds/{showId}/buyers`, slow polls), fixed now so the API contract covers M13; show
+limits (2 at once, one per visitor with `replaced`, bots stop at 3:00, quiet after 60 s or after
+3 minutes away, 30-minute ceiling); quiet logging, with the remote address of the first API request
+logged once per start; `shared/state.example.json`; `scripts/play.mjs`, a Node script that plays
+one visitor's whole show, staged timeout and retry included, against any base URL (sending
+`X-Visitor` and `X-Engine-Api` itself when it talks to the engine directly).
+
+Done when:
+
+- contract tests cover every endpoint and every engine error code in Section 5's table, and the
+  crowd routes answer `404` without the profile;
+- port tests pass: `/bank/*` and `/actuator/*` answer `404` on 8080, `/api/*` answers `404` on 8081
+  and 8090, and the management port exposes only `health` and `engine`;
+- `node scripts/play.mjs http://localhost:8080` against `spring-boot:test-run` prints the ticket,
+  `chargeCount: 1`, `recoveredFromTimeout: true`, `settledBy: "retry"`, and a result with
+  `secondTicketsRefused 0`, `chargedTwice 0`, `checkComplete true`;
+- a third concurrent show (a third `X-Visitor`) gets `503 server_full`; a second show from the same
+  visitor ends the first as `replaced`; a show left without polls ends as `quiet`; a show sent
+  `away` survives 2 minutes without polls, with its hold's remaining time unchanged;
+- the engine report shows `runningShows` and `idleForMs` changing as shows start and end;
+- the log of a full show has no per-request lines and no IPs, tokens, keys or visitor hashes
+  (checked with a search of the log).
+
+### M6. Worker and Durable Object, run locally
+
+First run `npx wrangler dev --help` and record whether a switch turns containers off, then check
+that `wrangler dev` can reach `localhost:8080` and `localhost:8081`.
+
+Do: `worker/` (TypeScript, wrangler v4 through npm): routing table; method, size and `Origin`
+checks answered in the Worker; the header allowlist; IPv6 keyed by its /64; the salted hash with
+the day's salt fetched once per isolate; Rate Limiting bindings. `EngineHost` with SQLite (awake
+intervals and the budget, wakes, show-less wakes, salt, hourly counts and daily show time per
+visitor); the stub made in one function with the name and the location hint (D2, D35); the alarm
+in `try`/`finally`, re-armed by any request that finds it missing; the idle stop from the engine
+report (5 minutes, 2 after a show-less wake, 10 with no show request whatever the report says, 3
+failed reports); the budget closing at 2 h 50 min and stopping at 3 h; the 45-minute uptime drain;
+`monitor()`; the stats copy; `/status`, `/wake` and `/engine/stats`. One container-port interface
+with two transports (`ctx.container` on ports 8080 and 8081, and HTTP to `ENGINE_URL` and
+`ENGINE_MGMT_URL` for dev). The `_headers` template and its generator; `wrangler.jsonc` (with
+`compatibility_date`, `build_context: "."` and invocation logs off) and `wrangler.dev.jsonc`;
+Vitest tests. Set `limits.cpu_ms` from measured use.
+
+Done when:
+
+- `npm test` is green, including: the constant name and the location hint, made in one function;
+  production `frame-ancestors` is exactly `'self'` plus the portfolio origin; each idle-stop
+  decision above from fake engine reports; an open engineer view polling `/engine/stats` and
+  `/status` for 10 simulated minutes does not keep the engine awake; an alarm handler that throws
+  still leaves the next alarm set, and a request re-arms a missing one; the budget worked out from
+  intervals with no alarm running, closing at 2 h 50 min and stopping at 3 h; the rollover at
+  00:00 UTC; the uptime drain; the hourly and daily visitor limits; the show-less wake cap; IPv6
+  /64 keys; the forwarded request carries no `CF-Connecting-IP`, `X-Forwarded-For` or `cf` data; a
+  foreign `Origin` is refused with `403` without a Durable Object call;
+- with the engine on 8080 and 8081 and `npx wrangler dev -c wrangler.dev.jsonc`, `node
+  scripts/play.mjs http://localhost:8787` completes a show through Worker, Durable Object and
+  engine;
+- a Node script prints the headers of `/` from `wrangler dev`, CSP included;
+- what `npx wrangler deploy --dry-run` says about the production config is recorded (it may need
+  Docker; if so, M9's CI deploy validates it).
+
+### M7. GitHub repo and CI
+
+Owner, before this session:
+
+- Create the GitHub repo, public if possible (free 4-CPU, 16 GB runners, and required reviewers on
+  environments with GitHub Free), tell the session its name, and confirm the first push.
+- Choose the licence.
+
+Do: remote and first push; `ci.yml` (engine `./mvnw -B verify -Dseatrush.test.db=testcontainers`
+with Java 25 from `setup-java`; Worker tests; game build once it exists); `native.yml`
+(`./mvnw -PnativeTest test` with GraalVM Community 25 and a `postgres:18` service, weekly and on
+`pom.xml` changes), so native-only failures show up now and not after six milestones of JVM-only
+code; actions pinned to commit SHAs; a short README with no numbers yet; `REPO_URL` for the
+engineer view's code links.
+
+Done when:
+
+- CI is green on `main`; the run URL is recorded here;
+- the CI log shows the engine tests ran on Testcontainers `postgres:18`, with the same test count
+  as locally;
+- `native.yml` has run once by hand; if it failed, its failures (reflection hints for row mapping,
+  `@Retryable` proxies, Flyway resources, the management port, the second connector) are recorded
+  here and fixed before M8a;
+- `git ls-files` lists no `.env*`, `.dev.vars`, `.tools/` or `.private/` path.
+
+### M8a. Container images build and run
+
+Owner, before this session: in the repo's Actions settings, let workflows write contents, so CI
+can commit measured results.
+
+Do: a root `.dockerignore`; `scripts/build-image.sh` (repository root as context, the command
+wrangler will use); `engine/Dockerfile` (stages `native-build`, `jvm`, final; base images pinned by
+digest); `entrypoint.sh` under `tini`, starting PostgreSQL through `gosu` and stopping the engine
+before PostgreSQL; PostgreSQL settings (`dynamic_shared_memory_type=mmap`,
+`synchronous_commit=off`, small memory); `image.yml` building both images through the script, with
+the smoke test and port checks.
+
+Done when:
+
+- `image.yml` is green, and its smoke test plays one show in the final image (`play.mjs` result in
+  the log);
+- inside the final image: PID 1 is `tini`, PostgreSQL runs as `postgres`,
+  `SHOW dynamic_shared_memory_type` says `mmap`, `SHOW synchronous_commit` says `off`, the port
+  checks pass, and `docker stop` ends both processes within 10 s (log);
+- `native.yml` is green;
+- the base image digests are recorded in `ARCHITECTURE.md` Section 9.
+
+### M8b. Start-up and capacity measurement (D5)
+
+Do: a measurement script run by `image.yml`: 5 starts of each image under `docker run --cpus=0.25
+--memory=1g`, start to first ready answer on the management port, peak memory, Flyway time, and
+how many shows run at once with the 95th-percentile hold time under 100 ms; a JFR recording of one
+show in the JVM image, checked for `jdk.VirtualThreadPinned` events.
+
+Done when:
+
+- `results/startup/<date>-<commit>.json` is committed by the workflow, with both images' numbers,
+  the run URL and the runner details;
+- `ARCHITECTURE.md` D5 and D15 are updated with the measured medians, peak memory and shows that
+  fit, and say which image is deployed; the scheduler parallelism and PostgreSQL memory settings
+  are set from the numbers;
+- the pinning events found are recorded (none expected).
+
+### M9. First deploy: a placeholder page and the API
+
+Owner, before this session:
+
+- Create a Cloudflare API token for this account only, with Account > Workers Scripts > Edit and
+  Account > Containers > Edit.
+- Create the GitHub environment `production` with yourself as required reviewer, and add the
+  secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to it.
+- Set Cloudflare budget alerts at $1 and $3, and make the request-flood decision under "Open owner
+  decisions" above (blocking spend limits recommended).
+- Confirm the Durable Object's location hint (`apac` unless another region suits the expected
+  visitors better).
+- Approve the deploy run, and the one test show (`play: true`) it plays.
+
+Do: `deploy.yml` (with the cleanup that keeps the two newest engine images); a placeholder page
+("Seat Rush is being built", same headers); `scripts/check-live.mjs`.
+
+Done when:
+
+- the deploy run is green; `wrangler containers list` shows the app, and any other container apps
+  on the account are recorded (they share the included amounts); `wrangler containers images list`
+  shows at most two engine images;
+- `check-live.mjs` passes: the CSP carries the portfolio in `frame-ancestors`, `/api/v1/status`
+  says asleep, a `POST` from a foreign `Origin` gets `403`;
+- the Durable Object's `hostColo` (from `/status`) is recorded and lies in the hinted region; if it
+  does not, the constant name changes and the deploy repeats (only the budget table is lost, and
+  the old object's container stops on its own timeout);
+- the test show completes on Cloudflare, and these are recorded with the date: wake time (start to
+  ready) for 3 wakes, `availableProcessors`, the GC chosen, peak memory and CPU from the metrics,
+  the instance type, the public URL, the remote address the engine saw for Durable Object traffic,
+  and the first-wake checks (PID 1, the PostgreSQL user, the `/dev/shm` size, the PostgreSQL
+  settings);
+- with the engineer view left open on the result screen, `wrangler containers instances` shows
+  nothing running within 7 minutes of the show ending; a wake that starts no show is stopped
+  within 4 minutes; both stop times are recorded;
+- a search of the dashboard logs for the tester's IP address finds nothing (the result is recorded
+  without the address);
+- if the median wake is over 10 s or memory runs short, the fallback size is tried and measured,
+  and D4, the daily budget for that size and Section 10 are updated together;
+- the account's Durable Object duration from other apps is recorded (all share 400,000 GB-s);
+- the next day, the billing page shows the Containers usage, and it is recorded here.
+
+### M10. Game, part 1: first screen, waking, waiting room, queue
+
+Owner, during this session: approve the invented names (Pocket Thunder, Ninefold Hall, Pretend
+Bank, coins) and the look, from the first-screen screenshots. They live in one copy file, so a
+later change is cheap.
+
+Do: `game/` (Vite, TypeScript, Preact); self-hosted font subsets; the copy file from Appendix A;
+the hall drawing (SVG); the first screen, waking, waiting room, doors open and queue with Skip
+(focus moves to the queue heading before Skip hides); the early-wake rule (portfolio referrer or
+first tap or key press); the polling client (once a second, seat states applied at once, movement
+replayed a second behind); `away` when hidden and `leave` on `pagehide`, both with `keepalive`;
+every focus move with `preventScroll`; reduced motion; a cross-origin frame harness on port 5174
+with the portfolio's sandbox attributes.
+
+Done when:
+
+- screenshots at 390x844, 844x390 and 1440x900 of the first screen, waking and queue, in normal
+  and reduced motion, inside the cross-origin frame, are taken and checked by eye;
+- the first screen renders with the engine stopped (screenshot);
+- the browser checks report no console errors and no CSP violations;
+- the network log shows no wake from the page opened on its own until a tap, and one wake 1 s after
+  the first screen inside the harness (allowed as the portfolio's stand-in in dev builds only);
+- focus moves inside the frame do not scroll the harness page;
+- the gzipped JS size is recorded;
+- the tabular-figures check and the crowd-strip decision at 390 px are recorded in Section 15;
+- Tab reaches the switch and the main button, with the focus ring visible.
+
+### M11. Game, part 2: seat, hold, pay, timeout, ticket, result
+
+Do: the map with blocks and the seat grid; the suggested seat with its next-best fallback; the hold
+sheet with its timer and More time; paying, the staged and unstaged timeout copy, Try again, and
+the copy for each `settledBy`; refund states (`refunded`, `will_refund`); the ticket and the result
+stub; the problem screens (lost connection, show ended while away, replaced, server full and
+restarting with their automatic retry, hourly and daily limits, closed for today, stopped at the
+time limit, sold out, turn or hold ran out); the recorded-show player, hidden until a recording
+exists; the screen-reader status region and page titles.
+
+Done when:
+
+- a browser check plays the whole flow at 390x844 against the local stack (`wrangler dev` plus the
+  engine), once by keyboard only and once by pointer, and ends with the ticket and the result lines
+  from the server;
+- each problem screen is reached through dev settings or test hooks, and screenshotted;
+- the player plays a local fixture under the recording banner (no fixture ships);
+- hiding the page for 90 s mid-hold and showing it again finds the hold still yours, with the same
+  time left;
+- a reduced-motion run completes with no animation;
+- after 5 play-tests, the feel numbers (360 waiting, 12 a second, 8 times) are tuned in
+  `shared/show-settings.json`, and the chosen values and the measured show lengths (from the result
+  JSON) are recorded.
+
+### M12. The "For engineers" view
+
+Do: the switch and `#engineers`; a `<dialog>` under 960 px and a side column above; every section
+of Appendix A, fed by `/state`, `/engine/stats` (the Durable Object's copy), `/status` and the
+committed results files; each proof number linked to the test that shows it can be non-zero on a
+broken path; code links built from `REPO_URL`.
+
+Done when:
+
+- screenshots show it working with the engine asleep and during a live local show; "Updated N
+  seconds ago" ticks; live polling stops while the tab is hidden and whenever the visitor has no
+  running show (network log);
+- a test renders it from fixtures and confirms every number comes from a server field, a settings
+  value or a results file;
+- Escape closes the dialog and focus returns to the switch.
+
+### M13. Load test
+
+Do: the `loadtest/` module using crowd shows; `load-test.yml`, building through
+`scripts/build-image.sh` and running the engine under `--cpus=0.25 --memory=1g`; the results JSON
+(image and base digests, the engine's limits, booking and polling latencies apart); the README
+table generator; the Tomcat connection settings (read Boot 4.2's property reference for the
+defaults first).
+
+Done when:
+
+- one run (its size set from M8b's capacity numbers; the plan is 2,000 buyers for 432 seats) is
+  committed by the workflow with its run URL, the README table is regenerated from it, and the
+  invariants are reported as measured;
+- the engineer view shows it after a rebuild, with the machine and the limits beside the numbers;
+- if an invariant fails, the result is still committed and shown as it is, and the bug becomes the
+  next milestone. A run is never repeated to hide a result.
+
+### M14. Production deploy and live checks
+
+Owner, before this session: approve the production deploy, a short live capacity check (a few
+scripted shows at once), and recording one live show for the replay (cents at most).
+
+Done when:
+
+- the game is live; `check-live.mjs` passes; the page's "usually wakes in about N seconds" shows
+  the Durable Object's measured median, with its date;
+- the capacity check runs its shows from parallel GitHub jobs, since one address can only have one
+  show; a show ended as `replaced` means two jobs shared an address, and the check says so. It
+  gives the 95th-percentile hold time with N shows at once on the live instance, and the show cap
+  and D15 are set from it;
+- `deploy.yml` with `record: true` records one live show into `results/replays/<date>.json`, and
+  the closed, full and failed-wake screens offer it;
+- on a real phone, locking the screen mid-hold and coming back within 2 minutes finds the hold
+  still yours;
+- a week later, the billing page's Containers, Workers and Durable Objects usage (requests and
+  duration) is recorded and compared with `ARCHITECTURE.md` Section 10, including any Rate Limiting
+  charge.
+
+### M15. Portfolio and CV
+
+Work happens in `../WebsiteShowcase` under its own CLAUDE.md and skills.
+
+Owner: approve the entry text, the CV line and the portfolio deploy, and try the game on your own
+phone.
+
+Done when:
+
+- `integrations/seat-rush/meta.ts` and `thumb.jpg` (a static thumbnail, so the listing never wakes
+  the engine) are added, and the portfolio's own build and checks pass. Seat Rush is listed under
+  Integrations only, never in the Website showcase library, whose cards load live previews on hover
+  and would wake the engine;
+- inside the portfolio's viewer, at desktop size and in phone mode (390x844), the game plays to
+  the ticket (screenshots), with no frame or CSP errors; the viewer's reload button, pressed twice
+  mid-show, never leads to `server_full`;
+- every claim in the entry and the CV is backed by a recorded result in this file.
+
+## Later (not planned)
+
+- "Save ticket" (downloads are allowed in the portfolio's viewer).
+- A "Break it" show with one protection switched off, to show the failure it prevents.
+- Durable show history in an outside database (Neon Free in Singapore was the researched option;
+  it needs the owner's approval and a secret).
+- Faster wakes with CRaC, if Cloudflare Containers ever supports checkpoint and restore (container
+  snapshots keep only the disk).
+- Deploy the image CI tested, by digest (`images.engine.image`), instead of rebuilding it in
+  `deploy.yml`.

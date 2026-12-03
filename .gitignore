@@ -1,0 +1,21 @@
+# Private notes (personal context): never commit
+.private/
+
+# Java and build output
+target/
+build/
+.gradle/
+*.class
+
+# Node and Cloudflare
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.env
+.env.*
+
+# Local tools and test output
+.tools/
+test-results/
+*.log
