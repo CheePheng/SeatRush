@@ -6,8 +6,10 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * A payment, as stored in {@code payments} (ARCHITECTURE.md Section 7). Its id is its key at the bank.
- * @param staged whether its first bank call carried the staging header
- * @param timedOut whether a bank call for it timed out or failed
+ * @param staged whether its first bank call carried the staging header (whatever then happened to
+ * that call: a {@code 202} says {@code staged: true} only if the call's read timed out)
+ * @param timedOut whether a pay request's bank call for it timed out or failed while it was still
+ * open ({@code recoveredFromTimeout}); fixed once it is settled
  * @param settledBy the path that settled it, once it is captured or being refunded
  * @param refundReason why it is refunded, if it is
  * @param createdAtWallMs Unix ms when it was recorded

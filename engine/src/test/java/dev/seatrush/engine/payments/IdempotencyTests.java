@@ -113,6 +113,45 @@ class IdempotencyTests extends PaymentTestSupport {
 		assertThat(bankRowsOfShow(scene.id())).hasSize(1);
 	}
 
+	/**
+	 * A second key captures the payment while the first key's staged call still waits for the bank's
+	 * late answer (from M3's review). Both requests answer for the same payment, and they give the same
+	 * answer: {@code recoveredFromTimeout} is fixed when the payment is captured (Section 5), so the
+	 * first call's timeout, which comes after the capture, changes nothing. Before, it set the flag, so
+	 * the first key answered {@code true} and the second, already stored, {@code false}.
+	 */
+	@Test
+	void aSecondKeyThatCapturesWhileTheFirstStillWaitsGetsTheSameAnswer() throws Exception {
+		Scene scene = scene(new Hall(1, 3), 1);
+		HoldOutcome.Held held = hold(scene, 0, 2);
+		String firstKey = key();
+		String secondKey = key();
+		CompletableFuture<PaymentAnswer> first = CompletableFuture.supplyAsync(() -> pay(scene, 0, firstKey, held, true),
+				Executors.newVirtualThreadPerTaskExecutor());
+		UUID paymentId = awaitPaymentFor(held.holdId());
+		// The bank has the charge, and holds back its answer to the first call.
+		awaitBankRow(paymentId);
+		PaymentAnswer second = pay(scene, 0, secondKey, held, false);
+		assertThat(first).as("the first call still waits for the bank").isNotDone();
+		PaymentAnswer firstAnswer = first.get(15, TimeUnit.SECONDS);
+		System.out.println("payments: a second key while the first waits: " + second + "; then the first key: " + firstAnswer);
+		assertThat(second.status()).isEqualTo(201);
+		assertThat(body(second)).containsEntry("paymentId", paymentId.toString())
+			.containsEntry("settledBy", "retry")
+			.containsEntry("recoveredFromTimeout", false);
+		assertThat(firstAnswer.status()).isEqualTo(201);
+		assertThat(firstAnswer.body()).as("the first key's answer, for the same payment").isEqualTo(second.body());
+		assertThat(payment(paymentId).timedOut()).isFalse();
+		// Each key replays its answer, and the two still agree.
+		for (String key : new String[] { firstKey, secondKey }) {
+			PaymentAnswer replay = pay(scene, 0, key, held, false);
+			assertThat(replay.replayed()).isTrue();
+			assertThat(replay.body()).isEqualTo(second.body());
+		}
+		assertThat(paymentsOf(held.holdId())).hasSize(1);
+		assertThat(this.moneyCheck.check(scene.id())).isEqualTo(new MoneyCheckResult(1, 1, 0, 0, 0, 0));
+	}
+
 	/** Paying for a hold that has run out: {@code 409 hold_expired}, no payment, no charge. */
 	@Test
 	void payingAfterTheHoldRanOutIsHoldExpiredWithoutACharge() {

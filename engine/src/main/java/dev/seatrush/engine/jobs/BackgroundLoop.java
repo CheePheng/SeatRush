@@ -17,6 +17,11 @@ import org.slf4j.LoggerFactory;
  * <p>{@link #stop} never interrupts a run in progress: on a virtual thread an interrupt closes the
  * socket a JDBC or HTTP call is blocked on. It wakes the thread only while it waits between runs,
  * then waits for the thread to end.
+ *
+ * <p>A thread loops only for the start that made it. A start that comes while a stop still waits
+ * for a run in progress, or after a stop that gave up waiting, gets a thread of its own, and the
+ * old thread ends once its run ends instead of looping beside the new one. (Changed after M3's
+ * review: both threads read one "running" flag, which the new start had set again.)
  */
 public final class BackgroundLoop {
 
@@ -35,6 +40,9 @@ public final class BackgroundLoop {
 
 	// Guarded by lock.
 	private boolean running;
+
+	/** Counts the starts. A thread loops while the loop runs and the newest start is its own. */
+	private long generation;
 
 	private @Nullable Thread thread;
 
@@ -55,14 +63,18 @@ public final class BackgroundLoop {
 				return;
 			}
 			this.running = true;
-			this.thread = Thread.ofVirtual().name(threadName).start(() -> run(every, job));
+			long number = ++this.generation;
+			this.thread = Thread.ofVirtual().name(threadName).start(() -> run(number, every, job));
 		}
 		finally {
 			this.lock.unlock();
 		}
 	}
 
-	/** Stops the loop, letting a run in progress finish, and waits for its thread to end. */
+	/**
+	 * Stops the loop, letting a run in progress finish, and waits for its thread to end, at most
+	 * 30 s. A thread still in its run then ends after it, even if the loop has been started again.
+	 */
 	public void stop() {
 		Thread ending;
 		this.lock.lock();
@@ -119,9 +131,9 @@ public final class BackgroundLoop {
 		}
 	}
 
-	private void run(Duration every, Runnable job) {
+	private void run(long number, Duration every, Runnable job) {
 		long failuresInARow = 0;
-		while (waitUntilDue(every)) {
+		while (waitUntilDue(number, every)) {
 			Throwable failed = null;
 			try {
 				job.run();
@@ -158,12 +170,12 @@ public final class BackgroundLoop {
 		}
 	}
 
-	/** Waits one interval. False once the loop is stopped. */
-	private boolean waitUntilDue(Duration every) {
+	/** Waits one interval. False once the loop is stopped, or started again by a newer start. */
+	private boolean waitUntilDue(long number, Duration every) {
 		long left = every.toNanos();
 		this.lock.lock();
 		try {
-			while (this.running && left > 0) {
+			while (stillMine(number) && left > 0) {
 				try {
 					left = this.stopping.awaitNanos(left);
 				}
@@ -172,11 +184,16 @@ public final class BackgroundLoop {
 					Thread.interrupted();
 				}
 			}
-			return this.running;
+			return stillMine(number);
 		}
 		finally {
 			this.lock.unlock();
 		}
+	}
+
+	/** Whether the loop runs, for the start that made this thread. Called with the lock held. */
+	private boolean stillMine(long number) {
+		return this.running && this.generation == number;
 	}
 
 }

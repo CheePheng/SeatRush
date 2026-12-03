@@ -79,13 +79,14 @@ public class PaymentService {
 			                      next_check_at)
 			VALUES (:id, :showId, :buyerId, :holdId, :seatId, :amountCoins, :staged, :nowWallMs, :nextCheckAt)""";
 
-	/** A bank call timed out or failed. A retry that times out finds it UNKNOWN already. */
+	/**
+	 * A bank call timed out or failed while the payment was open: the only statement that sets
+	 * {@code timed_out}, so {@code recoveredFromTimeout} is fixed once the payment is settled. A retry
+	 * that times out finds it UNKNOWN already.
+	 */
 	static final String TO_UNKNOWN = """
 			UPDATE payments SET status = 'UNKNOWN', timed_out = true, next_check_at = :nextCheckAt
 			 WHERE id = :id AND status IN ('PENDING', 'UNKNOWN')""";
-
-	/** A bank call timed out after another path settled the payment: noted, nothing else changes. */
-	static final String NOTE_TIMEOUT = "UPDATE payments SET timed_out = true WHERE id = :id";
 
 	static final String TO_CAPTURED = """
 			UPDATE payments SET status = 'CAPTURED', settled_by = :settledBy, settled_at_wall_ms = :nowWallMs
@@ -457,8 +458,12 @@ public class PaymentService {
 	/**
 	 * Step 4 of 6.4: the bank call timed out or failed. In one short transaction, the payment moves
 	 * to {@code UNKNOWN}, to be checked again 20 s later, and the key becomes retryable; the answer is
-	 * {@code 202}, with {@code staged} true only if this call carried the staging header. If the
-	 * payment had already left {@code PENDING} and {@code UNKNOWN}, another path has settled it.
+	 * {@code 202}. Its {@code staged} is true only if this call carried the staging header and its
+	 * read timed out, the one way the staged late answer ends: a call that carried the header but
+	 * failed otherwise (the connection dropped, the connect timed out, a server error) failed for
+	 * real, and says {@code staged: false} with {@code reason: bank_error}. If the payment had
+	 * already left {@code PENDING} and {@code UNKNOWN}, another path has settled it, and nothing
+	 * changes: its outcome, {@code recoveredFromTimeout} included, was fixed when it was settled.
 	 * @return the {@code 202} answer, or empty if another path settled or cancelled the payment
 	 */
 	private Optional<PaymentAnswer> bankFailed(Payment payment, BankUnavailableException ex, boolean stagedCall,
@@ -473,7 +478,6 @@ public class PaymentService {
 				this.idempotency.retryable(claim);
 				return true;
 			}
-			this.jdbc.sql(NOTE_TIMEOUT).param("id", payment.id()).update();
 			return false;
 		});
 		if (!unknown) {
@@ -483,7 +487,7 @@ public class PaymentService {
 		body.put("paymentId", payment.id().toString());
 		body.put("status", "unknown");
 		body.put("reason", ex.reason());
-		body.put("staged", stagedCall);
+		body.put("staged", stagedCall && ex.timedOut());
 		body.put("heldUntilMs", heldUntil(payment));
 		return Optional.of(answer(new Reply(202, body)));
 	}

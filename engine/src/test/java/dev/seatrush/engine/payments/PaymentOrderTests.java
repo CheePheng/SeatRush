@@ -94,7 +94,13 @@ class PaymentOrderTests extends PaymentTestSupport {
 		assertThat(replay.body()).isEqualTo(retry.body());
 	}
 
-	/** The callback arrives while the engine still waits for the bank: it settles first. */
+	/**
+	 * The callback arrives while the engine still waits for the bank: it settles first. The request's
+	 * read then times out, after the capture, which changes nothing: the request answers with the
+	 * callback's ticket and {@code recoveredFromTimeout: false}, since no call had timed out when the
+	 * payment was captured (Section 5). Changed after M3's review: the late timeout set the flag, so
+	 * an answer given before it (another key's, or a status read) and one given after it disagreed.
+	 */
 	@Test
 	void theCallbackBeforeTheTimeout() throws Exception {
 		Scene scene = scene(new Hall(1, 3), 1);
@@ -118,7 +124,8 @@ class PaymentOrderTests extends PaymentTestSupport {
 		System.out.println("payments: the request that timed out then answered: " + answer);
 		assertThat(answer.status()).isEqualTo(201);
 		Map<String, Object> captured = body(answer);
-		assertThat(captured).containsEntry("settledBy", "callback").containsEntry("recoveredFromTimeout", true);
+		assertThat(captured).containsEntry("settledBy", "callback").containsEntry("recoveredFromTimeout", false);
+		assertThat(payment(paymentId).timedOut()).isFalse();
 		assertThat(ticketId(captured)).isEqualTo(callback.get("ticketId"));
 		assertOneChargeOneTicket(scene, held, ticketId(captured));
 	}

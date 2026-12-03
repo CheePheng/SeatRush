@@ -303,12 +303,20 @@ or `202`: `{ "paymentId": "uuid", "status": "unknown", "reason": "bank_timeout",
 "heldUntilMs": 141000 }`.
 
 - `settledBy` is `answer`, `retry`, `callback` or `reconciler`: which path settled the payment.
-- `staged` is true only when this attempt carried the scenario header. A real timeout says false.
+- `staged` is true only when this attempt carried the scenario header and its read timed out, the
+  one way the staged late answer ends. A real timeout says false, and so does a staged attempt that
+  failed otherwise (a dropped connection, a connect timeout, a server error: `reason: bank_error`).
+  (Changed after M3's review: a staged attempt that never reached the bank said `staged: true`.)
 - `chargeCount` is Pretend Bank's count of this buyer's charges in this show, less refunds, read
   from the bank after the sale. It is not a constant: a double charge would show here. (M3: it is
   `null` if that read fails; the payment is captured all the same.)
-- `recoveredFromTimeout` is true when a bank call for the payment timed out or failed before it was
-  captured, whichever path then settled it (M3: the payment's `timed_out` flag).
+- `recoveredFromTimeout` is true when a pay request's bank call for the payment timed out or failed
+  before the payment was captured, whichever path then settled it (M3: the payment's `timed_out`
+  flag, set only by the move to `UNKNOWN`). It is fixed when the payment is captured, so every
+  answer about a payment says the same: a call that times out after another path captured the
+  payment changes nothing. (Changed after M3's review: such a call set the flag, so a second key
+  that captured the payment while the first key's staged call waited answered, and stored, `false`,
+  and the first key, after its timeout, `true`.)
 - The `202`'s `reason` is `bank_timeout` when the engine's read timed out, `bank_error` when the
   bank could not be reached or answered with a server error (added in M3: a connection that drops
   is not a timeout, and the page should not say the bank was slow).
@@ -565,7 +573,12 @@ RETURNING seat_id;
   a seat whose payment had just been recorded (`ReleaseWhilePayingTests`, TASKS.md). The lock is
   `FOR NO KEY UPDATE`, an update's own lock, so the foreign-key checks of rows that refer to the
   seat (payments, tickets) do not wait for it. A release keeps one seat's lock and waits for none
-  other, as this section requires.
+  other, as this section requires. Both halves are tested: a release that waits for a transaction
+  of the test's own, which locks the seat and records a payment, and, since M3's review, one that
+  waits for the real pay request, paused while it records its payment (another transaction keeps
+  the buyer's row locked, so the payment's foreign key to the buyer waits). A copy whose pay
+  request read the hold without the lock failed that test alone, its release answering `Released`
+  at once, and passed the other 158 (TASKS.md, "Review of M3").
 - A buyer whose hold ran out goes back to choosing with a new 2:00 turn. A buyer whose turn ran out
   leaves the queue.
 - The suggested seat: the "Take row F, seat 12" button sends `{ seatId, fallback: "next_best" }`.
@@ -673,8 +686,8 @@ How a payment runs:
    `next_check_at` 20 s ahead, `WHERE status IN ('PENDING', 'UNKNOWN')` (a retry that times out
    finds it `UNKNOWN` already). If that changes 0 rows, another path has settled the payment:
    answer with its outcome. Otherwise mark the key retryable and answer `202 unknown`, with
-   `staged` true only if this attempt carried the scenario header. The hold is kept and not
-   extended (D20).
+   `staged` true only if this attempt carried the scenario header and its read timed out
+   (Section 5). The hold is kept and not extended (D20).
 5. A retry with the same key finds the payment through its idempotency record. If the payment is
    settled, it answers with the outcome. If it is `PENDING` or `UNKNOWN`, it calls the bank again
    with the same bank key (the bank's `POST` is idempotent per key), then `settle(…, "retry")`. If
@@ -772,8 +785,17 @@ departs from the above:
   if the hold is still the buyer's, makes a new payment for it in the same request, without the
   header.
 - Step 4 moves the payment to `UNKNOWN` and marks the key retryable in one transaction. A bank call
-  that fails after another path settled the payment sets `timed_out` too, so
-  `recoveredFromTimeout` holds whoever settled it (the callback-before-the-timeout case).
+  that fails after another path settled the payment changes nothing: `timed_out` is set only by
+  that move, so `recoveredFromTimeout` is fixed when the payment is settled, and every answer for
+  it agrees. Changed after M3's review: such a call set `timed_out` too, so that the
+  callback-before-the-timeout request would answer `true`; but a second key that had captured the
+  payment while the first key's staged call waited had already answered, and stored, `false` for
+  the same payment (`IdempotencyTests` now checks that the two answers are the same). The
+  callback-before-the-timeout request now answers `false`: no call had timed out when the callback
+  captured the payment, and the visitor never saw a `202`. The `202`'s `staged` also changed after
+  the review: a staged call that failed without timing out (`bank_error`) said `staged: true`
+  (`ReviewStagedFlagTests`). The column `payments.staged` still records only that the first call
+  carried the header.
 - `settle()` and `cancel()` move the payment with conditional updates that return the new row; the
   payment's lock means they must match, and if one does not, `settle()` throws rather than go on. A
   broken copy of `settle()` without its "already settled" check showed this: the slower path tried
@@ -810,7 +832,13 @@ departs from the above:
 - Both background jobs, the reconciler and the callback sender, run on a virtual thread that waits
   between runs and is never interrupted during one (an interrupt closes the socket a JDBC or HTTP
   call blocks on); like the sweeper they catch, count and log whatever a run throws. They start
-  with the engine (`seatrush.jobs.auto-startup`); the test contexts turn them off (Section 12).
+  with the engine (`seatrush.jobs.auto-startup`); the test contexts turn them off (Section 12). A
+  thread loops only for the start that made it: a start that comes while a stop still waits for a
+  run in progress, or after a stop that gave up waiting (30 s), gets a new thread, and the old one
+  ends after its run. (Changed after M3's review: the old thread read the one "running" flag, which
+  the new start had set again, and looped beside the new one. The engine stops the jobs only when
+  it shuts down, so it could not happen there, and the leases would have kept two loops off the
+  same payment or event.)
 - Wall-clock times (`created_at_wall_ms`, `next_check_at`, `settled_at_wall_ms`, claims, the bank's
   due times) come from an injected `java.time.Clock` bean; a ticket's `boughtAtServerMs` is the
   payment's `settled_at_wall_ms`, so every path names the same time.
@@ -1442,6 +1470,20 @@ moved by hand.
   that looks for payments inside its own update each failed the tests meant to catch them. The
   fault-injection run alone did not catch the void that overwrites a charge: its interleavings never
   met that window, which the dedicated test makes.
+- From M3's review (TASKS.md, "Review of M3"): the reviewer's `ReviewStagedFlagTests` (a staged
+  first call dropped before the bank must say `staged: false`), kept as written; and tests of the
+  fixes in `ReleaseWhilePayingTests` (a release during the real pay request, paused while it
+  records its payment), `IdempotencyTests` (a second key that captures while the first key's staged
+  call waits gets the same answer as the first) and `BackgroundLoopTests` (a start while a stop
+  waits for a run leaves only the new thread running).
+- Not built yet, though the table above lists them: the concurrency row's payment checks (captured
+  payments equal tickets, every charge has a ticket or a refund) and the seeded randomized row's
+  pay, callback and reconcile steps. The seat tests sell through stand-in payment rows
+  (`TestShows.standInPayment`), not `PaymentService`, and the fault-injection run gives each payment
+  a show of its own, where only one buyer pays; so no test yet runs real payments for many buyers
+  in one show. M4 adds them (TASKS.md, M4): its bots pay through `PaymentService` in one show, its
+  seeded show ends with the money check, and the concurrency and model tests then pay through
+  `PaymentService` too. (Found by M3's review.)
 
 ### Load test (D33, D34)
 
@@ -1612,7 +1654,7 @@ deploy`. Test it once before relying on it.
 | Which remote address the engine sees for Durable Object traffic | M9 | The engine's once-per-start log line; no design decision depends on it (D37) |
 | Whether requests or alarms keep the container awake | M9 | Harmless by design (D23); M9 leaves the engineer view open and checks the container stops within 7 minutes of the last show |
 | Base image digests for the GraalVM builder and PostgreSQL 18 | M8a | Pull them in CI; the binary must run in the final image |
-| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M7, M8a | Weekly `nativeTest` from M7; the native smoke test in M8a. M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange |
+| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M7, M8a | Weekly `nativeTest` from M7; the native smoke test in M8a. M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange. On those records, after M3's review: Spring's AOT step (`spring-boot:process-aot`, run on the JVM here on 4 Dec) wrote reflection hints for the controllers' declared types only (`PretendBank.ChargeRequest`, `PretendBankController.ChargeAnswer` and `PayerCharges`, `BankCallback`), none for the `RestClient` payloads (`BankClient.ChargeBody`, `BankCharge`, `BankRefund`, `BankClient.PayerCharges`, `PretendBankOutbox.Event`) or the `ResponseEntity<?>` bodies (`PretendBankController.RefundAnswer`, `BankProblem`). Whether a native image then fails was not run (no GraalVM here); if it does, `@RegisterReflectionForBinding` on those types |
 | `/dev/shm` size, the user and signals in Cloudflare's VM | M9 | Checked on the first live wake; `mmap` shared memory and `tini` make the first two harmless |
 | Registry storage price and limit | M9 | `wrangler containers images list` and the billing page |
 | zonky's Windows PostgreSQL 18 binaries on this machine | M1 | Settled 3 Dec 2026: PostgreSQL 18.7 (binaries 18.7.0, zonky 2.2.2) ran here, and the database tests pass |
