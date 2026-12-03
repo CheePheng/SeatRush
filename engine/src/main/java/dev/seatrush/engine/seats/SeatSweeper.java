@@ -15,8 +15,9 @@ import org.slf4j.LoggerFactory;
  * stream. It waits on the show's clock, so it sweeps 8 times as often in wall time while the show
  * fast-forwards.
  *
- * <p>It catches and logs its own exceptions: a failed sweep is simply repeated a second later.
- * Expiry never depends on it, since a hold that has run out can be taken at once, swept or not.
+ * <p>It catches, counts and logs whatever a sweep throws, errors included: a failed sweep is simply
+ * repeated a second later, and only {@link #close} ends the sweeper. Expiry never depends on it,
+ * since a hold that has run out can be taken at once, swept or not.
  */
 public final class SeatSweeper implements AutoCloseable {
 
@@ -82,7 +83,7 @@ public final class SeatSweeper implements AutoCloseable {
 		return this.sweeps.get();
 	}
 
-	/** Sweeps that failed with an exception. */
+	/** Sweeps that failed, with an exception or an error. */
 	public long failures() {
 		return this.failures.get();
 	}
@@ -109,7 +110,9 @@ public final class SeatSweeper implements AutoCloseable {
 				}
 				failuresInARow = 0;
 			}
-			catch (RuntimeException ex) {
+			catch (Throwable ex) {
+				// Errors too (a class that fails to initialize, a feature a native image lacks, a
+				// lack of memory): only close() ends the sweeper, or the show is never swept again.
 				this.failures.incrementAndGet();
 				failuresInARow++;
 				if (failuresInARow == 1) {

@@ -459,27 +459,50 @@ UPDATE seats
   statement that uses `:now` and fails if one lacks the filter. Built in M2
   (`ShowFilterCheckTests`): it reads the engine's sources (every Java string literal and text
   block outside comments, literals joined by `+` taken as one, and each statement of the `.sql`
-  files) and checks each statement scope by scope: a subquery that uses `:now` needs its own
-  `show_id = :showId` after its `WHERE`, and so does the statement around it. There is no
-  exception, so a statement that only stores a show time names it otherwise: the ticket insert
-  uses `:issuedAtMs`. It reads text, not the logic of the `WHERE`; the two-show test checks the
-  behaviour.
+  files) and checks each statement scope by scope. The scopes are the statement, each subquery in
+  brackets, each branch of a `UNION`, `INTERSECT` or `EXCEPT`, and each statement after a `;`. A
+  scope that uses `:now` needs its own `show_id = :showId` after its `WHERE` (or `ON`), and no
+  other scope's filter counts for it: not a subquery's for the statement around it, nor the other
+  way round, nor one branch's for another. (Changed after M2's review: the branches of a set
+  operation shared one scope, so one branch's filter covered another branch's `:now`. No statement
+  had a set operation.) There is no exception, so a statement that only stores a show time names
+  it otherwise: the ticket insert uses `:issuedAtMs`. It reads text, not the logic of the `WHERE`;
+  the two-show test checks the behaviour.
 - An expired hold can be taken at once through that `WHERE`, even before the sweeper runs. Each
   show runs its own sweeper every second of its own show time:
 
 ```sql
 UPDATE seats
    SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
- WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now
+ WHERE show_id = :showId
+   AND seat_id = ANY (ARRAY(SELECT seat_id FROM seats
+                             WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now
+                             FOR UPDATE SKIP LOCKED))
+   AND status = 'HELD' AND held_until_ms <= :now
 RETURNING seat_id;
 ```
 
-  It emits the changes into its own show's stream only, and catches and logs its own exceptions,
-  so a failed sweep is simply repeated a second later. Expiry never depends on the sweeper: the
-  hold statement takes expired holds, and the gate counts them as free. (M2: the first sweep comes
-  one second after the sweeper starts; a jump in show time gives one sweep at the new time, not
-  one for each second missed; the seats a sweep frees go into the stream in seat order, since
-  `RETURNING` follows the scan.)
+  It emits the changes into its own show's stream only, and catches, counts and logs whatever a
+  sweep throws, errors included, so a failed sweep is simply repeated a second later. Expiry never
+  depends on the sweeper: the hold statement takes expired holds, and the gate counts them as
+  free. (M2: the first sweep comes one second after the sweeper starts; a jump in show time gives
+  one sweep at the new time, not one for each second missed; the seats a sweep frees go into the
+  stream in seat order, since `RETURNING` follows the scan.)
+- Changed after M2's review, which found two faults in the sweeper. First, the sweep was the plain
+  `UPDATE ... WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now`, which waits
+  for each locked row while it keeps the rows it has already freed, and so could deadlock with a
+  hold ("What a hold waits for", below). It now skips rows another transaction has locked
+  (`SKIP LOCKED`), so it never waits for a lock, and leaves them to the next sweep: whatever that
+  transaction does, a hold that is still run out is freed a second later, and can be taken before
+  then. The subquery is an array, so it runs once, before the update, whatever plan PostgreSQL
+  picks (an `InitPlan`); written `IN (...)`, the review's candidate, one plan here put it on the
+  inner side of a nested loop, which runs again for each outer row. The statement around it checks
+  the state again, as the fallback's does below. Every row the subquery locked passes that check
+  (the subquery read it in the same snapshot, and checked its newest version when it locked it),
+  so the sweep frees exactly the rows it locked; the check makes the outer statement use `:now`,
+  so the statement check holds its show filter too. Second, the sweeper caught only exceptions, so
+  a sweep that failed with an `Error` (a class that fails to initialize, a feature a native image
+  lacks) ended its thread, and the show was never swept again.
 - Every seat change goes into its show's stream from a `beforeCommit` callback of the transaction
   that made it: after its statements, while it still holds the seat's row lock. Another change to
   the same seat waits for that lock, so for each seat the stream's order is the order of the
@@ -493,7 +516,26 @@ RETURNING seat_id;
   transaction): there, two buyers each going for the other's seat once both their holds had run
   out would each keep the lock on the seat it freed while its hold waited for the other's lock, a
   deadlock that PostgreSQL ends by aborting one of them. `SeatServiceTests` reproduces it (SQLSTATE
-  `40P01`). Freed first, a hold waits for at most one row lock and keeps none while it waits.
+  `40P01`).
+- What a hold waits for. Corrected after M2's review: this item said that, freed first, "a hold
+  waits for at most one row lock and keeps none while it waits", which is false. A hold first waits
+  for the row lock of the seat it asks for, keeping nothing. Then, keeping that seat's lock, it can
+  wait in `seats_one_hold_per_buyer` for a transaction that is changing the buyer's own held seat,
+  if that seat's hold still had time left at the show time the hold read (otherwise the hold freed
+  it first). That transaction is the sweep, a request of the same buyer (an extension, a release, a
+  sale, or another hold freeing it first), or another buyer's hold taking the seat over. The review
+  reproduced a deadlock with the sweep as it was: the hold kept the seat it was taking while it
+  waited for the sweep, and the sweep, keeping the buyer's own seat, which it had freed, waited for
+  the hold's seat. PostgreSQL aborted one of the two (`40P01`), so either `hold()` threw instead of
+  answering or the sweep failed (`ReviewHoldSweepDeadlockTests`). Now the sweep skips locked rows
+  and never waits, and a request of the same buyer changes only that one seat in its transaction.
+  Only another buyer's hold can wait while it keeps a seat, as this one does, and it read the show
+  clock later than this one (it found the hold run out where this one found it live). A cycle of
+  holds would need each to have read the clock later than the one before it, so a hold cannot be
+  part of a deadlock. This is reasoning, checked by
+  `ReviewHoldSweepDeadlockTests` and the deadlock test in `SeatServiceTests`, not proven by them.
+  Code added later must keep to it: whatever keeps a seat's lock must not then wait for another
+  seat's (M3's sale inside `settle()`, M4's release of a show's open holds).
 - Holds and turns last 2:00 of show time. `extend` adds 2:00, up to 10 times (D19). Bots never
   extend. (M2: an extension adds 2:00 to the hold's end, only while the hold has time left; a hold
   past its end answers `hold_expired`.)
@@ -712,8 +754,8 @@ hold was lost; and a retry after a `202`, which must not meet `409 request_in_pr
   that the copy lacks those two and nothing else.)
 - Bots pick from a shared snapshot of free seats up to 1 s old, as a real seat map would show.
   That is why their clashes are real. `SKIP LOCKED` is used only where any qualifying row will do:
-  the reconciler's lease and the visitor's next-best fallback (6.3). Bots using it would never
-  clash.
+  the reconciler's lease, the visitor's next-best fallback and, since M2's review, the sweep
+  (6.3). Bots using it would never clash.
 
 ### 6.6 End-of-show check
 
@@ -1210,14 +1252,24 @@ hand (`ManualWallClock`) except where it says otherwise.
   extensions, releases, time passing, sweeps, sales, suggested-seat reads) on one row of 5 seats,
   3 buyers and 2 extensions, each sequence its own show, 8 at a time. After every step the answer,
   every seat row, the new stream changes and the counters must match the model, and the tickets
-  after every sale. The master seed is random and printed; a failure names its sequence's seed.
+  after every sale. The master seed is random and printed; a failure names its sequence's seed and
+  lists its steps, whether the engine disagreed with the model or a step threw. (Changed after
+  M2's review: a step that threw named no seed, and the master seed cannot be given back, so such a
+  failure could not be rerun.)
 - Two shows (`TwoShowsTests`): seats with the same numbers held in both shows, one show
   fast-forwarded, both real sweepers on one clock moved by hand. It also runs the sweep statement
   without its show filter in a transaction it rolls back, to show the setup would catch that.
 - Checker must fail (`CheckerMustFailTests`): see 6.5. Two buyers on one seat, then the
   concurrency test's crowd of seed 1, on the broken path and its schema copy.
 - The statement check (`ShowFilterCheckTests`): see 6.3; planted statements, a planted Java file
-  among them, must fail it.
+  among them, must fail it. It checks for violations before it looks for the six known
+  statements, so a statement that loses its filter fails as a violation.
+- From M2's review (`TASKS.md`, "Review of M2"): the reviewer's `ReviewHoldSweepDeadlockTests` (a
+  hold that meets the sweep freeing its buyer's own seat), `ReviewSeatSweeperTests` (a sweep that
+  fails with an `Error`) and `ReviewShowFilterCheckTests` (a `UNION` branch without the filter),
+  kept as written; and tests of the fixes in `SeatServiceTests` (the sweep skips a locked seat),
+  `SeatSweeperTests` (an `Error` is counted and the next sweep runs), `ShowFilterCheckTests`
+  (set operations and `;`) and `SeatModelTests` (a sequence whose engine throws names its seed).
 
 ### Load test (D33, D34)
 

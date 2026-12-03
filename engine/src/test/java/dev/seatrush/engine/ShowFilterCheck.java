@@ -24,12 +24,15 @@ import org.jspecify.annotations.Nullable;
  * {@code +} puts together; a literal joined to anything else stands alone. In {@code .sql} files it
  * takes each statement up to a {@code ;}.
  *
- * <p>A statement is checked scope by scope: the statement itself, and each subquery in brackets.
- * Each scope that uses {@code :now} must have {@code show_id = :showId} (or {@code x.show_id =
- * :showId}) after its {@code WHERE} or {@code ON}. A subquery's filter does not count for the
- * statement around it, nor the other way round. There is no exception: a statement that only
- * stores a show time, such as the ticket insert, names it otherwise ({@code :issuedAtMs}). The check
- * does not parse the logic of the {@code WHERE} clause; the two-show test checks the behaviour.
+ * <p>A statement is checked scope by scope: the statement itself, each subquery in brackets, each
+ * branch of a {@code UNION}, {@code INTERSECT} or {@code EXCEPT}, and each statement after a
+ * {@code ;}. Each scope that uses {@code :now} must have {@code show_id = :showId} (or {@code
+ * x.show_id = :showId}) after its {@code WHERE} or {@code ON}. A scope's filter counts for no other
+ * scope: not a subquery's for the statement around it, nor the other way round, nor one branch's
+ * for another (the branches shared one scope until the review of M2). There is no exception: a
+ * statement that only stores a show time, such as the ticket insert, names it otherwise
+ * ({@code :issuedAtMs}). The check does not parse the logic of the {@code WHERE} clause; the
+ * two-show test checks the behaviour.
  */
 final class ShowFilterCheck {
 
@@ -50,7 +53,7 @@ final class ShowFilterCheck {
 		public String toString() {
 			return this.statement.file() + ":" + this.statement.line() + " uses :now without show_id = :showId in: "
 					+ flat(this.scope) + (flat(this.scope).equals(flat(this.statement.sql())) ? ""
-							: " (a subquery, or the statement around one, of: " + flat(this.statement.sql()) + ")");
+							: " (one scope of: " + flat(this.statement.sql()) + ")");
 		}
 
 	}
@@ -63,6 +66,10 @@ final class ShowFilterCheck {
 	private static final Pattern WHERE_OR_ON = Pattern.compile("\\b(?:WHERE|ON)\\b", Pattern.CASE_INSENSITIVE);
 
 	private static final Pattern SUBQUERY_START = Pattern.compile("\\s*(?:SELECT|WITH|UPDATE|INSERT|DELETE)\\b",
+			Pattern.CASE_INSENSITIVE);
+
+	/** A set operation, which starts a new branch: a scope of its own. */
+	private static final Pattern SET_OPERATION = Pattern.compile("(?:UNION|INTERSECT|EXCEPT)\\b",
 			Pattern.CASE_INSENSITIVE);
 
 	private ShowFilterCheck() {
@@ -210,7 +217,10 @@ final class ShowFilterCheck {
 
 	/**
 	 * The statement and each bracketed subquery, each without the text of the subqueries inside it.
-	 * The structure is read from the blanked text, which has the same length as the original.
+	 * A set operation ({@code UNION}, {@code INTERSECT}, {@code EXCEPT}) and a {@code ;} end the
+	 * scope they are in and start the next, so each branch and each statement is a scope of its own.
+	 * Branches that have brackets of their own are subqueries already. The structure is read from
+	 * the blanked text, which has the same length as the original.
 	 */
 	private static List<Scope> scopes(String sql) {
 		String blanked = blankQuotesAndComments(sql);
@@ -220,6 +230,16 @@ final class ShowFilterCheck {
 		open.push(newScope());
 		for (int i = 0; i < blanked.length(); i++) {
 			char c = blanked.charAt(i);
+			// Directly in a scope: not inside brackets that are not a subquery's.
+			boolean inScope = brackets.isEmpty() || brackets.peek();
+			if (inScope && (c == ';' || startsSetOperation(blanked, i))) {
+				StringBuilder[] ended = open.pop();
+				scopes.add(new Scope(ended[0].toString(), ended[1].toString()));
+				open.push(newScope());
+				if (c == ';') {
+					continue;
+				}
+			}
 			if (c == '(') {
 				boolean isSubquery = SUBQUERY_START.matcher(blanked).region(i + 1, blanked.length()).lookingAt();
 				brackets.push(isSubquery);
@@ -251,6 +271,18 @@ final class ShowFilterCheck {
 	/** The text as written, and blanked. */
 	private static StringBuilder[] newScope() {
 		return new StringBuilder[] { new StringBuilder(), new StringBuilder() };
+	}
+
+	/** Whether a set operation keyword starts at {@code i}, as a word of its own. */
+	private static boolean startsSetOperation(String blanked, int i) {
+		if (i > 0 && isWordCharacter(blanked.charAt(i - 1))) {
+			return false;
+		}
+		return SET_OPERATION.matcher(blanked).region(i, blanked.length()).lookingAt();
+	}
+
+	private static boolean isWordCharacter(char c) {
+		return Character.isLetterOrDigit(c) || c == '_';
 	}
 
 	private static boolean filtered(String scope) {

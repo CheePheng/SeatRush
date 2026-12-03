@@ -27,8 +27,12 @@ class ShowFilterCheckTests {
 			"UPDATE seats SET status = 'HELD', hold_id = :holdId, held_by = :buyerId, held_until_ms = :now + :holdMs, hold_extensions = 0 WHERE show_id = :showId AND seat_id = (SELECT seat_id FROM seats WHERE show_id = :showId AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now)) ORDER BY best_rank LIMIT 1 FOR UPDATE SKIP LOCKED) AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now)) RETURNING seat_id",
 			"SELECT seat_id FROM seats WHERE show_id = :showId AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now)) ORDER BY best_rank LIMIT 1",
 			"UPDATE seats SET held_until_ms = held_until_ms + :holdMs, hold_extensions = hold_extensions + 1 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD' AND held_until_ms > :now AND hold_extensions < :maxExtensions RETURNING held_until_ms, hold_extensions",
-			"UPDATE seats SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now RETURNING seat_id");
+			"UPDATE seats SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL WHERE show_id = :showId AND seat_id = ANY (ARRAY(SELECT seat_id FROM seats WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now FOR UPDATE SKIP LOCKED)) AND status = 'HELD' AND held_until_ms <= :now RETURNING seat_id");
 
+	/**
+	 * Violations first, then the known statements: a statement that loses its filter fails as a
+	 * violation, not as a statement the check no longer recognizes.
+	 */
 	@Test
 	void everyStatementInTheEngineThatUsesNowFiltersOnShowId() throws Exception {
 		Path sources = Path.of(System.getProperty("seatrush.main.sources", "src/main/java"));
@@ -39,10 +43,10 @@ class ShowFilterCheckTests {
 		System.out.println("statement check: " + statements.size() + " statements use :now in " + sources + " and "
 				+ resources + ":");
 		statements.forEach((statement) -> System.out.println("  " + statement));
-		assertThat(statements).extracting((statement) -> ShowFilterCheck.flat(statement.sql())).containsAll(KNOWN);
 		List<Violation> violations = ShowFilterCheck.violations(statements);
 		assertThat(violations).isEmpty();
 		System.out.println("statement check: no violations");
+		assertThat(statements).extracting((statement) -> ShowFilterCheck.flat(statement.sql())).containsAll(KNOWN);
 	}
 
 	@Test
@@ -96,6 +100,63 @@ class ShowFilterCheckTests {
 				 WHERE held_until_ms <= :now
 				   AND seat_id IN (SELECT seat_id FROM seats WHERE show_id = :showId)""";
 		assertThat(ShowFilterCheck.unfilteredScopes(sql)).singleElement().asString().startsWith("UPDATE seats");
+	}
+
+	/**
+	 * Each branch of a set operation is a scope of its own, in a subquery too: one branch's filter
+	 * does not cover another (review of M2: the branches shared one scope).
+	 */
+	@Test
+	void eachBranchOfASetOperationNeedsItsOwnFilter() {
+		for (String operation : List.of("UNION", "UNION ALL", "intersect", "EXCEPT")) {
+			String sql = "SELECT seat_id FROM seats WHERE show_id = :showId AND held_until_ms <= :now\n" + operation
+					+ "\nSELECT seat_id FROM seats WHERE status = 'HELD' AND held_until_ms <= :now";
+			assertThat(ShowFilterCheck.unfilteredScopes(sql)).as(operation)
+				.singleElement()
+				.asString()
+				.contains("SELECT seat_id FROM seats WHERE status = 'HELD' AND held_until_ms <= :now")
+				.doesNotContain("show_id");
+		}
+		assertThat(ShowFilterCheck.unfilteredScopes("""
+				UPDATE seats SET status = 'FREE'
+				 WHERE show_id = :showId
+				   AND seat_id IN (SELECT seat_id FROM seats WHERE show_id = :showId AND status = 'FREE'
+				                   UNION
+				                   SELECT seat_id FROM seats WHERE held_until_ms <= :now)"""))
+			.singleElement()
+			.asString()
+			.contains("held_until_ms <= :now")
+			.doesNotContain("show_id");
+	}
+
+	/** Branches that each have the filter pass, and so do branches in brackets of their own. */
+	@Test
+	void setOperationsWhoseBranchesEachHaveTheFilterPass() {
+		assertThat(ShowFilterCheck.unfilteredScopes("""
+				SELECT seat_id FROM seats WHERE show_id = :showId AND held_until_ms <= :now
+				UNION ALL
+				SELECT seat_id FROM seats WHERE show_id = :showId AND held_until_ms > :now""")).isEmpty();
+		assertThat(ShowFilterCheck.unfilteredScopes("""
+				SELECT count(*) FROM seats
+				 WHERE show_id = :showId AND held_until_ms <= :now
+				   AND seat_id IN ((SELECT seat_id FROM seats WHERE show_id = :showId AND held_until_ms <= :now)
+				                   EXCEPT
+				                   (SELECT seat_id FROM tickets WHERE show_id = :showId))""")).isEmpty();
+		// Names that only contain the words are not set operations.
+		assertThat(ShowFilterCheck.unfilteredScopes(
+				"SELECT union_id, except_flag FROM seats WHERE show_id = :showId AND held_until_ms <= :now")).isEmpty();
+	}
+
+	/** Statements that one literal separates with {@code ;} are checked apart. */
+	@Test
+	void statementsSeparatedBySemicolonsAreCheckedApart() {
+		assertThat(ShowFilterCheck.unfilteredScopes("""
+				UPDATE seats SET status = 'FREE' WHERE show_id = :showId AND seat_id = :seatId;
+				UPDATE seats SET status = 'FREE' WHERE status = 'HELD' AND held_until_ms <= :now"""))
+			.singleElement()
+			.asString()
+			.contains("held_until_ms <= :now")
+			.doesNotContain("show_id");
 	}
 
 	@Test

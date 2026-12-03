@@ -52,7 +52,8 @@ public class SeatService {
 	/**
 	 * Frees the buyer's own hold once it has run out, so that the hold below does not meet the
 	 * one-hold-per-buyer index because of it (6.3). In its own transaction, committed before the
-	 * hold: a hold then never waits for a row lock while it keeps another.
+	 * hold: in the hold's transaction, two buyers each taking the other's run-out seat would each
+	 * keep the seat they freed while waiting for the other's.
 	 */
 	static final String FREE_OWN_EXPIRED_HOLD = """
 			UPDATE seats
@@ -127,11 +128,29 @@ public class SeatService {
 			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD'
 			RETURNING seat_id""";
 
-	/** The sweeper (6.3): frees this show's holds that have run out, and no other show's. */
+	/**
+	 * The sweeper (6.3): frees this show's holds that have run out, and no other show's. It skips
+	 * seats that another transaction has locked ({@code SKIP LOCKED}), so it never waits for a lock
+	 * while it keeps the seats it has freed. Waiting, it could deadlock with a hold that keeps the
+	 * seat it is taking while it waits for the sweep to free the buyer's own seat. A seat it skips
+	 * is freed by the next sweep if its hold is still run out; a hold that has run out can be taken
+	 * before that anyway.
+	 *
+	 * <p>The subquery is an array, so it runs once, before the update, whatever plan PostgreSQL
+	 * picks; as {@code IN (...)} it can be the inner side of a nested loop and run again for each
+	 * row. The statement around it checks the state again, as the fallback's does. Every row the
+	 * subquery locked passes that check (the subquery read it in the same snapshot, and checked its
+	 * newest version when it locked it), so the sweep frees exactly the rows it locked; the check
+	 * makes the outer statement use {@code :now}, so the statement check holds its show filter too.
+	 */
 	static final String SWEEP = """
 			UPDATE seats
 			   SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
-			 WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now
+			 WHERE show_id = :showId
+			   AND seat_id = ANY (ARRAY(SELECT seat_id FROM seats
+			                             WHERE show_id = :showId AND status = 'HELD' AND held_until_ms <= :now
+			                             FOR UPDATE SKIP LOCKED))
+			   AND status = 'HELD' AND held_until_ms <= :now
 			RETURNING seat_id""";
 
 	/**
@@ -284,7 +303,8 @@ public class SeatService {
 
 	/**
 	 * Frees this show's holds that have run out, and puts the changes into this show's stream
-	 * (6.3). {@link SeatSweeper} calls it every second of show time.
+	 * (6.3). {@link SeatSweeper} calls it every second of show time. It leaves a seat that another
+	 * transaction has locked to the next sweep, rather than wait for it.
 	 * @return the seats it freed, in seat order (as they go into the stream)
 	 */
 	public List<Integer> sweep(ShowSeats show) {

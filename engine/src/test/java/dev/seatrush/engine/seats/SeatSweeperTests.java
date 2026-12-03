@@ -80,6 +80,31 @@ class SeatSweeperTests {
 		}
 	}
 
+	/**
+	 * An Error from a sweep (a class that fails to initialize, a feature a native image lacks, a
+	 * lack of memory) is caught, counted and logged like an exception, and the next sweep runs a
+	 * second later: only {@link SeatSweeper#close} ends the sweeper. Before the review of M2, the
+	 * Error ended the thread and the show was never swept again ({@code ReviewSeatSweeperTests}).
+	 */
+	@Test
+	void aSweepThatFailsWithAnErrorIsCountedAndRepeatedASecondLater() throws Exception {
+		AtomicInteger calls = new AtomicInteger();
+		try (SeatSweeper sweeper = SeatSweeper.start(this.show, (show) -> {
+			if (calls.incrementAndGet() == 1) {
+				throw new NoClassDefFoundError("planted: a class the sweep uses");
+			}
+			return List.of(1);
+		})) {
+			this.wall.advanceMs(1_000);
+			await(() -> sweeper.failures() == 1);
+			assertThat(sweeper.sweeps()).isZero();
+			this.wall.advanceMs(1_000);
+			await(() -> sweeper.sweeps() == 1);
+			assertThat(sweeper.failures()).isEqualTo(1);
+			assertThat(sweeper.lastSweepAtMs()).isEqualTo(2_000);
+		}
+	}
+
 	@Test
 	void closingStopsTheThread() throws Exception {
 		AtomicInteger calls = new AtomicInteger();

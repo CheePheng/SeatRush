@@ -229,6 +229,50 @@ class SeatServiceTests {
 		assertThat(this.seats.sweep(show.seats())).isEmpty();
 	}
 
+	/**
+	 * The sweep skips a seat that another transaction has locked instead of waiting for it, so it
+	 * never waits for a lock while it keeps others, and a hold cannot deadlock with it (6.3;
+	 * {@code ReviewHoldSweepDeadlockTests} has the deadlock that waiting allowed). The next sweep
+	 * frees that seat, its hold still run out.
+	 */
+	@Test
+	void theSweepSkipsASeatAnotherTransactionHasLockedAndTheNextSweepFreesIt() throws Exception {
+		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 2);
+		held(this.seats.hold(show.seats(), show.buyer(0), 1, false));
+		held(this.seats.hold(show.seats(), show.buyer(1), 2, false));
+		this.wall.advanceMs(HOLD_MS);
+		CountDownLatch locked = new CountDownLatch(1);
+		CountDownLatch unlock = new CountDownLatch(1);
+		CompletableFuture<Void> locker = CompletableFuture.runAsync(() -> this.transactions.executeWithoutResult((status) -> {
+			this.jdbc.sql("SELECT seat_id FROM seats WHERE show_id = :showId AND seat_id = 1 FOR UPDATE")
+				.param("showId", show.id())
+				.query(Integer.class)
+				.single();
+			locked.countDown();
+			try {
+				assertThat(unlock.await(60, TimeUnit.SECONDS)).isTrue();
+			}
+			catch (InterruptedException ex) {
+				throw new IllegalStateException(ex);
+			}
+		}), Thread::startVirtualThread);
+		try {
+			assertThat(locked.await(30, TimeUnit.SECONDS)).isTrue();
+			CompletableFuture<List<Integer>> sweep = CompletableFuture.supplyAsync(() -> this.seats.sweep(show.seats()),
+					Thread::startVirtualThread);
+			assertThat(sweep.get(10, TimeUnit.SECONDS)).as("the sweep, seat 1 locked by another transaction")
+				.containsExactly(2);
+		}
+		finally {
+			unlock.countDown();
+		}
+		locker.get(30, TimeUnit.SECONDS);
+		assertThat(seat(show, 1).status()).isEqualTo(SeatState.HELD);
+		assertThat(this.seats.sweep(show.seats())).containsExactly(1);
+		assertThat(show.seats().changes().since(2)).extracting(SeatChanges.Change::seatId, SeatChanges.Change::state)
+			.containsExactly(tuple(2, SeatState.FREE), tuple(1, SeatState.FREE));
+	}
+
 	@Test
 	void aSaleSellsTheHeldSeatAndIssuesItsTicket() {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 1);
@@ -423,7 +467,8 @@ class SeatServiceTests {
 	 * before the hold (6.3). Two buyers, each going for the other's seat once both holds have run out:
 	 * in one transaction per hold, each keeps the lock on the seat it freed while its hold waits for
 	 * the other's lock, a deadlock that PostgreSQL ends by aborting one of them (SQLSTATE 40P01). The
-	 * service frees first and commits, so each hold waits for at most one lock and both succeed.
+	 * service frees first and commits, so neither hold keeps a seat while it waits for the other's,
+	 * and both succeed.
 	 */
 	@Test
 	void freeingTheBuyersOwnExpiredHoldInsideTheHoldsTransactionWouldDeadlock() throws Exception {
