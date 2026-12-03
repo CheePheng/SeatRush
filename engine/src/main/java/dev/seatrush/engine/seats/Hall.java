@@ -20,6 +20,10 @@ public record Hall(int rows, int seatsPerRow) {
 	/** Ninefold Hall: 18 rows (A to R) of 24, 432 seats (Section 15). */
 	public static final Hall STANDARD = new Hall(18, 24);
 
+	private static final String[] BLOCK_DEPTHS = { "Front", "Middle", "Back" };
+
+	private static final String[] BLOCK_SIDES = { "left", "centre", "right" };
+
 	public Hall {
 		if (rows < 1 || rows > 26) {
 			throw new IllegalArgumentException("A hall has 1 to 26 rows, not " + rows);
@@ -57,6 +61,17 @@ public record Hall(int rows, int seatsPerRow) {
 	/** The row letter and number, such as {@code F12} for seat 132 of the standard hall. */
 	public String label(int seatId) {
 		return String.valueOf(rowLetter(seatId)) + number(seatId);
+	}
+
+	/**
+	 * The seat's block, printed on its ticket: the rows in thirds (front, middle, back) and each row
+	 * in thirds (left, centre, right). In the standard hall these are the nine blocks of Section 15,
+	 * rows A-F, G-L and M-R and seats 1-8, 9-16 and 17-24: seat 132 (F12) is in "Front centre".
+	 */
+	public String block(int seatId) {
+		int depth = row(seatId) * 3 / this.rows;
+		int side = (number(seatId) - 1) * 3 / this.seatsPerRow;
+		return BLOCK_DEPTHS[depth] + " " + BLOCK_SIDES[side];
 	}
 
 	/**

@@ -25,7 +25,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * fail. {@link ShippedSettingsTests} checks the port numbers themselves.
  */
 @WithTestDatabase
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+// Pretend Bank's connector on any free port too (8090 as shipped), so this context never meets a
+// dev engine or another test context on 8090.
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "seatrush.pretend-bank.port=0")
 class ManagementPortTests {
 
 	private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
@@ -57,6 +59,15 @@ class ManagementPortTests {
 		for (String path : List.of("/actuator", "/actuator/info", "/actuator/env", "/actuator/beans",
 				"/actuator/configprops", "/actuator/metrics", "/actuator/loggers", "/actuator/threaddump",
 				"/actuator/heapdump")) {
+			assertThat(get(this.managementPort, path).statusCode()).as(path).isEqualTo(404);
+		}
+	}
+
+	/** The management server is a server of its own: Pretend Bank's routes and the API are not on it. */
+	@Test
+	void theManagementPortServesNoBankOrApiRoutes() throws Exception {
+		for (String path : List.of("/bank/charges/00000000-0000-0000-0000-000000000000", "/callbacks/pretend-bank",
+				"/api/v1/status")) {
 			assertThat(get(this.managementPort, path).statusCode()).as(path).isEqualTo(404);
 		}
 	}

@@ -1,0 +1,21 @@
+package dev.seatrush.engine.payments;
+
+import java.util.UUID;
+
+import org.jspecify.annotations.Nullable;
+
+/**
+ * A payment, as stored in {@code payments} (ARCHITECTURE.md Section 7). Its id is its key at the bank.
+ * @param staged whether its first bank call carried the staging header
+ * @param timedOut whether a bank call for it timed out or failed
+ * @param settledBy the path that settled it, once it is captured or being refunded
+ * @param refundReason why it is refunded, if it is
+ * @param createdAtWallMs Unix ms when it was recorded
+ * @param nextCheckAt Unix ms when the reconciler may next lease it
+ * @param settledAtWallMs Unix ms when it was settled: the ticket's purchase time
+ */
+public record Payment(UUID id, UUID showId, UUID buyerId, UUID holdId, int seatId, int amountCoins,
+		PaymentStatus status, boolean staged, boolean timedOut, @Nullable SettledBy settledBy,
+		@Nullable RefundReason refundReason, int attempts, long createdAtWallMs, long nextCheckAt,
+		@Nullable Long settledAtWallMs) {
+}

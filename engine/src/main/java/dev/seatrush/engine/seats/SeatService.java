@@ -17,6 +17,7 @@ import org.postgresql.util.ServerErrorMessage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -121,7 +122,23 @@ public class SeatService {
 			SELECT held_until_ms, hold_extensions FROM seats
 			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD'""";
 
-	/** Frees the buyer's held seat. From M3, not while the hold has a payment in progress. */
+	/**
+	 * Locks the buyer's held seat before a release. {@code FOR NO KEY UPDATE}, the lock an update
+	 * takes: it waits for a payment that is being recorded for this hold (the pay path holds the same
+	 * lock while it inserts the payment), and does not block the foreign-key checks of rows that
+	 * refer to the seat.
+	 */
+	static final String LOCK_HELD_SEAT = """
+			SELECT seat_id FROM seats
+			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD'
+			 FOR NO KEY UPDATE""";
+
+	/** Whether the hold has a payment the bank may still charge (6.3: a release is refused then). */
+	static final String PAYMENT_IN_PROGRESS = """
+			SELECT EXISTS (SELECT 1 FROM payments
+			                WHERE show_id = :showId AND hold_id = :holdId AND status IN ('PENDING', 'UNKNOWN'))""";
+
+	/** Frees the buyer's held seat, once the release has checked that no payment is in progress. */
 	static final String RELEASE = """
 			UPDATE seats
 			   SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
@@ -181,14 +198,27 @@ public class SeatService {
 
 	private final TransactionTemplate transactions;
 
-	public SeatService(JdbcClient jdbc, TransactionTemplate transactions) {
+	private final OpenShows openShows;
+
+	@Autowired
+	public SeatService(JdbcClient jdbc, TransactionTemplate transactions, OpenShows openShows) {
 		this.jdbc = jdbc;
 		this.transactions = transactions;
+		this.openShows = openShows;
+	}
+
+	/**
+	 * A seat service on another pool or schema, as some tests make: the shows it opens go into a
+	 * registry of its own, which nothing else reads.
+	 */
+	SeatService(JdbcClient jdbc, TransactionTemplate transactions) {
+		this(jdbc, transactions, new OpenShows());
 	}
 
 	/**
 	 * Inserts the seats of a new show, all free, with their ranks, and returns what the engine keeps
-	 * about them in memory. The show and its buyers are inserted with {@code ShowStore}.
+	 * about them in memory, which it also adds to {@link OpenShows}. The show and its buyers are
+	 * inserted with {@code ShowStore}.
 	 */
 	public ShowSeats open(UUID showId, Hall hall, ShowClock clock, SeatSettings settings) {
 		int[] ranks = hall.bestRanks();
@@ -200,7 +230,9 @@ public class SeatService {
 				.param("bestRank", ranks[seatId]));
 		}
 		batch.update();
-		return new ShowSeats(showId, hall, clock, settings);
+		ShowSeats show = new ShowSeats(showId, hall, clock, settings);
+		this.openShows.add(show);
+		return show;
 	}
 
 	/** {@link #hold(ShowSeats, UUID, int, boolean, long)}, the attempt starting now. */
@@ -284,21 +316,43 @@ public class SeatService {
 		return new ExtendOutcome.HoldExpired();
 	}
 
-	/** Frees the buyer's held seat. */
+	/**
+	 * Frees the buyer's held seat, unless the hold has a payment {@code PENDING} or {@code UNKNOWN}
+	 * (6.3). It locks the seat first and only then looks for a payment, in a statement of its own:
+	 * under Read Committed each statement reads the newest commits, so it sees a payment recorded
+	 * while it waited for the lock. Looked for in the release's own {@code WHERE}, the payment would
+	 * be read from the statement's snapshot, taken before that wait, and missed.
+	 */
 	public ReleaseOutcome release(ShowSeats show, UUID buyerId, UUID holdId) {
 		requireNoTransaction("release");
 		long now = show.clock().nowMs();
-		Optional<Integer> released = inTransaction(() -> {
-			Optional<Integer> seat = this.jdbc.sql(RELEASE)
+		return inTransaction(() -> {
+			Optional<Integer> held = this.jdbc.sql(LOCK_HELD_SEAT)
 				.param("showId", show.showId())
 				.param("holdId", holdId)
 				.param("buyerId", buyerId)
 				.query(Integer.class)
 				.optional();
-			seat.ifPresent((seatId) -> changeBeforeCommit(show, now, List.of(seatId), SeatState.FREE));
-			return seat;
+			if (held.isEmpty()) {
+				return new ReleaseOutcome.HoldExpired();
+			}
+			boolean paying = Boolean.TRUE.equals(this.jdbc.sql(PAYMENT_IN_PROGRESS)
+				.param("showId", show.showId())
+				.param("holdId", holdId)
+				.query(Boolean.class)
+				.single());
+			if (paying) {
+				return new ReleaseOutcome.PaymentInProgress();
+			}
+			int seatId = this.jdbc.sql(RELEASE)
+				.param("showId", show.showId())
+				.param("holdId", holdId)
+				.param("buyerId", buyerId)
+				.query(Integer.class)
+				.single();
+			changeBeforeCommit(show, now, List.of(seatId), SeatState.FREE);
+			return new ReleaseOutcome.Released(seatId);
 		});
-		return released.<ReleaseOutcome>map(ReleaseOutcome.Released::new).orElseGet(ReleaseOutcome.HoldExpired::new);
 	}
 
 	/**

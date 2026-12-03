@@ -283,6 +283,11 @@ class SeatModelTests {
 							&& this.random.nextInt(10) == 0;
 					UUID payment = reuse ? this.payments.get(this.random.nextInt(this.payments.size()))
 							: UUID.randomUUID();
+					if (!reuse) {
+						// Since V3 a ticket refers to its payment: a stand-in for the sale.
+						TestShows.standInPayment(SeatModelTests.this.jdbc, payment, this.show.id(), buyer, hold.holdId(),
+								hold.seatId());
+					}
 					what = who + " pays for seat " + hold.seatId() + " with " + describe(hold.holdId())
 							+ (reuse ? " and a payment that already has a ticket" : "");
 					actual = sell(showSeats, hold, buyer, payment);

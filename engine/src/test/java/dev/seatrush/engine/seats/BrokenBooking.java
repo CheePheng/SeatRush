@@ -95,4 +95,10 @@ final class BrokenBooking implements Crowd.Booking {
 		}));
 	}
 
+	/** A stand-in payment in the test-only schema. */
+	@Override
+	public UUID payment(ShowSeats show, UUID buyerId, UUID holdId, int seatId) {
+		return TestShows.standInPayment(this.jdbc, show.showId(), buyerId, holdId, seatId);
+	}
+
 }

@@ -1,7 +1,7 @@
 # TASKS
 
-Last updated: 2026-12-03 (M2 built, checked, reviewed and fixed; M1's check on port 8080 still
-waits for the port; M3 next).
+Last updated: 2026-12-04 (M3 built and checked; M1's check on port 8080 still waits for the port;
+M4 next).
 
 ## Status
 
@@ -58,6 +58,226 @@ waits for the port; M3 next).
   "Review of M2"); the review's three `Review*` tests are kept. The sweep now skips locked
   seats, and 6.3 says what a hold can wait for and why no deadlock can form. All of M2's "Done
   when" checks were run again on the fixed code (Verified in M2). Next: M3.
+- 2026-12-03 to 2026-12-04: M3 built and checked on this machine: migration V3 (`payments`,
+  `payment_events`, `refunds`, `idempotency_records`, and the tickets' foreign key to their payment)
+  and Pretend Bank's own schema (V4, in `db/bank`); Pretend Bank on a second connector bound to
+  `127.0.0.1:8090` with its own pool of 3 (charges by key, the staged late answer, the outbox with
+  two copies of each event, refunds, voids as tombstones, the payer query); the port filter; the
+  bank client (connect 1 s, read 4 s, no call inside a transaction); `settle()`, `cancel()`, the pay
+  request with idempotency keys, the callback route, the reconciler (a lease, then `@Retryable` bank
+  calls) and the money check of 6.6. Every "Done when" item passed with the shipped timings
+  (Verified in M3), and the seeded run of 1,000 payments printed `chargedTwice=0`,
+  `chargesWithoutTicketOrRefund=0` and `ticketsWithoutOneCharge=0`. Four deliberately broken copies
+  each failed the tests meant to catch them. Findings that changed the design are in
+  `ARCHITECTURE.md` (5, 6.3, 6.4, 7, 9, 12): a release locks the seat before it looks for a payment
+  (looked for inside its own update, a payment recorded while it waited was missed, and a broken
+  copy showed it); Pretend Bank's migrations live in `db/bank`; idempotency records carry a claim
+  token; the background jobs do not start on their own in tests. A first recorded run (23:52) was
+  set aside: in it the reconciler met none of the "same moment" test's payments, and the fault run
+  had no staged timeout; both tests were reworked first (details under "Found in M3"). Next: M4.
+
+### Verified in M3
+
+All from runs on 2026-12-03 and 2026-12-04 (times in +08:00) on this Windows 11 machine, from
+Windows PowerShell 5.1 after `. .\scripts\env.ps1`. They describe this machine, not production. The
+payment tests run with the shipped timings: the bank client connects within 1 s and reads within 4
+s, and Pretend Bank's staged answer comes after 6 s, on real sockets. Their wall clock for
+`next_check_at`, claims on keys and the bank's callback times is one moved by hand (`MutableClock`);
+each show's clock is moved by hand as in M2. The results below are from the recorded `clean verify`
+unless said otherwise.
+
+- `.\mvnw.cmd -B clean verify`, started 23:58:42 on 3 Dec: BUILD SUCCESS, 155 tests, 0 failures:
+  M2's 100 (the seat tests now sell through stand-in payment rows, since V3 gives tickets a foreign
+  key to their payment), 5 more in `ManagementPortTests` and `ShippedSettingsTests`, and 50 new.
+  Maven's "Total time: 02:08 min", 129.77 s wall clock (`Measure-Command`), finished 00:00:52 on 4
+  Dec; inside it, zonky's initdb took 3.816 s and the server start 0.551 s. No "terminating
+  connection" line, and no `postgres` process left. Surefire's times for the slow classes:
+  `PaymentFaultInjectionTests` 29.10 s, `PaymentOrderTests` 24.19 s, `CallbackTests` 20.23 s,
+  `IdempotencyTests` 8.129 s, `BackgroundJobsTests` 6.605 s, `PortTests` 6.067 s,
+  `ReleaseWhilePayingTests` 4.039 s; each other new class under 0.5 s.
+- A late bank answer, then a retry with the same key (`PaymentOrderTests`): the first request
+  answered after 4003 ms with `202 {"status":"unknown","reason":"bank_timeout","staged":true,
+  "heldUntilMs":120000}`; the retry, sent at once, answered 5 ms later with `201`, `chargeCount: 1`,
+  `recoveredFromTimeout: true`, `settledBy: "retry"`, not `409 request_in_progress`. One charge at
+  the bank for the key, one ticket, and the money check `charges=1 tickets=1 refunds=0` with the
+  three counts 0; a third request with the key replayed the stored `201`.
+- Each order of 6.4 (`PaymentOrderTests`), each ending with one charge at the bank, one ticket and
+  clean money and seat checks, the slower path naming the same ticket. The callback before the
+  timeout: delivered while the request still waited for the bank; the request then answered `201`
+  with `settledBy: "callback"`, `recoveredFromTimeout: true` and the callback's ticket. Between the
+  timeout and the retry: the retry answered with the callback's ticket. After the retry: the first
+  copy answered `recorded: true` with the retry's ticket, the second `recorded: false`, and
+  `payment_events` holds one row. The reconciler before the retry: not leased 19 s after the
+  timeout, settled at 20 s (`settledBy: "reconciler"`), and the retry answered with its ticket. The
+  retry and the reconciler at the same moment, three payments in one reconciler run (the reconciler
+  holding the charge it found while the retry runs; the retry's charge held on its way while the
+  reconciler runs; both let go at one barrier): `settled by [retry, reconciler, reconciler]`, the
+  reconciler's ticket equal to the retry's each time. An answer in time: `201`, `settledBy:
+  "answer"`, `recoveredFromTimeout: false`, `chargeCount: 1`, row A seat 2, block "Front centre".
+- A void racing a late charge (`VoidRaceTests`), the charge held on its way to the bank. The void
+  first: 31 s on, the reconciler found no charge, voided the key and cancelled the payment; the held
+  charge then got `voided`, and the same request made a new payment for the hold and answered `201`
+  with it; the first key stayed `VOIDED`, a tombstone that moved no money; money check 1 charge, 1
+  ticket, 0 refunds, the three counts 0. The charge first: it reached the bank just before the
+  reconciler's void, which answered with that charge; the reconciler's step was `settled`, not
+  `cancelled`, and the request named the same ticket (here the request's own answer locked the
+  payment first: `settledBy: "answer"`). A payment the bank never saw (the connection dropped before
+  it): `202` with `reason: "bank_error"`, `staged: false`, and no bank row; 20 s on the reconciler
+  left it (`waiting`), 50 s on it voided the key and cancelled it; the retry with the same key made
+  a new payment and answered `201`, one charge in all, for the new key.
+- Callbacks (`CallbackTests`). Both copies of a charge's event, the only news of the charge: one
+  capture by `callback`, one `payment_events` row. Two copies at the same moment (two threads, one
+  barrier): one `recorded: true`, one `recorded: false`, one capture. A refund's event before its
+  charge's: the hold ran out and was swept, the retry's refund reached the bank but its answer was
+  lost (`409 hold_expired`, `refund.status: "will_refund"`, the payment `REFUND_DUE`); the copies
+  then came in the order `charge.refunded#1, charge.refunded#2, charge.succeeded#1,
+  charge.succeeded#2`; the first finished the refund (`REFUNDED`), the rest changed nothing; one
+  `refunds` row, naming the bank's refund; no ticket; money check `charges=1 tickets=0 refunds=1`,
+  the three counts 0. A capture after the hold was lost, swept or taken by another buyer once it ran
+  out: `409 hold_expired` with `refund.status: "refunded"`, the payment `REFUNDED` (reason
+  `hold_lost`, settled by `retry`), exactly one refund at the bank and one here, no ticket.
+- Idempotency (`IdempotencyTests`). The same key while the first request waited for the staged
+  answer: `409 request_in_progress`; the first then answered `202`, one payment for the hold, and
+  its retry captured it: one charge. The same key with another amount or another hold: `422
+  idempotency_key_reused`, and the key still replays its own `201`. An amount that is not 48: `422
+  amount_mismatch`, stored and replayed, no payment. A second key for a hold whose payment is live
+  found that payment (one payment, one charge). Paying after the hold ran out: `409 hold_expired`
+  with no `refund`, no payment, no charge. The store: a claim that ran out (15 s) is taken over, and
+  its first holder can no longer store an answer or free the key.
+- The assertion (`BankCallsOutsideTransactionsTests`): 8 bank calls inside a transaction (the
+  client's 5 and the reconciler's 3 retrying ones) each failed with `IllegalStateException` ("A call
+  to Pretend Bank inside a database transaction..."); nothing reached the bank; the same call
+  outside a transaction worked. `pay`, `settle` and `cancel` refuse to run inside one too.
+- Ports (`PortTests`: random ports, the shipped connector and filter). On the API port, 9 bank and
+  callback routes answered the filter's `404` (`/bank/charges/{key}` and the charge, void, refund
+  and payer routes, the callback route, `/error`, `/api/v1/../../bank/charges/{key}`, `/`), and the
+  charge and void sent there never reached the bank. On the bank's port: `/api/v1/*`, `/error`,
+  `/actuator/health`, `/` and two non-canonical paths got the filter's `404`; the bank's route
+  answered `{"error":"no_such_charge"}` for an unknown key, and the callback route its own `400` for
+  `{}`. The bank's connector binds `127.0.0.1`: 127.0.0.1 connected, `[::1]` was refused, and so was
+  each of this machine's 3 other addresses (2 IPv6, 1 IPv4), on each of which the API port
+  connected. (The test prints only the kinds of address.) `ShippedSettingsTests`: port 8090, address
+  `127.0.0.1`, pool 3, connect 1 s, read 4 s, the late answer 6 s, callbacks 2 s and 10 s, price 48,
+  the two migration locations, and the jobs on as shipped (`true` in `application.properties`,
+  `false` in test contexts).
+- Live, the dev engine on the shipped bank port, 00:02:19 to 00:02:36 on 4 Dec: `.\mvnw.cmd -B -o
+  spring-boot:test-run "-Dspring-boot.run.arguments=--server.port=18080"` (another program still
+  holds `127.0.0.1:8080`), then a Node script with `fetch` and sockets. Spring logged "Tomcat
+  started on ports 18080 (http), 8090 (http)", then 8081, and "Started EngineApplication in 2.107
+  seconds (process running for 6.683)" (this Windows machine, JVM). `netstat -ano`: 8090 listening
+  on `127.0.0.1` only; 8081 and 18080 on `0.0.0.0` and `[::]`. On 18080: the bank's `GET
+  /bank/charges/{key}`, its void `POST`, the callback `POST` and `/error` got the filter's `404`;
+  `/api/v1/status` passed the filter (Spring's `404`: no route yet). On 8090: the bank's
+  `no_such_charge`; `/api/v1/status` and `/error` the filter's `404`. 127.0.0.1:8090 accepted a
+  connection; `[::1]:8090` and the machine's 3 other addresses refused it, while 18080 accepted on
+  each; after the void sent to 18080 the key was still unknown to the bank. Stopped with `taskkill
+  /T /F`, which left 9 `postgres` (as M1 found); `pg_ctl -m fast stop` on its data folder stopped
+  them: none left.
+- The fault-injection run (`PaymentFaultInjectionTests`): master seed `-5818817476572737829`. 1,000
+  holds paid for, 100 at a time: 91 first calls answered late (staged), 26 dropped before the bank,
+  235 with the bank's callbacks 2 minutes behind. First answers: 883 `201`, 117 `202` (91
+  `bank_timeout`, staged; 26 `bank_error`, not staged). At the end: 1,000 payment rows, 973
+  `CAPTURED`, 20 `REFUNDED`, 7 `CANCELLED`, none open; settled by the answer 883, the retry 77, a
+  callback 29, the reconciler 4; 117 timed out; 7 voids; 2,074 callback copies taken, 1,061 of them
+  duplicates dropped, and for 14 charges the refund's event came before the charge's; 653 reconciler
+  runs, stopped mid-step 7 times and rerun. The money check over the 1,000 shows: `charges=993
+  tickets=973 refunds=20 chargedTwice=0 chargesWithoutTicketOrRefund=0 ticketsWithoutOneCharge=0`;
+  the seat checks `secondTicketsRefused=0 seatLedgerMismatches=0`. Every `201` named the ticket in
+  the database. Set-up 1,114 ms; every request answered by 20,930 ms; all settled after 17 drain
+  rounds, at 26,159 ms. Rerun at 00:01:15 with `-Dseatrush.seed=-5818817476572737829`: the same plan
+  (91, 26, 235) and the same end (973, 20, 7; charges 993, tickets 973, refunds 20; the three counts
+  0); the counts that depend on thread timing differed (the reconciler 5, the retry 76, refund
+  events first 12, stops 6).
+- Money check must fail (`MoneyCheckTests`, ledger rows planted past the payment code): a second
+  charge for a buyer with one ticket: `chargedTwice=1 chargesWithoutTicketOrRefund=1`; a charge for
+  a buyer without a ticket: the same two counts 1; the ticket's charge refunded at the bank:
+  `ticketsWithoutOneCharge=1`; the charge's amount set to 47: `ticketsWithoutOneCharge=1`.
+- Pretend Bank (`PretendBankTests`): a key charged twice is one charge (the second `replayed`); the
+  same key with another amount gets `422`; a void first refuses a later charge (`voided: true`, no
+  amount); a void after a charge answers with the charge and changes nothing; a refund twice is one
+  refund; no charge or a void cannot be refunded (`404`, `409`); the payer query lists one show's
+  charges. An event's first copy fell due 2 s after the charge (not at 1,999 ms), the second 2,440
+  ms later, then nothing more; a late charge's event fell due 16 s after the charge; the
+  refund-first rule chose 177 of 400 random keys.
+- The release (`ReleaseWhilePayingTests`): refused with `PaymentInProgress` while the payment was
+  `UNKNOWN`, the seat still held; after the capture, `HoldExpired`. A release that waited for the
+  seat's lock while a payment was being recorded (another transaction held the lock and had inserted
+  the payment; the test waited until `pg_stat_activity` showed the release waiting on a lock)
+  answered `PaymentInProgress[]`.
+- The jobs on their own (`BackgroundJobsTests`): started by hand, the sender delivered a staged
+  payment's callback once the clock reached it (settled by `callback`), and the reconciler voided
+  and cancelled a payment the bank never saw, 51 s on; both stopped (`copies sent 2, reconciler runs
+  3`).
+- M2's tests on the new schema, in that run: the concurrency test's seeds 1 to 5 printed races 4893,
+  4881, 4696, 4742 and 4759, triedTakenSeats 4740, 4741, 5013, 4843 and 4959, sold 98, 97, 97, 97
+  and 98, and 0 for the three counts; the model's master seed was `5555052875928518928`, and all
+  1,000 sequences matched; checker-must-fail, the crowd of seed 1 on the broken path: `sold=4161
+  seatLedgerMismatches=4062 seatsWithTwoTickets=100`. The statement check found 7 statements that
+  use `:now` (M2's 6 and the pay request's lock of its hold) and no violation.
+- Mutation runs, 23:48 to 23:51 on 3 Dec: copies of `engine/` in the scratchpad, each with one
+  change, run with `-o -f <copy>\engine\pom.xml` from the repository root and the repository's
+  embedded PostgreSQL folder (`-Dseatrush.test.pg.dir`), on the code as it was at 23:48 (its main
+  code differs from the committed code only by one comment's place; the tests changed later as
+  "Found in M3" says).
+  1. The timeout path without `idempotency.retryable(claim)`: `aLateAnswerThenARetry...` and the
+     same-key test in `IdempotencyTests` failed: the retry got `409 request_in_progress`.
+  2. `settle()` without its "already settled" check: 3 tests failed (the callback after the retry
+     and the same-moment test got `500`s; the refund-event-first test's order); the log had 26 "did
+     not move as its lock promised": the conditional state moves refused to turn a captured payment
+     into a refund, so the failure was loud, not a wrong refund.
+  3. A void that overwrites a charge (`ON CONFLICT (key) DO UPDATE ... 'VOIDED'`): the charge-first
+     race failed (the reconciler `cancelled` a charged payment). The fault-injection run, run on
+     this copy too, passed: its interleavings never met that window (a status query that finds
+     nothing, then the charge, then the void), so only the dedicated test covers it.
+  4. The release looking for a payment inside its own update (`... AND NOT EXISTS (SELECT ...
+     payments ...)`): the race test's release answered `Released[seatId=2]` though a payment had
+     been recorded while it waited; the other release test passed.
+
+### Found in M3, for later sessions
+
+- A first recorded run (23:52:13 to 23:54:20 on 3 Dec, 155 tests green, 126.90 s) was set aside as
+  evidence. In it the "same moment" test's reconciler leased none of its 4 payments (`settled by
+  {retry=4}`): with the fault run's 1,000 shows in the context, its lease ran after the retries had
+  settled them. And the fault run had no staged `202`: callbacks settled all 116 late answers before
+  the 4 s timeout, because its clock moved a fixed step per loop, so its speed against real time
+  followed the machine's load. Earlier runs drifted the same way: the same-moment test's reconciler
+  leased 4 of 4 when the class ran alone (23:3x), 0 at 23:41 and 1 at 23:47, after the fault run;
+  the fault run's staged `202`s were 90 of 116 late first calls at 23:41 (when its reconciler
+  settled nothing: follow-ups came only after every first answer, so callbacks, due 16 s after a
+  late charge, always beat the reconciler's look at 20 s) and 49 of 95 at 23:47. Now the same-moment
+  test makes both paths meet (three payments, three orders), each payment's follow-up comes right
+  after its own first answer, a quarter of the payments have their callbacks 2 minutes behind, and
+  the fault run's clock runs at three times real time. The port test also printed this machine's
+  addresses; it now prints only their kinds.
+- In a Java text block, the incidental indentation is removed from every line: `"SELECT " + COLUMNS
+  + """` followed by an indented ` FROM ...` lost its leading space (`settled_at_wall_msFROM`, found
+  at 23:30). Join such pieces with ordinary strings.
+- The bank's late answer is a real `Thread.sleep` of 6 s on a Tomcat thread of the bank's connector,
+  after the commit and outside the bank's pool. Under load (8 in 100 bot payments are staged, M4),
+  each holds one of that connector's threads for 6 s. The second connector gets Tomcat's own
+  defaults (200 threads), not Boot's `server.tomcat.*` settings, and Boot's virtual-thread executor,
+  if turned on, applies to the main connector only: M5 or M8b should set them for it.
+- Each `201` asks the bank for `chargeCount` (one more call); M4 may skip it for bots, which do not
+  read their answer.
+- PostgreSQL logs nothing for M3's paths in a green run; its `ERROR:` lines are still M2's seat
+  tests at work (2,633 in the recorded run: `seats_one_hold_per_buyer`, the three ticket
+  constraints, and the planted deadlock).
+- For M4: the pay request takes `staged` from its caller (the visitor's first payment in a show, 8
+  in 100 bot payments). `PaymentSettings.STANDARD` (price 48, the timeouts, the reconciler's
+  intervals) and `PretendBankSettings.STANDARD` move into `shared/show-settings.json`.
+  `paymentsRetried` is not counted yet. A show may leave `OpenShows` only once its payments are
+  settled: the reconciler serves only the shows there. The end-of-show check is `SeatCheck` plus
+  `MoneyCheck`, after waiting up to 30 s for the reconciler. Releasing a show's open holds at its
+  end meets `PaymentInProgress` for holds whose payment is open: leave those to the payment.
+- For M5: `PaymentAnswer` carries the status and body as the API sends them
+  (`application/problem+json` for errors; `Idempotency-Replayed: true` on a replay). The request
+  hash covers the method, the path and the request's fields as sorted JSON, not the raw body; M5
+  decides whether to hash the raw bytes. Codes from M3: `hold_expired`, `payment_refunded` (new),
+  `request_in_progress`, `idempotency_key_reused`, `amount_mismatch`, `internal_error` (with
+  `errorId`); the `202`'s `reason` is `bank_timeout` or `bank_error`. `GET /payments/{id}` can use
+  `PaymentService.find` and `outcome`.
+- PowerShell: `Select-Object -First N` on Maven's own output still stops Maven early (M1); this
+  session wrote Maven's output to a file and searched the file.
 
 ### Verified in M2
 
@@ -699,6 +919,8 @@ Done when:
   (shown once in the session).
 
 ### M3. Payments and Pretend Bank: "charged once"
+
+Built and checked 2026-12-03 to 2026-12-04 (Status, "Verified in M3", "Found in M3").
 
 Do:
 

@@ -72,7 +72,7 @@ class SeatConcurrencyTests {
 			sweptSeats.add(freed.size());
 			return freed;
 		})) {
-			tally = Crowd.run(show.seats(), show.buyers(), Crowd.engine(this.seats), seed);
+			tally = Crowd.run(show.seats(), show.buyers(), Crowd.engine(this.seats, this.jdbc), seed);
 			sweeps = sweeper.sweeps();
 			assertThat(sweeper.failures()).isZero();
 		}

@@ -69,7 +69,7 @@ class SeatCheckTests {
 				VALUES (:showId, 5, 'PLT-A5', :buyerId, :paymentId, 0)""")
 			.param("showId", show.id())
 			.param("buyerId", show.buyer(2))
-			.param("paymentId", UUID.randomUUID())
+			.param("paymentId", TestShows.standInPayment(this.jdbc, show.id(), show.buyer(2), null, 5))
 			.update();
 		SeatCheckResult result = this.check.check(show.seats());
 		assertThat(result.ticketsWithoutTheirSale()).isEqualTo(1);
@@ -111,7 +111,8 @@ class SeatCheckTests {
 		for (int buyer = 0; buyer < 2; buyer++) {
 			int seatId = buyer + 1;
 			HoldOutcome.Held held = (HoldOutcome.Held) this.seats.hold(show.seats(), show.buyer(buyer), seatId, false);
-			assertThat(this.seats.sell(show.seats(), held.holdId(), seatId, show.buyer(buyer), UUID.randomUUID()))
+			UUID payment = TestShows.standInPayment(this.jdbc, show.id(), show.buyer(buyer), held.holdId(), seatId);
+			assertThat(this.seats.sell(show.seats(), held.holdId(), seatId, show.buyer(buyer), payment))
 				.isInstanceOf(Sale.Sold.class);
 		}
 		return show;

@@ -122,8 +122,10 @@ class CheckerMustFailTests {
 				new ShowClock(new ManualWallClock()), SeatSettings.STANDARD, 2);
 		HoldOutcome.Held first = held(this.broken.hold(show.seats(), show.buyer(0), 2, false));
 		HoldOutcome.Held second = held(this.broken.hold(show.seats(), show.buyer(1), 2, false));
-		this.broken.sell(show.seats(), first.holdId(), 2, show.buyer(0), UUID.randomUUID());
-		this.broken.sell(show.seats(), second.holdId(), 2, show.buyer(1), UUID.randomUUID());
+		this.broken.sell(show.seats(), first.holdId(), 2, show.buyer(0),
+				this.broken.payment(show.seats(), show.buyer(0), first.holdId(), 2));
+		this.broken.sell(show.seats(), second.holdId(), 2, show.buyer(1),
+				this.broken.payment(show.seats(), show.buyer(1), second.holdId(), 2));
 		SeatCheckResult result = this.brokenCheck.check(show.id(), 0);
 		System.out.println("checker-must-fail, two buyers on one seat (broken path): " + result);
 		assertThat(result.seatsWithTwoTickets()).isEqualTo(1);
@@ -138,8 +140,8 @@ class CheckerMustFailTests {
 				SeatSettings.STANDARD, 2);
 		HoldOutcome.Held first = held(this.seats.hold(show.seats(), show.buyer(0), 2, false));
 		assertThat(this.seats.hold(show.seats(), show.buyer(1), 2, false)).isInstanceOf(HoldOutcome.SeatTaken.class);
-		assertThat(this.seats.sell(show.seats(), first.holdId(), 2, show.buyer(0), UUID.randomUUID()))
-			.isInstanceOf(Sale.Sold.class);
+		UUID payment = TestShows.standInPayment(this.jdbc, show.id(), show.buyer(0), first.holdId(), 2);
+		assertThat(this.seats.sell(show.seats(), first.holdId(), 2, show.buyer(0), payment)).isInstanceOf(Sale.Sold.class);
 		// Buyer 1 never got a hold; a sale with any hold id finds nothing to sell.
 		assertThat(this.seats.sell(show.seats(), UUID.randomUUID(), 2, show.buyer(1), UUID.randomUUID()))
 			.isInstanceOf(Sale.HoldGone.class);

@@ -11,36 +11,41 @@ import org.jspecify.annotations.Nullable;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 
-/** Sets up shows for the seat tests, and reads their rows back. */
-final class TestShows {
+/** Sets up shows for the seat and payment tests, and reads their rows back. */
+public final class TestShows {
 
 	/** A show set up for a test: its seats in memory, and its buyers, in the order they were made. */
-	record TestShow(ShowSeats seats, List<UUID> buyers) {
+	public record TestShow(ShowSeats seats, List<UUID> buyers) {
 
-		UUID id() {
+		public UUID id() {
 			return this.seats.showId();
 		}
 
-		UUID buyer(int index) {
+		public UUID buyer(int index) {
 			return this.buyers.get(index);
 		}
 
 	}
 
 	/** A seat row as stored. */
-	record SeatRow(int seatId, SeatState status, @Nullable UUID holdId, @Nullable UUID heldBy,
+	public record SeatRow(int seatId, SeatState status, @Nullable UUID holdId, @Nullable UUID heldBy,
 			@Nullable Long heldUntilMs, int holdExtensions, @Nullable UUID soldTo) {
 	}
 
 	/** A ticket row as stored. */
-	record TicketRow(int seatId, String id, UUID buyerId, UUID paymentId, long issuedAtMs) {
+	public record TicketRow(int seatId, String id, UUID buyerId, UUID paymentId, long issuedAtMs) {
 	}
+
+	static final String STAND_IN_PAYMENT = """
+			INSERT INTO payments (id, show_id, buyer_id, hold_id, seat_id, amount_coins, status, created_at_wall_ms,
+			                      next_check_at)
+			VALUES (:id, :showId, :buyerId, :holdId, :seatId, 48, 'CANCELLED', 0, 0)""";
 
 	private TestShows() {
 	}
 
 	/** Inserts a show, its seats (all free) and {@code buyers} bots, and returns them. */
-	static TestShow create(ShowStore shows, SeatService seats, Hall hall, ShowClock clock, SeatSettings settings,
+	public static TestShow create(ShowStore shows, SeatService seats, Hall hall, ShowClock clock, SeatSettings settings,
 			int buyers) {
 		UUID showId = UUID.randomUUID();
 		shows.insertShow(showId, 1, 1, 3_000);
@@ -53,7 +58,31 @@ final class TestShows {
 		return new TestShow(showSeats, List.copyOf(buyerIds));
 	}
 
-	static List<SeatRow> seats(JdbcClient jdbc, UUID showId) {
+	/**
+	 * A stand-in payment for a sale in the seat tests, which take no payments: since V3 a ticket
+	 * refers to its payment (for its show, buyer and seat). It is {@code CANCELLED}, so it never
+	 * counts as the hold's live payment, never stops a release, and the reconciler never takes it.
+	 * @return its id, to sell with
+	 */
+	public static UUID standInPayment(JdbcClient jdbc, UUID showId, UUID buyerId, @Nullable UUID holdId, int seatId) {
+		UUID id = UUID.randomUUID();
+		standInPayment(jdbc, id, showId, buyerId, holdId, seatId);
+		return id;
+	}
+
+	/** {@link #standInPayment(JdbcClient, UUID, UUID, UUID, int)} with a given id. */
+	public static void standInPayment(JdbcClient jdbc, UUID paymentId, UUID showId, UUID buyerId, @Nullable UUID holdId,
+			int seatId) {
+		jdbc.sql(STAND_IN_PAYMENT)
+			.param("id", paymentId)
+			.param("showId", showId)
+			.param("buyerId", buyerId)
+			.param("holdId", (holdId != null) ? holdId : UUID.randomUUID())
+			.param("seatId", seatId)
+			.update();
+	}
+
+	public static List<SeatRow> seats(JdbcClient jdbc, UUID showId) {
 		return jdbc.sql("""
 				SELECT seat_id, status, hold_id, held_by, held_until_ms, hold_extensions, sold_to
 				  FROM seats WHERE show_id = :showId ORDER BY seat_id""")
@@ -65,11 +94,11 @@ final class TestShows {
 			.list();
 	}
 
-	static SeatRow seat(JdbcClient jdbc, UUID showId, int seatId) {
+	public static SeatRow seat(JdbcClient jdbc, UUID showId, int seatId) {
 		return seats(jdbc, showId).get(seatId - 1);
 	}
 
-	static List<TicketRow> tickets(JdbcClient jdbc, UUID showId) {
+	public static List<TicketRow> tickets(JdbcClient jdbc, UUID showId) {
 		return jdbc.sql("""
 				SELECT seat_id, id, buyer_id, payment_id, issued_at_ms
 				  FROM tickets WHERE show_id = :showId ORDER BY seat_id, id""")

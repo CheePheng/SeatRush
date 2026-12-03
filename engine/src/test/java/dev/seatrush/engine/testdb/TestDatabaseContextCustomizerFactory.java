@@ -25,8 +25,17 @@ import org.springframework.test.context.TestContextAnnotationUtils;
  * <p>A {@code @SpringBootTest} class without it is refused before its context is built. Every such
  * class in this project needs the database, and without this check it would pass or fail
  * depending on which test classes ran before it.
+ *
+ * <p>Since M3 it also keeps the engine's background jobs (the payment reconciler, Pretend Bank's
+ * callback sender) from starting on their own ({@code seatrush.jobs.auto-startup=false}). Every
+ * test context shares the run's one database, and Spring keeps contexts open between test
+ * classes, so one context's jobs would lease and settle another's payments at times no test
+ * controls. A test that needs them runs them itself, by hand or by starting them.
  */
 public final class TestDatabaseContextCustomizerFactory implements ContextCustomizerFactory {
+
+	/** The setting that keeps the background jobs from starting on their own in test contexts. */
+	public static final String JOBS_AUTO_STARTUP = "seatrush.jobs.auto-startup";
 
 	@Override
 	public @Nullable ContextCustomizer createContextCustomizer(Class<?> testClass,
@@ -52,7 +61,8 @@ public final class TestDatabaseContextCustomizerFactory implements ContextCustom
 				.getPropertySources()
 				.addFirst(new MapPropertySource("seatrush-test-database",
 						Map.of("spring.datasource.url", database.jdbcUrl(), "spring.datasource.username",
-								database.username(), "spring.datasource.password", database.password())));
+								database.username(), "spring.datasource.password", database.password(),
+								JOBS_AUTO_STARTUP, "false")));
 			run.closeBeforeTheDatabase(context, mergedConfig);
 		}
 

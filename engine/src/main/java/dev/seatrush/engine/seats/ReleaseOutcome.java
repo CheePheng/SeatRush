@@ -1,9 +1,6 @@
 package dev.seatrush.engine.seats;
 
-/**
- * What releasing a hold ended with ({@link SeatService#release}). From M3, a release is also
- * refused while the hold has a payment {@code PENDING} or {@code UNKNOWN} (6.3).
- */
+/** What releasing a hold ended with ({@link SeatService#release}). */
 public sealed interface ReleaseOutcome {
 
 	/** The seat is free again. */
@@ -12,6 +9,13 @@ public sealed interface ReleaseOutcome {
 
 	/** The buyer holds no such seat any more: it was swept, taken once it ran out, or sold. */
 	record HoldExpired() implements ReleaseOutcome {
+	}
+
+	/**
+	 * The hold has a payment {@code PENDING} or {@code UNKNOWN} ({@code payment_in_progress}, 6.3):
+	 * the seat stays held, so that a charge the bank may already have taken can still buy it.
+	 */
+	record PaymentInProgress() implements ReleaseOutcome {
 	}
 
 }

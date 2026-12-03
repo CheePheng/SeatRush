@@ -11,6 +11,8 @@ import java.util.concurrent.atomic.LongAdder;
 
 import org.jspecify.annotations.Nullable;
 
+import org.springframework.jdbc.core.simple.JdbcClient;
+
 /**
  * A crowd of buyers booking seats in one show at once, each on its own virtual thread: the load of
  * the concurrency test (ARCHITECTURE.md Section 12). Every buyer starts at the same moment, the
@@ -33,6 +35,9 @@ final class Crowd {
 		ReleaseOutcome release(ShowSeats show, UUID buyerId, UUID holdId);
 
 		Sale sell(ShowSeats show, UUID holdId, int seatId, UUID buyerId, UUID paymentId);
+
+		/** A stand-in payment for a sale: since V3 a ticket refers to its payment. */
+		UUID payment(ShowSeats show, UUID buyerId, UUID holdId, int seatId);
 
 	}
 
@@ -77,8 +82,8 @@ final class Crowd {
 	private Crowd() {
 	}
 
-	/** The engine's booking steps. */
-	static Booking engine(SeatService seats) {
+	/** The engine's booking steps, with stand-in payments written through {@code jdbc}. */
+	static Booking engine(SeatService seats, JdbcClient jdbc) {
 		return new Booking() {
 
 			@Override
@@ -99,6 +104,11 @@ final class Crowd {
 			@Override
 			public Sale sell(ShowSeats show, UUID holdId, int seatId, UUID buyerId, UUID paymentId) {
 				return seats.sell(show, holdId, seatId, buyerId, paymentId);
+			}
+
+			@Override
+			public UUID payment(ShowSeats show, UUID buyerId, UUID holdId, int seatId) {
+				return TestShows.standInPayment(jdbc, show.showId(), buyerId, holdId, seatId);
 			}
 
 		};
@@ -200,7 +210,8 @@ final class Crowd {
 			tally.paidLate.increment();
 		}
 		try {
-			Sale sale = booking.sell(show, held.holdId(), held.seatId(), buyer, UUID.randomUUID());
+			UUID payment = booking.payment(show, buyer, held.holdId(), held.seatId());
+			Sale sale = booking.sell(show, held.holdId(), held.seatId(), buyer, payment);
 			if (sale instanceof Sale.Sold) {
 				tally.sold.increment();
 			}

@@ -305,7 +305,13 @@ or `202`: `{ "paymentId": "uuid", "status": "unknown", "reason": "bank_timeout",
 - `settledBy` is `answer`, `retry`, `callback` or `reconciler`: which path settled the payment.
 - `staged` is true only when this attempt carried the scenario header. A real timeout says false.
 - `chargeCount` is Pretend Bank's count of this buyer's charges in this show, less refunds, read
-  from the bank after the sale. It is not a constant: a double charge would show here.
+  from the bank after the sale. It is not a constant: a double charge would show here. (M3: it is
+  `null` if that read fails; the payment is captured all the same.)
+- `recoveredFromTimeout` is true when a bank call for the payment timed out or failed before it was
+  captured, whichever path then settled it (M3: the payment's `timed_out` flag).
+- The `202`'s `reason` is `bank_timeout` when the engine's read timed out, `bank_error` when the
+  bank could not be reached or answered with a server error (added in M3: a connection that drops
+  is not a timeout, and the page should not say the bank was slow).
 
 ### Errors
 
@@ -332,6 +338,7 @@ Every error is RFC 9457 problem details, `Content-Type: application/problem+json
 | `sold_out` | 409 | No free seats |
 | `hold_expired` | 409 | Pay or extend after the hold ran out; carries `refund.status` (`refunded` or `will_refund`) if a charge was made |
 | `payment_in_progress` | 409 | Release while a payment is `PENDING` or `UNKNOWN` |
+| `payment_refunded` | 409 | Pay: the database refused the ticket (layer 2: the seat or the buyer already has one from another payment), so the charge is refunded; carries `refund.status`. Added in M3; it should never be seen, as `secondTicketsRefused` should stay 0 |
 | `no_extensions_left` | 409 | The 11th extension |
 | `request_in_progress` | 409 | The same key is still being processed; retry after 1 s |
 | `show_ended` | 410 | The show has ended; carries `endReason` |
@@ -367,6 +374,15 @@ Every error is RFC 9457 problem details, `Content-Type: application/problem+json
   the same key resumes the work (6.4) instead of meeting `409 request_in_progress`.
 - A stored `POST /shows` answer is kept without its buyer token, which is rebuilt on replay.
 - Records live as long as the database: until the container sleeps.
+- Built in M3 (`IdempotencyStore`), with two additions. A claim carries a random token
+  (`claim_token`), and only the holder of the token can finish the row (store the answer, mark it
+  retryable, record the resource): a request that outlives its 15 s claim, which another request
+  with the key then takes over, cannot overwrite the new owner's answer (a test covers it). And the
+  request hash is the SHA-256 of the method and path and the request's fields as sorted JSON, not
+  of the raw body; M5 decides whether to hash the raw bytes. A claim is single statements, each its
+  own transaction; the `202` path marks the key retryable in the same transaction that moves the
+  payment to `UNKNOWN`, so a retry sent the moment the `202` arrives never meets
+  `409 request_in_progress` (a broken copy without that line failed the test, TASKS.md).
 
 ### Versioning
 
@@ -539,7 +555,17 @@ RETURNING seat_id;
 - Holds and turns last 2:00 of show time. `extend` adds 2:00, up to 10 times (D19). Bots never
   extend. (M2: an extension adds 2:00 to the hold's end, only while the hold has time left; a hold
   past its end answers `hold_expired`.)
-- Release is refused while that hold has a payment `PENDING` or `UNKNOWN`.
+- Release is refused while that hold has a payment `PENDING` or `UNKNOWN`. Built in M3 in two
+  steps, in one transaction: lock the buyer's held seat (`SELECT ... FOR NO KEY UPDATE`), then look
+  for such a payment in a statement of its own, then free the seat. The pay request holds the same
+  lock while it records its payment, so a release that waited for it sees the payment: under Read
+  Committed each statement reads the newest commits. Looked for inside the release's own update
+  (`... AND NOT EXISTS (SELECT ... FROM payments ...)`), the payment would be read from the
+  statement's snapshot, taken before the wait, and missed; a broken copy written that way released
+  a seat whose payment had just been recorded (`ReleaseWhilePayingTests`, TASKS.md). The lock is
+  `FOR NO KEY UPDATE`, an update's own lock, so the foreign-key checks of rows that refer to the
+  seat (payments, tickets) do not wait for it. A release keeps one seat's lock and waits for none
+  other, as this section requires.
 - A buyer whose hold ran out goes back to choosing with a new 2:00 turn. A buyer whose turn ran out
   leaves the queue.
 - The suggested seat: the "Take row F, seat 12" button sends `{ seatId, fallback: "next_best" }`.
@@ -690,16 +716,21 @@ Pretend Bank (in-process, own schema `bank`, own pool of 3 connections, `127.0.0
 The reconciler runs every 2 s of wall time and serves every show, so `next_check_at` is wall-clock
 time from an injected `Clock`:
 
-1. It leases up to 20 payments in one short transaction, and commits:
+1. It leases up to 20 payments in one short transaction, and commits. As built in M3 (the design
+   wrote `id IN (SELECT ...)` and served every payment in the database; the subquery is now an
+   array that runs once, as the sweep's became in M2's review, and the lease takes only the shows
+   this engine runs, for the reasons in the notes below):
 
 ```sql
 UPDATE payments
-   SET next_check_at = :wallNowMs + 30000, attempts = attempts + 1
- WHERE id IN (SELECT id FROM payments
-               WHERE status IN ('PENDING', 'UNKNOWN', 'REFUND_DUE')
-                 AND next_check_at <= :wallNowMs
-               ORDER BY next_check_at LIMIT 20
-               FOR UPDATE SKIP LOCKED)
+   SET next_check_at = :wallNowMs + :leaseMs, attempts = attempts + 1
+ WHERE id = ANY (ARRAY(SELECT id FROM payments
+                        WHERE status IN ('PENDING', 'UNKNOWN', 'REFUND_DUE')
+                          AND next_check_at <= :wallNowMs
+                          AND show_id = ANY (CAST(:showIds AS uuid[]))
+                        ORDER BY next_check_at LIMIT :batch
+                        FOR UPDATE SKIP LOCKED))
+   AND status IN ('PENDING', 'UNKNOWN', 'REFUND_DUE')
 RETURNING id, status, created_at_wall_ms;
 ```
 
@@ -722,7 +753,67 @@ their tickets (`chargedTwice`); every charge has a ticket or a refund
 Each order of events has its own test (M3): the callback before the engine's timeout, between the
 timeout and the retry, and after the retry; the reconciler before the retry; the retry and the
 reconciler at the same moment; a void racing a late charge, in both orders; a capture after the
-hold was lost; and a retry after a `202`, which must not meet `409 request_in_progress`.
+hold was lost; and a retry after a `202`, which must not meet `409 request_in_progress`. Results
+and dates are in `TASKS.md` ("Verified in M3").
+
+As built in M3 (`dev.seatrush.engine.payments`, `dev.seatrush.engine.bank`), where it adds to or
+departs from the above:
+
+- Recording the payment (step 1): the request first looks for the hold's live payment and, if
+  there is one, takes it as its own (a second key for the same hold gets the same payment, so one
+  charge). Otherwise it locks the buyer's held seat, with time left (`held_until_ms > :now`,
+  filtered on `show_id`), `FOR NO KEY UPDATE`, and inserts the payment while it holds that lock, so
+  a release waits and then refuses (6.3). No seat held with time left: `409 hold_expired`, with no
+  charge. Two requests with different keys racing for one hold: the second insert meets
+  `payments_one_live_per_hold` and takes the first's payment. The amount is checked first
+  (`422 amount_mismatch`, a final answer).
+- The scenario header goes only on the first bank call of a payment this request just made; a
+  retry never carries it. A void answer on any call (not only a retry's) cancels the payment and,
+  if the hold is still the buyer's, makes a new payment for it in the same request, without the
+  header.
+- Step 4 moves the payment to `UNKNOWN` and marks the key retryable in one transaction. A bank call
+  that fails after another path settled the payment sets `timed_out` too, so
+  `recoveredFromTimeout` holds whoever settled it (the callback-before-the-timeout case).
+- `settle()` and `cancel()` move the payment with conditional updates that return the new row; the
+  payment's lock means they must match, and if one does not, `settle()` throws rather than go on. A
+  broken copy of `settle()` without its "already settled" check showed this: the slower path tried
+  to sell again, found the hold gone, and the refund move matched nothing, so the request failed
+  loudly instead of refunding a captured payment (TASKS.md). After a refusal by layer 2 the reason
+  goes on the payment (`refund_reason`: `hold_lost`, `seat_has_ticket`, `buyer_has_ticket`) and into
+  its `refunds` row; layer 2's reasons answer `409 payment_refunded` (Section 5).
+- Every path that finds the hold gone refunds at once, the callback path included; when the refund
+  call gets no answer the payment stays `REFUND_DUE` (`will_refund`) and the reconciler, or the
+  bank's refund event, finishes it.
+- The callback route is `POST /callbacks/pretend-bank` on the bank's port. An event for a payment
+  this engine does not have, or of a show it does not run, gets `404`, and the bank does not send
+  it again. The event is recorded in a statement of its own before `settle()`; if `settle()` then
+  fails, the second copy finds the event recorded and stops, and the reconciler settles the payment
+  when it is due.
+- The reconciler serves the shows this engine runs (`OpenShows`, filled by `SeatService.open`),
+  given to the lease as one array (`show_id = ANY (CAST(:showIds AS uuid[]))`, so the number of
+  shows never meets the driver's limit on parameters). In the engine that is every show in the
+  database; in the tests, several Spring contexts share one database, and each must settle only
+  its own. The lease's subquery is an array (`id = ANY (ARRAY(...))`), as the sweep's is (6.3), so
+  it runs once whatever plan PostgreSQL picks, and the outer statement checks the state again.
+  `@Retryable`: three tries in all (`maxRetries = 2`), 200 ms then 400 ms apart with up to 100 ms
+  of jitter, only for `BankUnavailableException`; at most 3 x (1 s + 4 s) plus the delays, inside
+  the 30 s lease. The plain client, on the visitor's path, never retries. A run catches what one
+  payment's step throws and goes on; an `Error` stops the run, as a crash would, and the payments it
+  had leased come back when their lease runs out (the fault-injection run does this).
+- Pretend Bank's late answer is a sleep after the commit, outside its transaction and its pool. Its
+  callback sender (`PretendBankOutbox`) leases the events that are due with `FOR UPDATE SKIP LOCKED`
+  and sends them in the order they fell due, outside the transaction; a `2xx` or `4xx` answer counts
+  as sent, a `5xx` or no answer is sent again 1 s later. The second copy's gap (1 to 3 s) is fixed
+  by the event's id, and "sometimes" for a refund's event means: about one key in two, fixed by the
+  charge's key, has its refund's event due 1 ms before the charge's, if the charge's has not gone
+  yet. A key used again for a different charge gets `422 key_reused`.
+- Both background jobs, the reconciler and the callback sender, run on a virtual thread that waits
+  between runs and is never interrupted during one (an interrupt closes the socket a JDBC or HTTP
+  call blocks on); like the sweeper they catch, count and log whatever a run throws. They start
+  with the engine (`seatrush.jobs.auto-startup`); the test contexts turn them off (Section 12).
+- Wall-clock times (`created_at_wall_ms`, `next_check_at`, `settled_at_wall_ms`, claims, the bank's
+  due times) come from an injected `java.time.Clock` bean; a ticket's `boughtAtServerMs` is the
+  payment's `settled_at_wall_ms`, so every path names the same time.
 
 ### 6.5 No seat sold twice
 
@@ -770,6 +861,13 @@ reports `checkComplete: false`). It writes `show_results` and fills `result`:
 - Charged once: `chargedTwice`, `chargesWithoutTicketOrRefund` and `ticketsWithoutOneCharge`,
   found by comparing `bank.charges` and `bank.refunds` with `payments` and `tickets`. The two
   ledgers have no foreign keys between them, so the check compares them instead of trusting a link.
+  (M3: `MoneyCheck`, one SQL statement over the bank's ledger and the tickets, which meet only where
+  the bank's key equals a ticket's payment id. A net charge is a charge, not a void, with no bank
+  refund. `chargedTwice` counts buyers whose net charges exceed the price times their tickets;
+  `chargesWithoutTicketOrRefund` net charges whose key is no ticket's payment;
+  `ticketsWithoutOneCharge` tickets without exactly one net charge at the price. It also returns the
+  charges, tickets and refunds it saw, and logs one line with the show id if a count is not 0.
+  `MoneyCheckTests` makes each count non-zero with a ledger row planted past the payment code.)
 - Fair queue: `outOfOrderAdmissions`, recomputed from what the queue and the gate wrote rather than
   from the gate's own counter: buyers admitted after someone with a later place.
 
@@ -813,29 +911,39 @@ links to the test that shows it can be non-zero on a broken path.
 | `shows` | `id`, `seed`, `settings_version`, `status`, `speed`, `doors_open_at_ms`, `ended_at_ms`, `end_reason`, `visitor_buyer_id`, `visitor_hash` | One row per show. `CHECK`s on status (`RUNNING`/`ENDED`), speed (1 or 8) and end reason; an ended show has its end time and reason |
 | `buyers` | `id`, `show_id`, `kind` (`VISITOR`/`BOT`/`LOAD`), `arrived_at_ms`, `place`, `admission_seq`, `admitted_at_ms`, `first_estimate_ms`, `estimate_basis`, `wait_overlapped_skip`, `outcome` | The queue's record; the live queue is in memory. Bot rows are inserted in batches. No token is stored. `UNIQUE (show_id, id)` (what seats and tickets refer to), `UNIQUE (show_id, place)`, `UNIQUE (show_id, admission_seq)`; `outcome` has no `CHECK` until M4 sets its values |
 | `seats` | `(show_id, seat_id)`, `best_rank`, `status` (`FREE`/`HELD`/`SOLD`), `hold_id`, `held_by`, `held_until_ms`, `hold_extensions`, `sold_to` | PK; `CHECK` on status; partial `UNIQUE (show_id, held_by) WHERE status = 'HELD'` (`seats_one_hold_per_buyer`). M2 added `UNIQUE (show_id, best_rank)`, so the best free seat is always one seat; `seats_fields_match_status` (6.5); and foreign keys `(show_id, held_by)` and `(show_id, sold_to)` to `buyers (show_id, id)`, so a seat can only name a buyer of its own show |
-| `payments` | `id`, `show_id`, `buyer_id`, `hold_id`, `seat_id`, `amount_coins`, `status`, `staged`, `settled_by`, `attempts`, `created_at_wall_ms`, `next_check_at` (wall clock, ms) | Partial `UNIQUE (hold_id) WHERE status <> 'CANCELLED'`; index on `(status, next_check_at)` |
-| `payment_events` | `event_id`, `payment_id`, `kind`, `received_at_ms` | PK `event_id` (callback dedupe) |
-| `tickets` | `id` (short code), `show_id`, `seat_id`, `buyer_id`, `payment_id`, `issued_at_ms` | `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)`, `UNIQUE (payment_id)`, named `tickets_one_per_seat`, `tickets_one_per_buyer` and `tickets_one_per_payment` (the sale step tells them apart by name). Changed in M2: the key is `(show_id, seat_id)`, and `id` is no key. The code is three random characters and the seat (`7Q4-F12`), so it is unique within its show because the seat is; as the table's key it could collide across shows and refuse a sale, and as a second unique index it would compete with `tickets_one_per_seat` to name a second ticket for a seat. Foreign keys to `seats` and to `buyers (show_id, id)`; `payment_id` gets its foreign key with `payments` in M3 |
-| `refunds` | `id`, `payment_id`, `bank_refund_id`, `reason` | `UNIQUE (payment_id)` |
-| `idempotency_records` | `(scope, key)`, `method_path`, `request_hash`, `state` (`in_progress`/`retryable`/`done`), `claimed_until`, `resource_id`, `response_status`, `response_body` | PK `(scope, key)` |
+| `payments` | `id`, `show_id`, `buyer_id`, `hold_id`, `seat_id`, `amount_coins`, `status`, `staged`, `settled_by`, `attempts`, `created_at_wall_ms`, `next_check_at` (wall clock, ms); M3 added `timed_out` (for `recoveredFromTimeout`), `refund_reason` and `settled_at_wall_ms` (the ticket's purchase time) | Partial `UNIQUE (hold_id) WHERE status <> 'CANCELLED'` (`payments_one_live_per_hold`); index on `(status, next_check_at)`. M3 added `CHECK`s on status, `settled_by` and the reason, `payments_fields_match_status` (an open or cancelled payment names no path, reason or time; a settled one names its path and time; a refund its reason), `UNIQUE (id, show_id, buyer_id, seat_id)` (what a ticket refers to), and foreign keys to `buyers (show_id, id)` and `seats` |
+| `payment_events` | `event_id`, `payment_id`, `kind`, `received_at_ms` (show time) | PK `event_id` (callback dedupe); `kind` is `charge.succeeded` or `charge.refunded` |
+| `tickets` | `id` (short code), `show_id`, `seat_id`, `buyer_id`, `payment_id`, `issued_at_ms` | `UNIQUE (show_id, seat_id)`, `UNIQUE (show_id, buyer_id)`, `UNIQUE (payment_id)`, named `tickets_one_per_seat`, `tickets_one_per_buyer` and `tickets_one_per_payment` (the sale step tells them apart by name). Changed in M2: the key is `(show_id, seat_id)`, and `id` is no key. The code is three random characters and the seat (`7Q4-F12`), so it is unique within its show because the seat is; as the table's key it could collide across shows and refuse a sale, and as a second unique index it would compete with `tickets_one_per_seat` to name a second ticket for a seat. Foreign keys to `seats` and to `buyers (show_id, id)`. M3 added `tickets_payment`, `(payment_id, show_id, buyer_id, seat_id)` to `payments`, so a ticket can only name a payment for its own show, buyer and seat. (M2's seat tests sell through stand-in payment rows, `CANCELLED` so that no other rule meets them.) |
+| `refunds` | `id`, `payment_id`, `bank_refund_id`, `reason` | `UNIQUE (payment_id)`; `reason` is `hold_lost`, `seat_has_ticket` or `buyer_has_ticket`, copied from the payment |
+| `idempotency_records` | `(scope, key)`, `method_path`, `request_hash`, `state` (`in_progress`/`retryable`/`done`), `claimed_until` (wall clock, ms), `resource_id`, `response_status`, `response_body`; M3 added `claim_token` | PK `(scope, key)`; a `CHECK` that a claimed row has its time and token and no answer, a retryable one none of them, and a done one its answer (Section 5) |
 | `show_results` | `show_id`, `result` (jsonb), `checked_at` | One row per checked show |
-| `bank.charges` | `id`, `key`, `show_id`, `payer_ref`, `amount_coins`, `status` (`CHARGED`/`REFUNDED`/`VOIDED`) | `UNIQUE (key)`. A `VOIDED` row is a tombstone that moved no money |
-| `bank.refunds` | `id`, `charge_id` | `UNIQUE (charge_id)` |
-| `bank.outbox` | `event_id`, `charge_id`, `kind`, `due_at`, `copies_sent` | Callbacks still to send; schedule in 6.4 |
+| `bank.charges` | `id`, `key`, `show_id`, `payer_ref`, `amount_coins`, `status` (`CHARGED`/`REFUNDED`/`VOIDED`), `created_at_wall_ms` | `UNIQUE (key)`. A `VOIDED` row is a tombstone that moved no money, with no show, payer or amount (a `CHECK`); index on `(payer_ref, show_id)` for the payer query |
+| `bank.refunds` | `id`, `charge_id`, `created_at_wall_ms` | `UNIQUE (charge_id)` |
+| `bank.outbox` | `event_id`, `charge_id`, `kind`, `refund_id`, `due_at` (wall clock, ms), `copies_sent` | Callbacks still to send; schedule in 6.4; a refund's event names its refund; `copies_sent` 0 to 2; a partial index on `due_at` for events still to send |
 
-There are no foreign keys from `public` to `bank`. The bank is a separate party, so the
-end-of-show check compares the two ledgers instead of trusting a link. Flyway owns the schema
-(`engine/src/main/resources/db/migration`). A show's rows stay until the container sleeps.
-`V2__shows_buyers_seats_tickets.sql` (M2) creates `shows`, `buyers`, `seats` and `tickets`; the
-payment tables and the bank schema arrive with M3. Every database starts empty (6.1, D6), so a
-migration never meets old rows, but later changes still go into new migrations rather than edits
-of applied ones.
+There are no foreign keys from `public` to `bank`. The bank is a separate party, so the end-of-show
+check compares the two ledgers instead of trusting a link. Flyway owns the schema
+(`engine/src/main/resources/db/migration`, and since M3 `db/bank` for Pretend Bank's schema, run by
+the same Flyway in one history: `spring.flyway.locations`). Changed in M3: the bank's migration (V4)
+lives in a location of its own because the checker-must-fail test runs `db/migration` into a
+test-only schema, and a migration that creates the fixed schema `bank` would fail there the second
+time. Spring Boot's native-image hints cover `db/migration` only, so the engine registers
+`db/bank/**` itself. Pretend Bank reaches its tables through its own pool of 3 (D13), made from the
+engine pool's URL and user; that pool, its transaction manager and its template are not Spring
+beans, because a second `DataSource` or transaction manager bean would switch off Spring Boot's
+configuration of the engine's own (read in Boot 4.2's classes: its pooled `DataSource` is
+`@ConditionalOnMissingBean({DataSource, XADataSource})`, its transaction manager
+`@ConditionalOnMissingBean(TransactionManager)`). A show's rows stay until the container sleeps.
+`V2__shows_buyers_seats_tickets.sql` (M2) creates `shows`, `buyers`, `seats` and `tickets`;
+`V3__payments.sql` and `db/bank/V4__pretend_bank.sql` (M3) the payment tables and the bank schema.
+Every database starts empty (6.1, D6), so a migration never meets old rows, but later changes still
+go into new migrations rather than edits of applied ones.
 
 ### Elsewhere
 
 | Data | Where | Kept |
 |---|---|---|
-| Live queue, gate, show clocks, bot threads, counters, per-seat commit times | Engine memory | Until the show ends; counters copied into `show_results` |
+| Live queue, gate, show clocks, bot threads, counters, per-seat commit times, the shows the engine runs (`OpenShows`, M3) | Engine memory | Until the show ends; counters copied into `show_results` |
 | Buyer-token key | Engine memory | Until the container stops |
 | Awake intervals and the daily budget; wake log (requested, ready, stopped, reason, exit code, image, instance); show-less wakes per day | Durable Object SQLite | 90 days |
 | Daily salt; per salted visitor hash: shows in the last hour, show time today | Durable Object SQLite (the salt is also cached in Worker memory for the day) | Salt 1 day; counts 2 days |
@@ -925,9 +1033,30 @@ once per start, and M9 records what it is.
 
 Found in M1's review: Boot also serves an endpoint links page at `/actuator` on 8081; it is off
 (`management.endpoints.web.discovery.enabled=false`), and a test checks its `404`. Spring's
-`/error` route still answers on every port (`200` with status 999 on 8081, `500` on 8080); M3's
-port filter and M5's port tests cover it. `ShippedSettingsTests` checks the port numbers as
-shipped, since the HTTP tests run on random ports.
+`/error` route answered on every port (`200` with status 999 on 8081, `500` on 8080); since M3's
+port filter it answers `404` on 8080 and 8090, and on 8081 M5's port tests cover it.
+`ShippedSettingsTests` checks the port numbers as shipped, since the HTTP tests run on random
+ports.
+
+As built in M3 (`dev.seatrush.engine.web`):
+
+- The bank's connector is a second Tomcat connector added by a `WebServerFactoryCustomizer`, bound
+  to `127.0.0.1` in the code (not a setting), on `seatrush.pretend-bank.port` (8090 as shipped, 0
+  in the tests that start the web server, so contexts never meet on 8090). It serves the same
+  application as the API port. The management server is a server of its own, which this
+  customizer and the filter never meet; it serves only what its exposure allows (a test checks the
+  bank and API routes answer `404` there). The second connector gets Tomcat's own defaults (200
+  threads), not Boot's `server.tomcat.*` settings: M5 or M8b sizes it (the staged answer holds one
+  of its threads for 6 s).
+- The filter (`LocalPortFilter`, first in the chain) decides by the port the request came in on:
+  the bank's connector's port allows `/bank/**` and `/callbacks/pretend-bank`, any other port
+  `/api/v1/**`. It checks the path Tomcat routes, and refuses any request whose raw path differs
+  from it (encoded characters, `..`, `;`, doubled slashes), so a raw path can never pass as one
+  route and reach another. Its `404` is a small problem body of its own; error dispatches of allowed
+  routes are not filtered.
+- Checked live on the shipped bank port (TASKS.md, "Verified in M3"): `netstat` showed 8090
+  listening on `127.0.0.1` only, and connections to `[::1]` and to the machine's other addresses
+  were refused while the API port accepted them.
 
 The engine report, `GET /actuator/engine` on 8081: `{ apiVersion, runningShows, idleForMs,
 showRanSinceStart, shows: [{ showId, visitor, runningForMs }], stats }`. `idleForMs` is the time
@@ -1271,6 +1400,49 @@ hand (`ManualWallClock`) except where it says otherwise.
   `SeatSweeperTests` (an `Error` is counted and the next sweep runs), `ShowFilterCheckTests`
   (set operations and `;`) and `SeatModelTests` (a sequence whose engine throws names its seed).
 
+### The payment tests as built (M3)
+
+Results and dates are in `TASKS.md`. They run in one Spring context (`@PaymentTest`): the engine
+with its web server on random ports, the bank's connector included, and the shipped timings, so
+the staged timeout is a real 4 s read timeout against a real 6 s late answer. Two things differ from
+the engine: a wall clock moved by hand (`MutableClock`, for `next_check_at`, claims and the bank's
+callback times) and the bank client with faults (`FaultyBank`: a charge dropped before the bank, a
+charge held on its way, a refund whose answer is lost, an action just before a void or just after
+a status query, the reconciler stopped at a chosen bank call). Each show has its own show clock,
+moved by hand.
+
+- `PaymentOrderTests`: an answer in time; the staged timeout and the retry; each order of 6.4, the
+  slower path naming the same ticket; the retry and the reconciler at the same moment, made to meet
+  in three orders (the reconciler holding the charge it found while the retry runs; the retry's
+  charge held while the reconciler runs; both let go at one barrier). Left to timing, the
+  reconciler's lease once ran after the retries had finished and met none of the payments
+  (TASKS.md).
+- `VoidRaceTests` (both orders of a void and a late charge, and a payment the bank never saw),
+  `CallbackTests` (duplicate copies, in turn and at once; a refund's event first; a capture after
+  the hold was lost), `IdempotencyTests`, `ReleaseWhilePayingTests` (with the race of 6.3),
+  `BankCallsOutsideTransactionsTests`, `PortTests`, `PretendBankTests`, `MoneyCheckTests` (each
+  count made non-zero), `BackgroundJobsTests` (the two jobs started by hand, running on their own).
+- `PaymentFaultInjectionTests`: 1,000 payments, each for a hold in a show of its own, 100 at a time.
+  The faults and the follow-ups are listed in the class; the seed fixes each payment's plan, not
+  which thread wins a race. The wall clock runs at three times real time while the payments are
+  made, then moves 5 s a round until every payment is settled and every callback copy sent; at the
+  end it checks the money and seat counts and that every `201` named the ticket in the database.
+  (Its clock first moved a fixed step per loop, so its speed against real time followed the
+  machine's load; in one run every late answer was settled by a callback before the timeout, and
+  no staged `202` happened.)
+- The test contexts share the run's one database, and Spring keeps contexts open between test
+  classes, so one context's background jobs would lease and settle another's payments at moments
+  no test controls. `TestDatabaseContextCustomizerFactory` therefore sets
+  `seatrush.jobs.auto-startup=false` in every test context; tests run the jobs by hand
+  (`reconcileOnce()`, `deliverDue()`) or start them. For the same reason the reconciler serves only
+  the shows of its own engine (6.4), and the RANDOM_PORT contexts put the bank's connector on any
+  free port.
+- Broken copies (TASKS.md, "Verified in M3"): a timeout path that leaves the key in progress, a
+  `settle()` without its "already settled" check, a void that overwrites a charge, and a release
+  that looks for payments inside its own update each failed the tests meant to catch them. The
+  fault-injection run alone did not catch the void that overwrites a charge: its interleavings never
+  met that window, which the dedicated test makes.
+
 ### Load test (D33, D34)
 
 - `loadtest/`: Java 25, `java.net.http.HttpClient`, one virtual thread per buyer. It uses a crowd
@@ -1440,7 +1612,7 @@ deploy`. Test it once before relying on it.
 | Which remote address the engine sees for Durable Object traffic | M9 | The engine's once-per-start log line; no design decision depends on it (D37) |
 | Whether requests or alarms keep the container awake | M9 | Harmless by design (D23); M9 leaves the engineer view open and checks the container stops within 7 minutes of the last show |
 | Base image digests for the GraalVM builder and PostgreSQL 18 | M8a | Pull them in CI; the binary must run in the final image |
-| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M7, M8a | Weekly `nativeTest` from M7; the native smoke test in M8a |
+| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M7, M8a | Weekly `nativeTest` from M7; the native smoke test in M8a. M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange |
 | `/dev/shm` size, the user and signals in Cloudflare's VM | M9 | Checked on the first live wake; `mmap` shared memory and `tini` make the first two harmless |
 | Registry storage price and limit | M9 | `wrangler containers images list` and the billing page |
 | zonky's Windows PostgreSQL 18 binaries on this machine | M1 | Settled 3 Dec 2026: PostgreSQL 18.7 (binaries 18.7.0, zonky 2.2.2) ran here, and the database tests pass |

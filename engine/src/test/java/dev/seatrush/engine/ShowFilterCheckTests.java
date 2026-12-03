@@ -18,10 +18,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ShowFilterCheckTests {
 
 	/**
-	 * The statements of SeatService that use {@code :now} (M2): the check must find these, so a
-	 * reader that silently found nothing would fail. It may find more.
+	 * The statements that use {@code :now}, SeatService's (M2) and the pay request's lock of its hold
+	 * (M3): the check must find these, so a reader that silently found nothing would fail. It may
+	 * find more.
 	 */
 	private static final List<String> KNOWN = List.of(
+			"SELECT seat_id FROM seats WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD' AND held_until_ms > :now FOR NO KEY UPDATE",
 			"UPDATE seats SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL WHERE show_id = :showId AND held_by = :buyerId AND status = 'HELD' AND held_until_ms <= :now RETURNING seat_id",
 			"UPDATE seats SET status = 'HELD', hold_id = :holdId, held_by = :buyerId, held_until_ms = :now + :holdMs, hold_extensions = 0 WHERE show_id = :showId AND seat_id = :seatId AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now))",
 			"UPDATE seats SET status = 'HELD', hold_id = :holdId, held_by = :buyerId, held_until_ms = :now + :holdMs, hold_extensions = 0 WHERE show_id = :showId AND seat_id = (SELECT seat_id FROM seats WHERE show_id = :showId AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now)) ORDER BY best_rank LIMIT 1 FOR UPDATE SKIP LOCKED) AND (status = 'FREE' OR (status = 'HELD' AND held_until_ms <= :now)) RETURNING seat_id",

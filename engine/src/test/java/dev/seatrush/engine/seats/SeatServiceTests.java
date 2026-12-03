@@ -278,7 +278,7 @@ class SeatServiceTests {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 1);
 		HoldOutcome.Held held = held(this.seats.hold(show.seats(), show.buyer(0), 132, false));
 		this.wall.advanceMs(30_000);
-		UUID payment = UUID.randomUUID();
+		UUID payment = payment(show, 0, held.holdId(), 132);
 		Sale.Sold sold = (Sale.Sold) this.seats.sell(show.seats(), held.holdId(), 132, show.buyer(0), payment);
 		assertThat(sold.ticket().id()).matches("[2-9A-HJ-NP-Z]{3}-F12");
 		assertThat(sold.ticket().issuedAtMs()).isEqualTo(30_000);
@@ -301,7 +301,7 @@ class SeatServiceTests {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 1);
 		HoldOutcome.Held held = held(this.seats.hold(show.seats(), show.buyer(0), 3, false));
 		this.wall.advanceMs(HOLD_MS + 5_000);
-		assertThat(this.seats.sell(show.seats(), held.holdId(), 3, show.buyer(0), UUID.randomUUID()))
+		assertThat(this.seats.sell(show.seats(), held.holdId(), 3, show.buyer(0), payment(show, 0, held.holdId(), 3)))
 			.isInstanceOf(Sale.Sold.class);
 	}
 
@@ -332,8 +332,9 @@ class SeatServiceTests {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 2);
 		plantTicket(show, 20, show.buyer(1));
 		HoldOutcome.Held held = held(this.seats.hold(show.seats(), show.buyer(0), 20, false));
+		UUID payment = payment(show, 0, held.holdId(), 20);
 		assertThatExceptionOfType(TicketRefusedException.class)
-			.isThrownBy(() -> this.seats.sell(show.seats(), held.holdId(), 20, show.buyer(0), UUID.randomUUID()))
+			.isThrownBy(() -> this.seats.sell(show.seats(), held.holdId(), 20, show.buyer(0), payment))
 			.satisfies((ex) -> assertThat(ex.reason()).isEqualTo(TicketRefusedException.Reason.SEAT_HAS_TICKET));
 		assertThat(show.seats().secondTicketsRefused()).isEqualTo(1);
 		SeatRow row = seat(show, 20);
@@ -351,10 +352,11 @@ class SeatServiceTests {
 	void aBuyerGetsOneTicket() {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 1);
 		HoldOutcome.Held first = held(this.seats.hold(show.seats(), show.buyer(0), 1, false));
-		this.seats.sell(show.seats(), first.holdId(), 1, show.buyer(0), UUID.randomUUID());
+		this.seats.sell(show.seats(), first.holdId(), 1, show.buyer(0), payment(show, 0, first.holdId(), 1));
 		HoldOutcome.Held second = held(this.seats.hold(show.seats(), show.buyer(0), 2, false));
+		UUID payment = payment(show, 0, second.holdId(), 2);
 		assertThatExceptionOfType(TicketRefusedException.class)
-			.isThrownBy(() -> this.seats.sell(show.seats(), second.holdId(), 2, show.buyer(0), UUID.randomUUID()))
+			.isThrownBy(() -> this.seats.sell(show.seats(), second.holdId(), 2, show.buyer(0), payment))
 			.satisfies((ex) -> assertThat(ex.reason()).isEqualTo(TicketRefusedException.Reason.BUYER_HAS_TICKET));
 		assertThat(seat(show, 2).status()).isEqualTo(SeatState.HELD);
 		assertThat(show.seats().secondTicketsRefused()).isZero();
@@ -363,8 +365,8 @@ class SeatServiceTests {
 	@Test
 	void aPaymentGetsOneTicket() {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 2);
-		UUID payment = UUID.randomUUID();
 		HoldOutcome.Held first = held(this.seats.hold(show.seats(), show.buyer(0), 1, false));
+		UUID payment = payment(show, 0, first.holdId(), 1);
 		this.seats.sell(show.seats(), first.holdId(), 1, show.buyer(0), payment);
 		HoldOutcome.Held second = held(this.seats.hold(show.seats(), show.buyer(1), 2, false));
 		assertThatExceptionOfType(TicketRefusedException.class)
@@ -378,8 +380,9 @@ class SeatServiceTests {
 	void theSaleIsPartOfTheCallersTransaction() {
 		TestShow show = show(Hall.STANDARD, SeatSettings.STANDARD, 1);
 		HoldOutcome.Held held = held(this.seats.hold(show.seats(), show.buyer(0), 1, false));
+		UUID payment = payment(show, 0, held.holdId(), 1);
 		this.transactions.executeWithoutResult((status) -> {
-			assertThat(this.seats.sell(show.seats(), held.holdId(), 1, show.buyer(0), UUID.randomUUID()))
+			assertThat(this.seats.sell(show.seats(), held.holdId(), 1, show.buyer(0), payment))
 				.isInstanceOf(Sale.Sold.class);
 			status.setRollbackOnly();
 		});
@@ -578,8 +581,13 @@ class SeatServiceTests {
 			.param("showId", show.id())
 			.param("seatId", seatId)
 			.param("buyerId", buyerId)
-			.param("paymentId", UUID.randomUUID())
+			.param("paymentId", TestShows.standInPayment(this.jdbc, show.id(), buyerId, null, seatId))
 			.update();
+	}
+
+	/** A stand-in payment to sell with: since V3 a ticket refers to its payment. */
+	private UUID payment(TestShow show, int buyer, UUID holdId, int seatId) {
+		return TestShows.standInPayment(this.jdbc, show.id(), show.buyer(buyer), holdId, seatId);
 	}
 
 	private static HoldOutcome.Held held(HoldOutcome outcome) {
