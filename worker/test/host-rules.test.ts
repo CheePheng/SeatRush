@@ -1,0 +1,171 @@
+// The Durable Object's rules as pure functions (Section 9; D22 to D24): the budget from stored intervals,
+// the rollover at 00:00 UTC, each stop decision from engine reports, and when the alarm runs next.
+
+import { describe, expect, it } from "vitest";
+import {
+  awakeTodayMs, budgetState, decideStop, median, nextAlarmAt, parseReport, type ReportFacts, type StopInput,
+} from "../src/host-rules";
+import { HOUR, MINUTE, SECOND, T0 } from "./support/fakes";
+
+const MIDNIGHT = Date.UTC(2026, 11, 5, 0, 0, 0);
+
+describe("the daily budget, from the stored intervals alone", () => {
+  it("adds the closed intervals of today and the open one up to now", () => {
+    const now = T0;
+    const intervals = [
+      { startedMs: now - 5 * HOUR, endedMs: now - 4 * HOUR },
+      { startedMs: now - 3 * HOUR, endedMs: now - 2 * HOUR - 30 * MINUTE },
+      { startedMs: now - 10 * MINUTE, endedMs: null },
+    ];
+    expect(awakeTodayMs(intervals, now)).toBe(HOUR + 30 * MINUTE + 10 * MINUTE);
+    expect(awakeTodayMs(intervals, now + 5 * MINUTE)).toBe(HOUR + 30 * MINUTE + 15 * MINUTE);
+  });
+
+  it("is open below 2 h 50 min, closed from 2 h 50 min, and stops at 3 h", () => {
+    expect(budgetState(2 * HOUR + 50 * MINUTE - 1)).toBe("open");
+    expect(budgetState(2 * HOUR + 50 * MINUTE)).toBe("closed");
+    expect(budgetState(3 * HOUR - 1)).toBe("closed");
+    expect(budgetState(3 * HOUR)).toBe("stop");
+  });
+
+  it("closes and stops as an open interval runs on, with no alarm to update anything", () => {
+    const start = T0 - 2 * HOUR;
+    const earlier = [{ startedMs: T0 - 5 * HOUR, endedMs: T0 - 4 * HOUR }];
+    const intervals = [...earlier, { startedMs: start, endedMs: null }];
+    expect(budgetState(awakeTodayMs(intervals, start + 110 * MINUTE - 1))).toBe("open");
+    expect(budgetState(awakeTodayMs(intervals, start + 110 * MINUTE))).toBe("closed");
+    expect(budgetState(awakeTodayMs(intervals, start + 120 * MINUTE))).toBe("stop");
+  });
+
+  it("rolls over at 00:00 UTC: yesterday's time stops counting, and an interval across midnight counts its own part", () => {
+    const yesterday = [
+      { startedMs: MIDNIGHT - 5 * HOUR, endedMs: MIDNIGHT - 2 * HOUR },
+      { startedMs: MIDNIGHT - 30 * MINUTE, endedMs: null },
+    ];
+    expect(awakeTodayMs(yesterday, MIDNIGHT - 1)).toBe(3 * HOUR + 30 * MINUTE - 1);
+    expect(budgetState(awakeTodayMs(yesterday, MIDNIGHT - 1))).toBe("stop");
+    expect(awakeTodayMs(yesterday, MIDNIGHT)).toBe(0);
+    expect(budgetState(awakeTodayMs(yesterday, MIDNIGHT))).toBe("open");
+    expect(awakeTodayMs(yesterday, MIDNIGHT + 20 * MINUTE)).toBe(20 * MINUTE);
+    const closedAcross = [{ startedMs: MIDNIGHT - HOUR, endedMs: MIDNIGHT + 15 * MINUTE }];
+    expect(awakeTodayMs(closedAcross, MIDNIGHT + HOUR)).toBe(15 * MINUTE);
+  });
+});
+
+function input(overrides: Partial<StopInput>): StopInput {
+  return {
+    now: T0,
+    wakeStartedMs: T0 - 20 * MINUTE,
+    readyMs: T0 - 20 * MINUTE + 4 * SECOND,
+    awakeTodayMs: 20 * MINUTE,
+    lastShowRequestMs: T0 - SECOND,
+    failedReports: 0,
+    report: { runningShows: 1, idleForMs: 0, showRanSinceStart: true },
+    drainSinceMs: null,
+    ...overrides,
+  };
+}
+
+const idle = (idleForMs: number, showRanSinceStart = true): ReportFacts =>
+  ({ runningShows: 0, idleForMs, showRanSinceStart });
+
+describe("each stop decision, from engine reports", () => {
+  it("keeps a running show's engine awake", () => {
+    expect(decideStop(input({}))).toBeNull();
+  });
+
+  it("stops 5 minutes after the last show ended", () => {
+    expect(decideStop(input({ report: idle(5 * MINUTE - 1) }))).toBeNull();
+    expect(decideStop(input({ report: idle(5 * MINUTE) }))).toBe("idle");
+  });
+
+  it("stops 2 minutes after a wake that started no show", () => {
+    expect(decideStop(input({ report: idle(2 * MINUTE - 1, false) }))).toBeNull();
+    expect(decideStop(input({ report: idle(2 * MINUTE, false) }))).toBe("idle_no_show");
+  });
+
+  it("stops after 10 minutes with no request for a show, whatever the report says", () => {
+    const running = { runningShows: 2, idleForMs: 0, showRanSinceStart: true };
+    expect(decideStop(input({ report: running, lastShowRequestMs: T0 - 10 * MINUTE + 1 }))).toBeNull();
+    expect(decideStop(input({ report: running, lastShowRequestMs: T0 - 10 * MINUTE }))).toBe("no_show_requests");
+    // With no show request since the wake, the 10 minutes count from the wake.
+    expect(decideStop(input({ report: running, lastShowRequestMs: null, wakeStartedMs: T0 - 10 * MINUTE })))
+      .toBe("no_show_requests");
+    // A show request from before this wake does not count.
+    expect(decideStop(input({ report: running, lastShowRequestMs: T0 - HOUR, wakeStartedMs: T0 - 9 * MINUTE })))
+      .toBeNull();
+  });
+
+  it("stops after 3 failed reports in a row", () => {
+    expect(decideStop(input({ report: null, failedReports: 2 }))).toBeNull();
+    expect(decideStop(input({ report: null, failedReports: 3 }))).toBe("reports_failed");
+  });
+
+  it("stops at 3 h of awake time today, whatever is running", () => {
+    expect(decideStop(input({ awakeTodayMs: 3 * HOUR - 1 }))).toBeNull();
+    expect(decideStop(input({ awakeTodayMs: 3 * HOUR }))).toBe("budget");
+  });
+
+  it("stops a wake that is not ready 90 s after the start", () => {
+    const waking = { readyMs: null, wakeStartedMs: T0 - 90 * SECOND + 1, report: null };
+    expect(decideStop(input(waking))).toBeNull();
+    expect(decideStop(input({ ...waking, wakeStartedMs: T0 - 90 * SECOND }))).toBe("wake_timeout");
+  });
+
+  it("stops a drain once no show runs, or 30 minutes after it began", () => {
+    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(10 * SECOND) }))).toBe("drained");
+    expect(decideStop(input({ drainSinceMs: T0 - 30 * MINUTE + 1 }))).toBeNull();
+    expect(decideStop(input({ drainSinceMs: T0 - 30 * MINUTE }))).toBe("drained");
+  });
+});
+
+describe("when the alarm runs next", () => {
+  const due = {
+    now: T0,
+    wakeStartedMs: T0 - 20 * MINUTE,
+    readyMs: T0 - 20 * MINUTE + 4 * SECOND,
+    awakeTodayMs: 20 * MINUTE,
+    lastShowRequestMs: T0 - SECOND,
+    lastReport: { runningShows: 1, idleForMs: 0, showRanSinceStart: true, atMs: T0 },
+    drainSinceMs: null,
+    stoppingSinceMs: null,
+  };
+
+  it("runs every 2 s while waking, and every 60 s while awake", () => {
+    expect(nextAlarmAt({ ...due, readyMs: null, wakeStartedMs: T0 - SECOND })).toBe(T0 + 2 * SECOND);
+    expect(nextAlarmAt(due)).toBe(T0 + MINUTE);
+  });
+
+  it("runs at the exact time a stop falls due", () => {
+    expect(nextAlarmAt({ ...due, lastReport: { ...idle(4 * MINUTE + 30 * SECOND), atMs: T0 } })).toBe(T0 + 30 * SECOND);
+    expect(nextAlarmAt({ ...due, lastReport: { ...idle(100 * SECOND, false), atMs: T0 } })).toBe(T0 + 20 * SECOND);
+    expect(nextAlarmAt({ ...due, lastShowRequestMs: T0 - 9 * MINUTE - 50 * SECOND })).toBe(T0 + 10 * SECOND);
+    expect(nextAlarmAt({ ...due, awakeTodayMs: 3 * HOUR - 15 * SECOND })).toBe(T0 + 15 * SECOND);
+    expect(nextAlarmAt({ ...due, wakeStartedMs: T0 - 44 * MINUTE - 30 * SECOND })).toBe(T0 + 30 * SECOND);
+    expect(nextAlarmAt({ ...due, drainSinceMs: T0 - 29 * MINUTE - 45 * SECOND })).toBe(T0 + 15 * SECOND);
+    expect(nextAlarmAt({ ...due, stoppingSinceMs: T0 - 9 * SECOND })).toBe(T0 + SECOND);
+  });
+
+  it("never runs sooner than 1 s from now", () => {
+    expect(nextAlarmAt({ ...due, lastShowRequestMs: T0 - HOUR })).toBe(T0 + SECOND);
+  });
+});
+
+describe("the typical wake and the engine report", () => {
+  it("takes the median of the latest wakes", () => {
+    expect(median([])).toBeNull();
+    expect(median([4000])).toBe(4000);
+    expect(median([5000, 3000, 4000])).toBe(4000);
+    expect(median([3000, 4000, 5000, 6000])).toBe(4500);
+  });
+
+  it("refuses a report that is not the engine's", () => {
+    const good = { apiVersion: 1, runningShows: 0, idleForMs: 5, showRanSinceStart: false, shows: [], stats: {} };
+    expect(parseReport(good).runningShows).toBe(0);
+    for (const bad of [null, "text", { ...good, runningShows: -1 }, { ...good, showRanSinceStart: "no" },
+      { ...good, shows: [{ showId: 1, visitor: null, runningForMs: 1 }] }, { ...good, stats: null },
+      { ...good, idleForMs: Number.NaN }]) {
+      expect(() => parseReport(bad)).toThrow();
+    }
+  });
+});

@@ -1,7 +1,8 @@
 # TASKS
 
-Last updated: 2026-12-04 (M5's third review passed and its test is committed; M5's play run, like
-M1's and M3's checks, ran on another port than 8080, which another program still holds; M6 next).
+Last updated: 2026-12-04 (M6 built and checked: the Worker and the Durable Object run locally; its
+play runs, like M5's and M1's and M3's checks, used another port than 8080, which another program
+still holds; M7 next).
 
 ## Status
 
@@ -231,6 +232,247 @@ M1's and M3's checks, ran on another port than 8080, which another program still
   handled after `away` ends the pause. The review's test for the first was run here on the code and
   on a copy without that half (it passes, then fails) and is committed; no engine code changed. The
   second is a protocol choice, now part of M10. Next: M6.
+- 2026-12-04: M6 built and checked on this machine: the Worker and the Durable Object, run locally
+  (`worker/`, TypeScript, wrangler 4.171.0 through npm). The Worker: Section 5's routing table; the
+  method, path, `Origin`, size and type refusals, answered before any Durable Object call; the header
+  allowlist; the visitor hash (an HMAC of the day's salt over the address, IPv6 by its /64), with the
+  salt fetched once per isolate; three Rate Limiting bindings. `EngineHost`: SQLite (wakes and their
+  awake intervals, show-less wakes, the day's salt, each visitor's shows); the stub made in one
+  function with the name and the location hint; the alarm in `try`/`finally`; the idle stop from the
+  engine report; the budget; the uptime and deploy drains; `monitor()`; the stats copy; `/status`,
+  `/wake` and `/engine/stats`; one container-port interface with two transports. Also the `_headers`
+  template and its generator, `wrangler.jsonc` and `wrangler.dev.jsonc` (their keys checked against
+  wrangler 4.171.0's schema; neither `wrangler dev` nor the dry runs warned about one),
+  `limits.cpu_ms: 100` from a measurement, `scripts/headers.mjs`, and 93 Vitest tests. Every "Done
+  when" item was run (Verified in M6). One could not run as written: the dev engine's API ran on
+  18080, since another program still holds `127.0.0.1:8080`; through `wrangler dev` the Durable
+  Object reached it there and the management port on 8081, and `scripts/play.mjs` played two whole
+  shows through Worker, Durable Object and engine. `wrangler deploy --dry-run` needs Docker even in
+  dry-run mode, as the item foresaw, so M9's deploy from CI first validates the `containers` block; a
+  copy of the config without it passed. Found on the way and fixed, each with a test that fails
+  without its fix ("Found in M6"): workerd evicted the idle Durable Object in `wrangler dev`, and the
+  dev transport's belief that the engine ran, kept in memory, went with it, so the next alarm closed
+  the wake as "found stopped"; the belief is now in the object's SQLite, and the second play run's
+  idle stop came on time through the quiet minutes. That belief then outlived a stopped `wrangler
+  dev` and left an open wake that the next session would have counted as awake time; it now lapses
+  5 minutes after the wake was last seen, checked on that very state. Next: M7.
+
+### Verified in M6
+
+Runs of 2026-12-04 from 15:37 to 21:11 on this machine (Windows 11, Node v26.3.1, npm 11.16,
+wrangler 4.171.0 with workerd 1.20261201.1, Vitest 5.1.2, TypeScript 7.0.2). The recorded test run
+(21:04:51) is on the code committed with M6, whose only later changes are a comment in
+`wrangler.jsonc` and the made-up country and city in two tests; `npm test` and `npm run typecheck`
+on the committed files at 21:10:59: 8 files, 93 tests passed, 3.14 s; exit 0. Of the `wrangler dev`
+runs, those from 20:38 to 20:41 (the reach check, the first play run, the headers and the dry runs)
+came before both fixes of "Found in M6", the second play run and its idle stop after the first fix,
+and the check of 21:03 after both.
+
+- `npx wrangler dev --help` (15:37): no option mentions containers or Docker. wrangler's own code
+  has a hidden `--enable-containers` flag ("Whether to build and enable containers during
+  development") and the config key `dev.enable_containers` (default true; its Docker error says to set
+  it to false or pass `--enable-containers=false`). `wrangler.dev.jsonc` has no `containers` block,
+  so it needs neither. Every wrangler command ran with `WRANGLER_SEND_METRICS=false`; `npx wrangler
+  telemetry status` with it (20:47): "Status: Disabled (set by WRANGLER_SEND_METRICS)".
+- `npm test -- --reporter=default` from PowerShell, started 21:04:51: 8 test files, 93 tests passed,
+  Vitest's duration 3.07 s (3.67 s wall with npm); then `npm run typecheck` (`tsc -p
+  worker/tsconfig.json`): exit 0. (Here Vitest picks its "agent" reporter, which hides the console
+  output of passed tests; `--reporter=default` keeps the CPU lines below.) The same command before
+  the second fix, 20:47:54: 92 tests, all passed. The "Done when" items, by test:
+  - the constant name and the location hint, made in one function: `engine-stub.test.ts` (4 tests:
+    `idFromName("engine")` with `{ locationHint: "apac" }`; the function takes the environment only;
+    no other source file names a Durable Object or calls the namespace; requests with any path,
+    headers or address reach the same object);
+  - production `frame-ancestors` is exactly `'self' https://portfolio.doctorwilddoctorwild.workers.dev`:
+    `headers.test.ts` (5 tests; also, only the dev build adds `http://localhost:5174`, and the
+    generator refuses a template whose `frame-ancestors` it would not fill itself);
+  - each idle-stop decision from fake engine reports: `host-rules.test.ts` (each decision 1 ms
+    before its threshold and at it) and, through the alarm, `engine-host.test.ts`: stopped 5 min
+    after the last show ended, 2 min after a wake with no show, 10 min after the last show request
+    though the report says a show runs, and after 3 failed reports in a row (a good report starts
+    the count again);
+  - the engineer view: `/engine/stats` and `/status` every 5 s for 10 simulated minutes after the
+    visitor left; the engine stopped exactly 5 min after the leave, did not wake again, and no
+    request reached the engine's API;
+  - the alarm: a handler that throws (the stop signal fails) leaves the next alarm set 2 s later,
+    and the stop completes with `destroy()` 10 s after the signal; with the storage failing, the
+    alarm throws and the next one is still set; a request re-arms a lost alarm while the engine
+    runs, and sets none while it sleeps;
+  - the budget from stored intervals with no alarm running: 2 h 40 min stored, then a wake; at 2 h
+    50 min less 1 ms the box office is open; at 2 h 50 min `POST /shows` and `POST /wake` get `503
+    closed_for_today` (`Retry-After` the seconds to 00:00 UTC, `reopensAt` 00:00 UTC) while the
+    running show goes on; at 3 h a show request stops the engine (`budget`) and gets
+    `closed_for_today`; `usedTodayMs` is then 3 h exactly;
+  - the rollover at 00:00 UTC: closed at 23:59:59 (`Retry-After: 1`), open at 00:00 with
+    `usedTodayMs` 0, and a wake across midnight counts today's part only (5 min at 00:05); the pure
+    rules, an interval across midnight included, in `host-rules.test.ts`;
+  - the uptime drain: at 45 min a new show gets `503 engine_restarting` (`Retry-After: 10`) and an
+    early wake `200 { engine: "restarting", prewake: false }`, the running show goes on, and the
+    engine stops (`drained`) at the first alarm after it ends, or 30 min after the drain began with
+    a show still running; also a drain on a new image (the next wake starts it) and on another API
+    version;
+  - the visitor limits: the 11th show in an hour gets `429 visitor_hourly_limit` with `Retry-After`
+    3030 (the first of the 10 plus an hour), a replayed `201` is not counted, another visitor is not
+    refused, and an hour after the first show the visitor may start again; 30 min of show time today
+    (two shows) gets `429 visitor_daily_limit` with `reopensAt` 00:00 UTC, and after 00:00 the
+    visitor may start again;
+  - the show-less wake cap: after 20 wakes with no show, `POST /wake` answers `200 { engine:
+    "asleep", prewake: false }` and starts nothing, `POST /shows` still wakes the engine, and the
+    next day an early wake works again;
+  - IPv6 /64 keys: `visitor.test.ts` (9 tests: one key for a /64 however it is written, another when
+    only the fourth group differs, IPv4-mapped addresses as IPv4) and `worker.test.ts` (one hash for
+    two addresses of a /64);
+  - the forwarded request: `worker.test.ts` sends `CF-Connecting-IP`, `X-Forwarded-For`,
+    `X-Real-IP`, `True-Client-IP`, `CF-IPCountry`, `CF-Ray`, a cookie, a `cf` object and the
+    visitor's own `X-Visitor` and `X-Engine-Api`; the Durable Object gets `authorization`,
+    `content-type`, `idempotency-key` and `x-visitor` (the salted hash) only, and no `cf`. Through
+    the real object the engine gets those and `x-engine-api: 1`, and neither the address nor the
+    hash, the token or the key is in any log line;
+  - a foreign `Origin`: `403 forbidden_origin` with the namespace untouched (no `idFromName`, `get`,
+    fetch or salt call); so too a missing `Origin`, the portfolio's origin and `null`, and the
+    `404`, `405`, size and type refusals.
+  The other two files: `engine-ports.test.ts` (6 tests: which transport; `start()` with the image
+  named `engine`, `instance: "basic"` and `enableInternet: false`; API requests to port 8080 and
+  management reads to 8081, each with a timeout; the HTTP transport against two local Node servers;
+  its belief kept in the flag it is given) and `cpu.test.ts`.
+- CPU per invocation (`cpu.test.ts`, in the run of 21:04:51; Node v26.3.1, win32 x64; the means of
+  1,000 runs after 100 to warm up, the CPU of the whole test process; the fakes' work included):
+  `GET /status` 0.360 ms CPU, 0.326 ms wall; `GET /status` with the salt fetched (a new isolate)
+  0.360 and 0.304; `GET /engine/stats` from the copy 0.235 and 0.252, with a report read 0.375 and
+  0.384; `GET .../state` to the engine 0.234 and 0.237; `POST .../holds` 0.358 and 0.338; a `POST`
+  refused for its `Origin` 0.016 and 0.017; the alarm 0.219 and 0.242; the object's start 0.047 and
+  0.048; `POST /shows` 0.516 and 0.376, the dearest. The slowest single run took 23.7 ms of wall
+  time (an alarm); the first request of the process, which also compiles the code it runs, 23.6 ms.
+  The run of 20:47:54 gave 21.4 ms for the first request, 15.3 ms for the slowest run, and 0.469 ms
+  of CPU for the dearest, `POST .../holds`. `limits.cpu_ms` is 100 in both configs, more than four
+  times any of these (`ARCHITECTURE.md` Section 13).
+- The dev engine on 18080: after `. .\scripts\env.ps1`, `.\mvnw.cmd -B -o spring-boot:test-run
+  "-Dspring-boot.run.arguments=--server.port=18080"` (from a `.cmd` file under `.tools/`, "Found in
+  M6"), started 20:37:25: "Tomcat started on ports 18080 (http), 8090 (http)", "Tomcat started on port
+  8081 (http)", "Started EngineApplication in 4.434 seconds"; readiness `UP` at 20:37:46.
+- `wrangler dev`: `node scripts/make-headers.mjs --dev --out worker/dev-assets/_headers` (15:50),
+  then `WRANGLER_SEND_METRICS=false npx wrangler dev -c wrangler.dev.jsonc --var
+  ENGINE_URL:http://localhost:18080` (20:38:10): "Ready on http://127.0.0.1:8787", with the bindings
+  `ENGINE (EngineHost)` (Durable Object), the three rate limits, `ASSETS`, `ENGINE_URL` and
+  `ENGINE_MGMT_URL`.
+- Reaching the engine through `wrangler dev` (20:38, a Node script under `.tools/`): `GET
+  /api/v1/status` `200` with `engine: "asleep"`; `POST /api/v1/wake` `200 {"engine":"ready",
+  "prewake":true}` (readiness on 8081); `GET /api/v1/engine/stats` `200` with the engine report's
+  stats (8081); a foreign `Origin` `403 forbidden_origin`; `GET /api/v1/test/crowds` `404`.
+- `node scripts/play.mjs http://localhost:8787 --report http://localhost:8081 --secrets <file>`,
+  20:38:44 to 20:39:24: exit 0; `POST /shows -> 201 in 107 ms`; the first payment staged (`202`), the
+  retry `201` with the ticket, `chargeCount 1`, `recoveredFromTimeout true`, `settledBy "retry"`;
+  result `sold_out`, 432 of 432 sold, `secondTicketsRefused 0`, `chargedTwice 0`, `checkComplete
+  true`, `durationWallMs` 34425; all 10 checks "ok". Again after the first fix, 20:43:20 to
+  20:44:12: exit 0, the same 10 checks "ok", 432 sold, `durationWallMs` 46179.
+- The Durable Object's own lines in `wrangler dev`'s output: before the first fix, "waking the
+  engine (early wake)", "the engine is ready, 23 ms after the start call", "a show ended (0
+  running)", then "the engine has stopped (found stopped), awake 120 s" ("Found in M6"). After it:
+  "waking the engine (for a show)", "the engine is ready, 18 ms after the start call", "a show ended
+  (0 running)", "stopping the engine: no show for 5 minutes" and "the engine has stopped (exited,
+  stopped: no show for 5 minutes), awake 349 s", with no request after the three that the reach
+  script sent right after the play (20:44:12). The wakes as the object stored them
+  (`.wrangler/state`, read with `node:sqlite`, read-only, 21:00): the first from 20:38:37.860, last
+  seen 20:39:59.761 (the headers check), ended 20:40:37.912, "found stopped"; the second from
+  20:43:20.551 to 20:49:09.888, `idle`, "exited", 5 min 0.016 s after the show ended (the engine's
+  report at 20:49:15.253 said idle for 305,381 ms); a third, an early wake at 20:49:15.195 from a
+  repeat of the reach script, still open when `wrangler dev` was stopped.
+- `node scripts/check-log.mjs` on the saved `wrangler dev` output (165 lines) with each play run's
+  secrets (21:05): none of the 8 values searched for (the visitor hash, the token, its mac, 5 keys).
+  It reports `wrangler dev`'s own lines: 109 lines per request (`[wrangler:info] GET
+  /api/v1/shows/.../state 200 OK (9ms)`, a feature of local development; production has invocation
+  logs off, D38) and 13 lines of its banner with `127.0.0.1:8787`. On the dev engine's log (151
+  lines): none of the values; only the designed once-per-start line and the embedded PostgreSQL's
+  two loopback listen lines, as in M5.
+- `node scripts/headers.mjs http://localhost:8787/` (20:39:59): `200` with `content-security-policy:
+  default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self';
+  connect-src 'self'; frame-ancestors 'self' https://portfolio.doctorwilddoctorwild.workers.dev
+  http://localhost:5174; base-uri 'none'; form-action 'none'; object-src 'none'` (the dev build),
+  `referrer-policy: strict-origin-when-cross-origin`, `x-content-type-options: nosniff` and
+  `permissions-policy: camera=(), microphone=(), geolocation=(), payment=()`; exit 0. On
+  `/api/v1/status` it found `cache-control: no-store`, `x-content-type-options: nosniff` and
+  `cross-origin-resource-policy: same-origin`, and no CSP ("headers: no Content-Security-Policy",
+  exit 1, as written).
+- `WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run` on `wrangler.jsonc`: 20:40:13, exit 1,
+  "The directory specified by the "assets.directory" field in your configuration file does not
+  exist" (`game/dist`). With a temporary stand-in `game/dist` (the dev page and the production
+  `_headers`), 20:40:25, exit 1: "The Docker CLI is needed to build the configured image before
+  deploying (even in dry-run mode) but could not be launched." A temporary copy of the config
+  without its `containers` block, 20:40:38, exit 0: "Total Upload: 52.76 KiB / gzip: 14.41 KiB", the
+  bindings listed, "--dry-run: exiting now." The stand-in and the copy were then deleted.
+- After the second fix, `WRANGLER_SEND_METRICS=false npx wrangler dev -c wrangler.dev.jsonc --var
+  ENGINE_URL:http://localhost:18080` again, with no engine running, on the state the first session
+  left (21:03:07 to 21:03:37): before any request the object logged "the engine has stopped (found
+  stopped), awake 300 s"; `GET /api/v1/status` answered `200` with `engine: "asleep"`, `boxOffice:
+  "open"` and `usedTodayMs` 769396, the three wakes (120,052 + 349,337 + 300,007 ms). The stored
+  third wake then ended at 20:54:15.202, its last sight plus 5 min. On the old rule the test of the
+  same case counted 3 h and closed the box office (below).
+- Stopped by the process ids started: at 20:49:46 to 20:50:01 the `wrangler dev` tree (workerd,
+  esbuild, node, cmd) and the dev engine (cmd, the Maven and engine JVMs), then its PostgreSQL with
+  `pg_ctl -m fast stop` ("server stopped"); at 21:03:37 the second `wrangler dev` (its wrangler
+  process and two workerd; the rest had exited). No process of them left; 18080, 8081, 8090 and
+  8787 free; 8080 still the other program's (PID 49328). Stopping workerd before wrangler, at
+  20:49:46, made wrangler log "The Workers runtime crashed unexpectedly and is being restarted (crash
+  #1)", its only warning; at 21:03 the wrangler process went first, and it logged nothing.
+
+### Found in M6, for later sessions
+
+- `wrangler dev` (workerd) evicts an idle Durable Object. After the first play run, the alarm 38 s
+  after the last request (the headers check's `GET /api/v1/status`, 20:39:59.761) met a new
+  instance, and the dev transport's belief that the engine ran, kept in memory, was gone: the alarm
+  closed the wake as "found stopped" after 120 s, though the dev engine still ran, so the idle stop
+  from its report never came. The belief is now kept in the object's SQLite (`RunningFlag`, key
+  `dev_engine_running`), as Section 9 expects `ctx.container.running` to outlive an eviction.
+  `engine-host.test.ts` restarts the object between a wake and the next alarm; on the old wiring it
+  fails ("expected 'asleep' to be 'ready'", checked by putting the old line back, then restoring
+  it).
+- That belief then outlived a stopped `wrangler dev`: the repeat of the reach script at 20:49:15
+  woke the engine, the session was stopped half a minute later, and the open wake stayed in
+  `.wrangler/state`. The next session would have believed the engine awake since then and counted
+  the gap as awake time, up to the dev budget. The flag now counts only while the open wake was
+  seen within the inactivity timeout (5 min; every alarm, each minute while awake, marks it), so
+  such a wake ends as "found stopped" at its last sight plus 5 min, as production settles a
+  container that went. The new test ("does not believe it after a stopped session") failed on the
+  old rule at 21:02:19 (`usedTodayMs` 10800000 and `boxOffice` "closed" where 330000 and "open"
+  were expected) and passes on the new one; the 21:03 check above ran on the real state.
+- In development the "wake" only changes the object's belief, so `typicalWakeMs` there measures
+  nothing (its wakes took 7 to 23 ms), and the engine's `showRanSinceStart` counts since its own
+  start, not the wake's: after a show, a dev wake is stopped by the 5-minute rule, not the 2-minute
+  one (the third wake above was stored with `show_ran` 1). The dev object's SQLite in
+  `.wrangler/state` (gitignored) keeps its wakes, visitors' shows and salt across sessions; delete
+  that folder to start a session clean.
+- `wrangler dev` printed "Cloudflare collects anonymous telemetry about your usage of Wrangler"
+  though `WRANGLER_SEND_METRICS=false` was set: wrangler 4.171.0 prints that banner from the
+  machine's stored telemetry setting, and its dispatcher, which reads the variable first, sends
+  nothing (its code; `wrangler telemetry status` says Disabled). Both configs could also say
+  `"send_metrics": false`, a key of wrangler 4.171.0's schema that overrides the user's setting;
+  M6 did not add it, so the variable stays the rule.
+- For M9: `scripts/play.mjs` re-sends `POST /shows` every `Retry-After` (2 s) while the engine wakes,
+  up to 30 times, and the Worker allows a visitor 5 starts a minute (`STARTS_PER_VISITOR`), so on a
+  real wake longer than about 8 s it can meet `429 rate_limited` and fail. The game polls `/status`
+  instead (Section 4). In dev the wake is immediate, so M6 did not meet it.
+- For M10 and M11: a visitor whose 10th show in an hour was created but whose `201` was lost gets
+  `429 visitor_hourly_limit` on the retry with the same key, since the object checks the limit
+  before the engine can replay the answer. That show then runs until it is quiet. Rare; the game
+  shows the limit screen.
+- For M9: `hostColo` in `/status` is always `null` in M6; Section 14's `cdn-cgi/trace` fetch is
+  M9's. `start()` passes no `env`: Section 4's sketch has one, but nothing is configured (Section
+  11: the engine makes its token key at each start).
+- For M9: the rate-limit namespace ids are `"7301"` to `"7303"`; one namespace's counters are shared
+  by every Worker on the account that names it. And M9 reads the real CPU time per invocation to
+  compare with `limits.cpu_ms`. The `containers` block names `./engine/Dockerfile`, which M8a
+  writes; it did not exist during M6.
+- npm 11.16 skipped the install scripts of `esbuild` and `workerd` (its script allowlist); wrangler,
+  `wrangler dev` and the dry run worked anyway. M7's CI `npm ci` may say the same.
+- Here Vitest 5.1 chose its "agent" reporter on its own, which prints no console output of a test
+  that passes; `npm test -- --reporter=default` prints the CPU lines.
+- Running the dev engine from this session's tools: `Start-Process -WindowStyle Hidden` failed (the
+  `cmd` exited at once, with no log); with `-NoNewWindow` and the Maven command in the argument
+  list, `cmd` answered "The filename, directory name, or volume label syntax is incorrect."; and a
+  process started from a foreground tool call ends with the call. What worked: a background task
+  that runs `.tools/m6-dev-start.ps1`, which starts `cmd /c .tools\m6-dev-engine.cmd` (CRLF, the
+  Maven command inside) with `-NoNewWindow` and waits for it, recording its process id; the
+  children's ids come from `.tools/m6-dev-tree.ps1`. Both are scratch files, not tracked.
 
 ### Verified in M5
 
@@ -2560,6 +2802,12 @@ Done when:
   (checked with a search of the log).
 
 ### M6. Worker and Durable Object, run locally
+
+Built and checked 2026-12-04 (Status, "Verified in M6", "Found in M6"). One check could not run as
+written: the play runs through `wrangler dev` used the dev engine's API on 18080 (management on
+8081), because another program still holds `127.0.0.1:8080`; rerun it with the engine on 8080 when
+the port is free (the dev config's `ENGINE_URL` already points there). The dry run needs Docker:
+M9's deploy from CI first validates the `containers` block.
 
 First run `npx wrangler dev --help` and record whether a switch turns containers off, then check
 that `wrangler dev` can reach `localhost:8080` and `localhost:8081`.

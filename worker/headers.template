@@ -1,0 +1,11 @@
+# Generated from worker/headers.template by scripts/make-headers.mjs (ARCHITECTURE.md Section 11).
+# Edit the template, never the copy: the generator writes frame-ancestors itself, so production can only
+# ever list this page and the portfolio.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors {{FRAME_ANCESTORS}}; base-uri 'none'; form-action 'none'; object-src 'none'
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Content-Type-Options: nosniff
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

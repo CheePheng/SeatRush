@@ -1,0 +1,26 @@
+// Local development (ARCHITECTURE.md Section 13, "This machine"): `npm run dev:worker`, or
+// `npx wrangler dev -c wrangler.dev.jsonc` after `node scripts/make-headers.mjs --dev --out
+// worker/dev-assets/_headers`. No container: wrangler cannot run one without Docker, so the Durable Object
+// reaches the engine started by hand (`spring-boot:test-run`) over HTTP, at ENGINE_URL and ENGINE_MGMT_URL.
+// Another port for the API (this machine's 8080 is taken): `--var ENGINE_URL:http://localhost:18080`,
+// or ENGINE_URL in a gitignored .dev.vars next to this file.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "seat-rush-dev",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // A stand-in page until the game exists (M10), with the dev headers.
+  "assets": { "directory": "worker/dev-assets", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
+  "durable_objects": { "bindings": [{ "name": "ENGINE", "class_name": "EngineHost" }] },
+  "exports": { "EngineHost": { "type": "durable-object", "storage": "sqlite" } },
+  "ratelimits": [
+    { "name": "API_PER_VISITOR", "namespace_id": "7301", "simple": { "limit": 240, "period": 60 } },
+    { "name": "STARTS_PER_VISITOR", "namespace_id": "7302", "simple": { "limit": 5, "period": 60 } },
+    { "name": "STARTS_GLOBAL", "namespace_id": "7303", "simple": { "limit": 60, "period": 60 } }
+  ],
+  "vars": { "ENGINE_URL": "http://localhost:8080", "ENGINE_MGMT_URL": "http://localhost:8081" },
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } },
+  // The same cap as production (wrangler.jsonc says where it comes from); worker/test/cpu.test.ts keeps them equal.
+  "limits": { "cpu_ms": 100 },
+  "dev": { "port": 8787 }
+}

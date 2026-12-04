@@ -493,6 +493,29 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   over, 6.6); `away` does nothing for them; 1 in 10 have their first payment staged, from a stream of
   the show's seed. Without the profile both routes answer `404`.
 
+### As built in M6 (`worker/`)
+
+- The Worker (`worker/src/index.ts`) answers its own refusals: `404` with no code for a path outside
+  the table (`/api/v1/test/**` included), like the engine's own `404`; `405` with `Allow` for
+  another method, `OPTIONS` included; `403 forbidden_origin`; `400 invalid_request` for a body over
+  2,048 bytes (by `Content-Length`, then by reading at most one byte more) or a non-empty `POST` body
+  that is not `application/json`; `429 rate_limited` with `Retry-After: 60`; and `500 internal_error`
+  with an `errorId`. A route keeps only its own query parameters (`since` for `/state`).
+- `GET /status` answers `{ engine, awakeForMs, boxOffice, reopensAt, typicalWakeMs, wakesMeasured,
+  latestWakeAt, budget: { usedTodayMs, closesAtMs, stopsAtMs }, limits: { showsPerHourPerVisitor,
+  showMinutesPerDayPerVisitor, sleepsAfterLastShowMs, awakeHoursPerDay }, hostColo }`. `engine` is
+  `asleep`, `waking`, `ready` or `restarting` (draining or stopping); `awakeForMs` counts from
+  ready; `reopensAt` (the next 00:00 UTC) is set only while the box office is closed;
+  `typicalWakeMs` is the median of the last 20 measured wakes, `null` before the first; `hostColo`
+  stays `null` until M9 adds the trace (Section 14).
+- `POST /wake` answers `202 { engine: "waking", prewake: true }`, `200 { engine: "ready", prewake:
+  true }`, `200 { engine: "restarting", prewake: false }` while draining or stopping, `200 { engine:
+  "asleep", prewake: false }` after 20 show-less wakes today, or `503 closed_for_today`.
+- `GET /engine/stats` answers `{ engine, runningShows, stats, ageMs }`: the engine report's `stats`
+  and running count, never its shows, whose visitor hashes stay in the Durable Object.
+- While stopping (the 10 s between `signal(15)` and `destroy()`), a new show gets `503
+  engine_restarting`, as during a drain.
+
 ## 6. Engine rules and how each guarantee is enforced
 
 ### 6.1 Show lifecycle and the show clock
@@ -1586,6 +1609,17 @@ health and nothing else):
 - The stats copy: `GET /engine/stats` is answered from the last engine report. It is refreshed at
   most every 5 s, and only while some show has had a request in the last minute. Stats requests
   never count as show traffic.
+- As built in M6 (`worker/src/engine-host.ts`, `host-rules.ts`, `host-store.ts`): the rules above
+  are pure functions over what the object's SQLite holds (each wake's start, ready, end and
+  last-seen times, the visitors' shows, the day's salt, and a few values about the current wake), so
+  every request and every alarm works them out again. Two cases the design left open: a container
+  this object has no open wake for (it should not happen) is counted from when it is found; and a
+  container gone with no `monitor()` call (the object was evicted or redeployed meanwhile) ends its
+  interval when it was last seen plus at most 5 min, the inactivity timeout. A request writes "last
+  seen" at most every 5 s, and each alarm writes it. While stopping, the alarm runs every 2 s until
+  `destroy()` at 10 s. In local development the HTTP transport keeps its belief that the engine runs
+  in SQLite as well, because workerd evicts idle objects, and believes it only while the open wake
+  was seen within the inactivity timeout (Section 13).
 
 ### What the visitor sees meanwhile
 
@@ -1634,7 +1668,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
 | Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object); burst limits below (approximate) | Durable Object, Worker |
 | No outbound internet | `enableInternet: false` | `start()` |
-| Worker CPU | A per-invocation `limits.cpu_ms`, set in M6 from measured use | `wrangler.jsonc` |
+| Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.jsonc` |
 | Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |
 | Load tests | Run on GitHub runners; never against the live site without approval (D34) | Process |
 | Account alerts and blocks | Budget alerts at $1 and $3; spend limits as the owner chooses in M9 (below) | Owner, M9 |
@@ -2112,6 +2146,25 @@ minutes of pause.
   request, and nothing in times, a show's id, `Foo::bar`, a MAC address, a Java version or Spring's
   banner.
 
+### The Worker tests as built (M6)
+
+`npm test` runs Vitest 5.1 in Node on the Worker's real modules and the real `EngineHost` class.
+`cloudflare:workers` is aliased to a small base class (`worker/test/support/cloudflare-workers.ts`);
+the object's SQLite is Node's own (`node:sqlite`), so the statements of `host-store.ts` run as
+written; the container, the engine behind its two ports, the namespace, the alarm and the rate
+limiters are fakes (`worker/test/support/fakes.ts`). Time is Vitest's fake `Date`, and a harness
+runs each alarm when it falls due, so hours of awake time take milliseconds. The files:
+`engine-stub` (D2 and D35, with a scan that no other file names an object), `headers` (the
+`_headers` generator), `visitor` (the /64 key and the hash), `host-rules` (the budget, the rollover,
+each stop decision and the next alarm, as pure functions), `worker` (refusals with no Durable Object
+call, the allowlist, the salt cache, the rate limits, the API headers), `engine-host` (each rule
+through the alarm, the engineer view, the alarm's own guarantees, the drains, the visitor limits,
+the wake cap, the stats copy, the HTTP transport across an eviction and after a stopped session,
+and the Worker and the object together), `engine-ports` (which transport, and the ports each
+reaches) and `cpu` (the measurement behind `limits.cpu_ms`, Section 13). They do not run workerd:
+`wrangler dev` against the dev engine covers that (`TASKS.md`, "Verified in M6"), and M9 the
+platform.
+
 ### Load test (D33, D34)
 
 - `loadtest/`: Java 25, `java.net.http.HttpClient`, one virtual thread per buyer. It uses a crowd
@@ -2217,35 +2270,87 @@ cannot show a number the engine does not use. The constants of the earlier miles
   `node scripts/play.mjs http://localhost:8080` (or
   the port given) plays a whole show against it; `--report http://localhost:8081` prints the engine
   report around it, `--secrets <file>` keeps the values it sent for `scripts/check-log.mjs`.
-- Worker: `npx wrangler dev -c wrangler.dev.jsonc`. That config has no `containers` block; its
-  Durable Object uses an HTTP transport to `ENGINE_URL` and `ENGINE_MGMT_URL`
-  (`http://localhost:8080` and `http://localhost:8081`, from `.dev.vars`) instead of
-  `ctx.container`. Both transports sit behind one small interface.
+- Worker: `npm run dev:worker`, which writes `worker/dev-assets/_headers` (the dev
+  `frame-ancestors`) and runs `wrangler dev -c wrangler.dev.jsonc` on port 8787; run wrangler with
+  `WRANGLER_SEND_METRICS=false`. That config has no `containers` block; its Durable Object uses an
+  HTTP transport to `ENGINE_URL` and `ENGINE_MGMT_URL` instead of `ctx.container` (one interface,
+  two transports: `worker/src/engine-ports.ts`). The config's `vars` set them to
+  `http://localhost:8080` and `http://localhost:8081`; another port goes in a gitignored `.dev.vars`
+  or on the command line, as M6 ran it here: `npx wrangler dev -c wrangler.dev.jsonc --var
+  ENGINE_URL:http://localhost:18080`. Its static assets are a stand-in page (`worker/dev-assets`)
+  until the game exists (M10). As built in M6:
+  - `wrangler dev --help` (wrangler 4.171.0) shows no switch for containers. Its code has a hidden
+    `--enable-containers` flag and a `dev.enable_containers` key (default true; a container needs
+    Docker); a config with no `containers` block needs neither.
+  - The HTTP transport never starts or stops the engine: "start" and "stop" change only what the
+    Durable Object believes, so a show left running survives a "stop". It keeps that belief in the
+    object's SQLite (`dev_engine_running`). M6 first kept it in memory, and in its first run here
+    the alarm 38 s after the last request met a new instance of the object (workerd had evicted the
+    idle one), which believed nothing ran and closed the wake as "found stopped" after 120 s
+    (`TASKS.md`, "Found in M6"); Section 9 expects `ctx.container.running` to outlive an eviction.
+    The belief holds only while the open wake was seen within the inactivity timeout (5 min; each
+    alarm, every 60 s while awake, writes it): a `wrangler dev` stopped with the engine believed
+    awake would otherwise leave an open wake that a later session counts as awake time, up to the
+    dev budget. Such a wake ends as "found stopped" at its last sight plus 5 min, as in production.
 - Game: `npm run dev` (Vite) proxies `/api` to `wrangler dev` on port 8787.
 - Nothing here builds or pushes an image.
 
-### Production config (sketch)
+### Production config (as built in M6)
 
 From the containers research (Cloudflare's get-started template of 19 Nov 2026), with the keys
-checked against wrangler's configuration reference on 3 Dec 2026. M6 checks every key against
-wrangler's current schema; the rate-limit entries get whatever ids it requires.
+checked against wrangler's configuration reference on 3 Dec 2026, then, in M6, against the schema of
+wrangler 4.171.0 (`node_modules/wrangler/config-schema.json`). `wrangler.jsonc`, comments left out:
 
 ```jsonc
 {
   "name": "seat-rush",
   "main": "worker/src/index.ts",
-  "compatibility_date": "2026-12-03", // M6 sets the date of that session
+  "compatibility_date": "2026-12-01",
   "assets": { "directory": "game/dist", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
   "durable_objects": { "bindings": [{ "name": "ENGINE", "class_name": "EngineHost" }] },
   "exports": { "EngineHost": { "type": "durable-object", "storage": "sqlite" } },
   "containers": [{ "class_name": "EngineHost", "scheduling_policy": "durable_object",
                    "images": { "engine": { "dockerfile": "./engine/Dockerfile",
                                            "build_context": "." } } }],
-  "ratelimits": [ /* API_PER_VISITOR 240/60 s, STARTS_PER_VISITOR 5/60 s, STARTS_GLOBAL 60/60 s */ ],
+  "ratelimits": [
+    { "name": "API_PER_VISITOR", "namespace_id": "7301", "simple": { "limit": 240, "period": 60 } },
+    { "name": "STARTS_PER_VISITOR", "namespace_id": "7302", "simple": { "limit": 5, "period": 60 } },
+    { "name": "STARTS_GLOBAL", "namespace_id": "7303", "simple": { "limit": 60, "period": 60 } }
+  ],
   "observability": { "enabled": true, "logs": { "invocation_logs": false } },
-  "limits": { "cpu_ms": 0 /* set in M6 from measured use */ }
+  "limits": { "cpu_ms": 100 }
 }
 ```
+
+What M6 changed or settled, and why:
+
+- `compatibility_date` is 2026-12-01, not the session's date (the sketch said so): it is the newest
+  date the runtime bundled with wrangler 4.171.0 supports (workerd 1.20261201.1 exports
+  `compatibilityDate` 2026-12-01), so `wrangler dev` and the tests run on the date production uses.
+  A later wrangler may move it.
+- Under `scheduling_policy: "durable_object"` wrangler 4.171.0 accepts only `name`, `class_name`,
+  `scheduling_policy`, `images`, `observability`, `ssh`, `authorized_keys` and `unsafe`: no
+  `instance_type` and no `max_instances`. The one constant name of D2 is the cap, and the size is
+  chosen at `start()` (`instance: "basic"`, D4). `build_context` is relative to the config file.
+- The rate-limit namespace ids are strings the account owns; one namespace's counters are shared by
+  every Worker that names it, so M9 checks that no other Worker on the account uses 7301 to 7303.
+- `limits.cpu_ms` is 100, from `worker/test/cpu.test.ts`: the Worker's and the object's code over
+  the fakes, in Node v26.3.1 on this machine, 1,000 runs of each kind after 100 to warm up. In the
+  two recorded runs the dearest kind of warm request cost 0.469 ms (a hold) and 0.516 ms
+  (`POST /shows`) of CPU on average, the first request of the process, which also compiles the code
+  it runs, took 21.4 and 23.6 ms of wall time, and the slowest single run 15.3 and 23.7 ms. 100 ms
+  is more than four times any of these, and caps a runaway invocation (the default is 30 s). The
+  test fails if either config's limit is under 20 times the dearest mean, CPU or wall, or if the two
+  differ.
+  Windows counts a process's CPU time in ticks of about 15.6 ms (a first run's totals over 400 runs
+  came in multiples of it), so only totals over many runs mean anything. All the numbers are in
+  `TASKS.md` ("Verified in M6"); M9 compares them with the CPU time Cloudflare reports.
+- `npx wrangler deploy --dry-run` (4 Dec 2026) stopped first on the missing `game/dist` (M10 builds
+  it); with a stand-in there it stopped on "The Docker CLI is needed to build the configured image
+  before deploying (even in dry-run mode) but could not be launched." A copy of the config without
+  its `containers` block passed the dry run, so the bundle, the bindings, `exports`, `ratelimits`
+  and `limits` validate; the `containers` block is first validated by M9's deploy from CI, which has
+  Docker.
 
 The location hint is a constant in `worker/src/engine-stub.ts`, next to the name, not a config
 value: changing it after the object exists would have no effect (D35).
@@ -2296,8 +2401,8 @@ deploy`. Test it once before relying on it.
 | `availableProcessors()`, the GC chosen and carrier threads on a 1/4 vCPU | M9 | The engine logs them once at start; the engineer view shows them. Since M4 the start-up line exists (`EngineApplication.logRuntime`: processors, the virtual-thread scheduler's parallelism, the maximum heap, the collectors), and falls back to the property if the scheduler's management bean is missing, as it may be in a native image |
 | Whether `start()` accepts a custom size with a fractional `vcpu` (the API page says `memoryMib` and `diskMb` must be positive integers and says nothing about `vcpu`) | M9, only if `basic` misses its targets | Try one; else `standard-1` |
 | The exact token permissions for a container deploy | M9 | First deploy; add the permission an error names |
-| Whether `wrangler dev` can reach `localhost:8080` and `8081`, or run containers without Docker | M6 | `npx wrangler dev --help`; the dev config's end-to-end run |
-| Exact wrangler keys (`exports`, `ratelimits`, `limits`, `build_context`, `observability.logs.invocation_logs`) | M6, M9 | Wrangler's validation; the first deploy |
+| Whether `wrangler dev` can reach `localhost:8080` and `8081`, or run containers without Docker | M6 | Settled 4 Dec 2026: `wrangler dev --help` (4.171.0) shows no switch for containers, and a container needs Docker. The dev config's Durable Object reached the dev engine's management port (8081) and its API (on 18080 here, since another program holds 8080), and `scripts/play.mjs` played whole shows through it (`TASKS.md`, "Verified in M6") |
+| Exact wrangler keys (`exports`, `ratelimits`, `limits`, `build_context`, `observability.logs.invocation_logs`) | M6, M9 | M6 (4 Dec 2026): all checked against wrangler 4.171.0's schema; a dry run of the production config without its `containers` block passed, and with it needs Docker (Section 13). M9's first deploy validates the `containers` block |
 | Whether other apps on the account use Containers or Durable Object duration | M9 | `wrangler containers list`; the billing page |
 | Where the Durable Object landed | M9 | On its first start the object fetches `https://www.cloudflare.com/cdn-cgi/trace` once and stores the `colo` line as `hostColo`, shown in `/status` (best effort; else the round trip of `/status` from a phone in the hinted region) |
 | Which remote address the engine sees for Durable Object traffic | M9 | The engine's once-per-start log line; no design decision depends on it (D37) |

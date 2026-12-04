@@ -1,0 +1,637 @@
+// EngineHost, the one Durable Object (ARCHITECTURE.md Sections 3, 4 and 9; D2, D3, D22 to D25). It wakes,
+// watches and stops the engine's container, passes show requests to it, and answers `/status`, `/wake`
+// and `/engine/stats` itself. It keeps in SQLite the awake intervals that make the daily budget, each
+// wake's time, the show-less wakes, the day's salt, and each visitor's shows; so every guard below is
+// worked out again on every request and every alarm, and holds even if the alarm stops.
+//
+// Logs: one line per wake, readiness, drain, stop and show end, and errors; never a request, an address,
+// a token, a key or a visitor hash.
+
+import { DurableObject } from "cloudflare:workers";
+import { nextDayStartMs, utcDay } from "./days";
+import { enginePorts, type EnginePorts } from "./engine-ports";
+import type { Env } from "./env";
+import { allowlistedRequest, apiResponse, ENGINE_API_HEADER, VISITOR_HEADER } from "./forward";
+import {
+  awakeTodayMs, budgetState, decideStop, median, nextAlarmAt, parseReport, STOP_WORDS,
+  type EngineReport, type ReportFacts, type StopReason,
+} from "./host-rules";
+import { HostStore, type WakeKind, type WakeRow } from "./host-store";
+import {
+  closedForToday, engineAsleep, engineRestarting, engineWaking, internalError, invalidRequest, json, notFound,
+  showNotFound, visitorDailyLimit, visitorHourlyLimit,
+} from "./problems";
+import { matchRoute } from "./routes";
+import { ENGINE_API_VERSION, HOST, TIME } from "./settings";
+
+/** The engine's state as `/status` gives it (Section 5; Appendix A, "For engineers"). */
+export type EngineState = "asleep" | "waking" | "ready" | "restarting";
+
+interface Stopping {
+  readonly wakeId: number;
+  readonly sinceMs: number;
+  readonly reason: StopReason;
+}
+
+interface Drain {
+  readonly wakeId: number;
+  readonly sinceMs: number;
+  readonly reason: "uptime" | "new_image" | "api_version";
+}
+
+/** The stats copy (Section 9): the last engine report's numbers, without its shows' visitor hashes. */
+interface StatsCopy extends ReportFacts {
+  readonly wakeId: number;
+  readonly atMs: number;
+  readonly stats: Readonly<Record<string, unknown>>;
+}
+
+const KEY = {
+  stopping: "stopping",
+  drain: "drain",
+  failedReports: "failed_reports",
+  lastShowRequest: "last_show_request_ms",
+  stats: "stats",
+} as const;
+
+/** How often a request writes that it saw the container running (the end of a gone container's interval). */
+const SEEN_EVERY_MS = 5_000;
+
+/** The HTTP transport's belief that the dev engine runs (engine-ports.ts, RunningFlag). Not wake state. */
+const DEV_ENGINE_RUNNING = "dev_engine_running";
+
+const DRAIN_WORDS: Readonly<Record<Drain["reason"], string>> = {
+  uptime: `${HOST.uptimeDrainMs / 60_000} minutes of uptime`,
+  new_image: "a deploy changed the image",
+  api_version: "the engine speaks another API version",
+};
+
+export class EngineHost extends DurableObject<Env> {
+  private readonly store: HostStore;
+
+  private readonly ports: EnginePorts | null;
+
+  private readonly portsError: string | null;
+
+  /** The wake whose `monitor()` this instance watches. */
+  private watching: number | null = null;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.store = new HostStore(ctx.storage.sql);
+    let ports: EnginePorts | null = null;
+    let portsError: string | null = null;
+    const store = this.store;
+    try {
+      ports = enginePorts(ctx.container, env, {
+        // The belief outlives an eviction (workerd evicts an idle object within a minute; the alarm marks the
+        // wake seen every minute) but not a stopped `wrangler dev`: a wake last seen longer ago than the
+        // inactivity timeout is settled as production settles a container that went ("found stopped").
+        get: () => {
+          if (store.get(DEV_ENGINE_RUNNING) !== "1") return false;
+          const wake = store.openWake();
+          return wake !== null && Date.now() - wake.seenMs < HOST.inactivityTimeoutMs;
+        },
+        set: (running) => store.set(DEV_ENGINE_RUNNING, running ? "1" : null),
+      });
+    } catch (error) {
+      portsError = describe(error);
+    }
+    this.ports = ports;
+    this.portsError = portsError;
+    void ctx.blockConcurrencyWhile(async () => {
+      this.store.migrate();
+      // A deploy or a restart of this object clears the inactivity timeout and drops the old monitor()
+      // (Section 9): set both again if a container is running.
+      if (this.ports?.running()) {
+        const wake = this.store.openWake();
+        if (wake) this.watch(wake.id);
+        await this.ports.setInactivityTimeout(HOST.inactivityTimeoutMs)
+          .catch((error: unknown) => console.error(`engine host: setInactivityTimeout failed: ${describe(error)}`));
+      }
+    });
+  }
+
+  // The day's salt, for the Worker's isolate cache (RPC; Section 11). Never logged.
+
+  daySalt(): { day: string; salt: string } {
+    const day = utcDay(Date.now());
+    return { day, salt: this.store.salt(day, randomSalt) };
+  }
+
+  // Requests, forwarded by the Worker only (the routing table's paths, allowlisted headers).
+
+  override async fetch(request: Request): Promise<Response> {
+    const match = matchRoute(request.method, new URL(request.url).pathname);
+    if (match.kind !== "route") return notFound();
+    const ports = this.ports;
+    if (ports === null) {
+      const errorId = crypto.randomUUID();
+      console.error(`engine host: no engine transport: error ${errorId}: ${this.portsError}`);
+      return internalError(errorId);
+    }
+    try {
+      const now = Date.now();
+      await this.prepare(ports, now);
+      switch (match.route.name) {
+        case "status":
+          return await this.status(ports);
+        case "wake":
+          return await this.wake(ports, now);
+        case "stats":
+          return await this.stats(ports, now);
+        case "createShow":
+          return await this.createShow(ports, request, now);
+        default:
+          return await this.showRequest(ports, request, now);
+      }
+    } catch (error) {
+      const errorId = crypto.randomUUID();
+      console.error(`engine host: a request failed: error ${errorId}: ${describe(error)}`);
+      return internalError(errorId);
+    }
+  }
+
+  /**
+   * What every request does first (Section 9): notice a container that is gone, re-arm a missing alarm
+   * while one runs, and repeat the budget and uptime checks, so the guards hold even if the alarm stopped.
+   */
+  private async prepare(ports: EnginePorts, now: number): Promise<void> {
+    this.settleGone(ports, now);
+    if (!ports.running()) return;
+    let wake = this.store.openWake();
+    if (wake === null) {
+      // A container this object has no wake for (it should not happen): count it from now.
+      wake = this.store.insertWake("found", now);
+      this.watch(wake.id);
+    }
+    if (now - wake.seenMs >= SEEN_EVERY_MS) this.store.markSeen(wake.id, now);
+    if (budgetState(this.awakeToday(now)) === "stop") await this.stop(ports, wake, "budget", now);
+    else if (now - wake.startedMs >= HOST.uptimeDrainMs) this.beginDrain(wake, "uptime", now);
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(this.alarmTime(ports, Date.now()));
+    }
+  }
+
+  // GET /api/v1/status: the Durable Object's own state, never a wake (Section 4, Page load).
+
+  private async status(ports: EnginePorts): Promise<Response> {
+    const wake = this.store.openWake();
+    if (wake !== null && wake.readyMs === null && ports.running() && this.stopping() === null) {
+      await this.probe(ports, wake);
+    }
+    const now = Date.now();
+    const awake = this.awakeToday(now);
+    const closed = budgetState(awake) !== "open";
+    const current = this.store.openWake();
+    const engine = this.engineState(ports, current);
+    const latest = this.store.latestWakes(HOST.typicalWakeSample);
+    return json(200, {
+      engine,
+      awakeForMs: (engine === "ready" || engine === "restarting") && current?.readyMs != null
+        ? now - current.readyMs : null,
+      boxOffice: closed ? "closed" : "open",
+      reopensAt: closed ? new Date(nextDayStartMs(now)).toISOString() : null,
+      typicalWakeMs: median(latest.map((entry) => entry.durationMs)),
+      wakesMeasured: latest.length,
+      latestWakeAt: latest[0] ? new Date(latest[0].startedMs).toISOString() : null,
+      budget: { usedTodayMs: awake, closesAtMs: HOST.budgetClosesAtMs, stopsAtMs: HOST.budgetStopsAtMs },
+      limits: {
+        showsPerHourPerVisitor: HOST.visitorShowsPerHour,
+        showMinutesPerDayPerVisitor: HOST.visitorShowMsPerDay / TIME.MINUTE,
+        sleepsAfterLastShowMs: HOST.idleStopMs,
+        awakeHoursPerDay: HOST.budgetStopsAtMs / TIME.HOUR,
+      },
+      // Where this object runs (Section 14): recorded from M9, when it is first started on Cloudflare.
+      hostColo: null,
+    });
+  }
+
+  // POST /api/v1/wake: the early wake (D22).
+
+  private async wake(ports: EnginePorts, now: number): Promise<Response> {
+    if (budgetState(this.awakeToday(now)) !== "open") return this.closed(now);
+    if (ports.running()) {
+      const wake = this.store.openWake();
+      if (this.stopping() !== null || this.drain() !== null) return json(200, { engine: "restarting", prewake: false });
+      if (wake !== null && (await this.probe(ports, wake))) return json(200, { engine: "ready", prewake: true });
+      return json(202, { engine: "waking", prewake: true });
+    }
+    if (this.store.showLessWakesToday(now) >= HOST.showLessWakesPerDay) {
+      return json(200, { engine: "asleep", prewake: false });
+    }
+    const wake = await this.startEngine(ports, "prewake", now);
+    if (await this.probe(ports, wake)) return json(200, { engine: "ready", prewake: true });
+    return json(202, { engine: "waking", prewake: true });
+  }
+
+  // GET /api/v1/engine/stats: from the stats copy; never a wake, never show traffic (Section 9, D23).
+
+  private async stats(ports: EnginePorts, now: number): Promise<Response> {
+    const wake = this.store.openWake();
+    if (!ports.running() || wake === null || wake.readyMs === null || this.stopping() !== null) return engineAsleep();
+    let copy = this.statsCopy(wake);
+    const lastShowRequest = this.lastShowRequest(wake);
+    const showActive = lastShowRequest !== null && now - lastShowRequest <= HOST.statsShowWindowMs;
+    if (copy === null || (showActive && now - copy.atMs >= HOST.statsRefreshMs)) {
+      await this.readReport(ports, wake);
+      copy = this.statsCopy(wake);
+    }
+    if (copy === null) return engineAsleep();
+    return json(200, {
+      engine: this.engineState(ports, wake),
+      runningShows: copy.runningShows,
+      stats: copy.stats,
+      ageMs: Math.max(0, Date.now() - copy.atMs),
+    });
+  }
+
+  // POST /api/v1/shows: the only show request that may wake the engine (D22).
+
+  private async createShow(ports: EnginePorts, request: Request, now: number): Promise<Response> {
+    const visitor = request.headers.get(VISITOR_HEADER);
+    if (visitor === null) return invalidRequest("The request has no visitor.");
+    if (budgetState(this.awakeToday(now)) !== "open") return this.closed(now);
+    const limited = this.visitorLimit(visitor, now);
+    if (limited !== null) return limited;
+    if (this.stopping() !== null || this.drain() !== null) return engineRestarting();
+    let wake = this.store.openWake();
+    if (!ports.running() || wake === null) wake = await this.startEngine(ports, "show", now);
+    if (!(await this.probe(ports, wake))) return engineWaking();
+    // D23: the 10-minute rule counts show requests only.
+    this.store.set(KEY.lastShowRequest, String(Date.now()));
+    const answer = await this.forward(ports, wake, request);
+    // Count the show against the visitor only for a new show: a 201 that is not a replay (Section 4).
+    if (answer.status === 201 && answer.headers.get("idempotency-replayed") !== "true") {
+      const text = await answer.text();
+      const showId = showIdOf(text);
+      if (showId !== null) {
+        this.store.countShow(showId, visitor, Date.now());
+        this.store.markShowRan(wake.id);
+      }
+      return apiResponse(201, answer.headers, text);
+    }
+    return answer;
+  }
+
+  // Every other show route: passed to a ready engine, never a wake (Section 5).
+
+  private async showRequest(ports: EnginePorts, request: Request, now: number): Promise<Response> {
+    const wake = this.store.openWake();
+    const stopping = this.stopping();
+    if (!ports.running() || wake === null || wake.readyMs === null || stopping !== null) {
+      // While asleep a show route finds no show; after a budget stop, the box office is closed.
+      if (stopping?.reason === "budget" || budgetState(this.awakeToday(now)) !== "open") return this.closed(now);
+      return showNotFound();
+    }
+    this.store.set(KEY.lastShowRequest, String(Date.now()));
+    return this.forward(ports, wake, request);
+  }
+
+  /** The request as the engine gets it: allowlisted headers plus `X-Engine-Api` (Section 5, Versioning). */
+  private async forward(ports: EnginePorts, wake: WakeRow, request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const body = request.method === "POST" ? await request.arrayBuffer() : null;
+    const extra: Record<string, string> = { [ENGINE_API_HEADER]: ENGINE_API_VERSION };
+    const visitor = request.headers.get(VISITOR_HEADER);
+    if (visitor !== null) extra[VISITOR_HEADER] = visitor;
+    let answer: Response;
+    try {
+      answer = await ports.api(allowlistedRequest(`${url.pathname}${url.search}`, request.method, request.headers, body, extra));
+    } catch (error) {
+      const errorId = crypto.randomUUID();
+      console.error(`engine host: the engine did not answer: error ${errorId}: ${describe(error)}`);
+      return internalError(errorId);
+    }
+    if (answer.status === 503) {
+      // An engine that speaks another API version answers engine_restarting: drain and restart it.
+      const text = await answer.text();
+      if (problemCode(text) === "engine_restarting") this.beginDrain(wake, "api_version", Date.now());
+      return apiResponse(503, answer.headers, text);
+    }
+    return apiResponse(answer.status, answer.headers, answer.body);
+  }
+
+  // The alarm (Section 9): its body in try/finally, and while a container runs the finally always sets the
+  // next alarm, whatever the body threw. An error still propagates, so the platform retries as well.
+
+  override async alarm(): Promise<void> {
+    try {
+      await this.tick();
+    } finally {
+      await this.armAlarm();
+    }
+  }
+
+  private async tick(): Promise<void> {
+    const ports = this.ports;
+    if (ports === null) return;
+    const now = Date.now();
+    this.settleGone(ports, now);
+    const wake = this.store.openWake();
+    if (wake === null || !ports.running()) return;
+    this.store.markSeen(wake.id, now);
+    const stopping = this.stopping();
+    if (stopping !== null) {
+      if (now - stopping.sinceMs >= HOST.stopGraceMs) {
+        console.log("engine host: the engine still runs 10 s after its stop signal: destroying the container");
+        await ports.destroy();
+      }
+      return;
+    }
+    const awake = this.awakeToday(now);
+    if (wake.readyMs === null) {
+      if (await this.probe(ports, wake)) return;
+      const reason = decideStop(this.stopInput(wake, now, awake, null));
+      if (reason !== null) await this.stop(ports, wake, reason, now);
+      return;
+    }
+    if (budgetState(awake) === "stop") {
+      await this.stop(ports, wake, "budget", now);
+      return;
+    }
+    if (now - wake.startedMs >= HOST.uptimeDrainMs) this.beginDrain(wake, "uptime", now);
+    await this.checkImage(ports, wake);
+    const report = await this.readReport(ports, wake);
+    const later = Date.now();
+    const reason = decideStop(this.stopInput(this.store.openWake() ?? wake, later, this.awakeToday(later), report));
+    if (reason !== null) await this.stop(ports, wake, reason, later);
+  }
+
+  private stopInput(wake: WakeRow, now: number, awake: number, report: ReportFacts | null) {
+    return {
+      now,
+      wakeStartedMs: wake.startedMs,
+      readyMs: wake.readyMs,
+      awakeTodayMs: awake,
+      lastShowRequestMs: this.lastShowRequest(wake),
+      failedReports: this.failedReports(),
+      report,
+      drainSinceMs: this.drain()?.sinceMs ?? null,
+    };
+  }
+
+  /** Sets the next alarm while a container runs; asleep, no alarm is needed. */
+  private async armAlarm(): Promise<void> {
+    const ports = this.ports;
+    if (ports === null || !ports.running()) return;
+    const now = Date.now();
+    let at: number;
+    try {
+      at = this.alarmTime(ports, now);
+    } catch (error) {
+      console.error(`engine host: the next alarm's time failed: ${describe(error)}`);
+      at = now + HOST.alarmWakingMs;
+    }
+    await this.ctx.storage.setAlarm(at);
+  }
+
+  private alarmTime(ports: EnginePorts, now: number): number {
+    const wake = this.store.openWake();
+    if (wake === null || !ports.running()) return now + HOST.alarmAwakeMs;
+    const copy = this.statsCopy(wake);
+    return nextAlarmAt({
+      now,
+      wakeStartedMs: wake.startedMs,
+      readyMs: wake.readyMs,
+      awakeTodayMs: this.awakeToday(now),
+      lastShowRequestMs: this.lastShowRequest(wake),
+      lastReport: copy,
+      drainSinceMs: this.drain()?.sinceMs ?? null,
+      stoppingSinceMs: this.stopping()?.sinceMs ?? null,
+    });
+  }
+
+  // Waking, readiness and the engine report.
+
+  private async startEngine(ports: EnginePorts, kind: WakeKind, now: number): Promise<WakeRow> {
+    this.store.prune(now);
+    // start() and the wake's row with no await between them, so two requests cannot both start one.
+    ports.start();
+    const wake = this.store.insertWake(kind, now);
+    this.clearWakeState();
+    this.watch(wake.id);
+    console.log(`engine host: waking the engine (${kind === "prewake" ? "early wake" : "for a show"})`);
+    // D23's last layer; the alarm and the engine report decide the stop before it.
+    await ports.setInactivityTimeout(HOST.inactivityTimeoutMs)
+      .catch((error: unknown) => console.error(`engine host: setInactivityTimeout failed: ${describe(error)}`));
+    await this.ctx.storage.setAlarm(now + HOST.alarmWakingMs);
+    return wake;
+  }
+
+  /** Whether the engine is ready: a 200 from readiness on the management port (D37); `running` is not enough. */
+  private async probe(ports: EnginePorts, wake: WakeRow): Promise<boolean> {
+    if (wake.readyMs !== null) return true;
+    let ready = false;
+    try {
+      const response = await ports.management("/actuator/health/readiness");
+      ready = response.status === 200;
+      await response.body?.cancel();
+    } catch {
+      ready = false;
+    }
+    if (!ready) return false;
+    const now = Date.now();
+    const current = this.store.openWake();
+    if (current !== null && current.id === wake.id && current.readyMs === null) {
+      this.store.markReady(wake.id, now);
+      console.log(`engine host: the engine is ready, ${now - wake.startedMs} ms after the start call`);
+      await this.ctx.storage.setAlarm(this.alarmTime(ports, now));
+    }
+    return true;
+  }
+
+  /** Reads the engine report: refreshes the stats copy and the visitors' show times, or counts a failure. */
+  private async readReport(ports: EnginePorts, wake: WakeRow): Promise<EngineReport | null> {
+    let report: EngineReport;
+    try {
+      const response = await ports.management("/actuator/engine");
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw new Error(`the engine report answered ${response.status}`);
+      }
+      report = parseReport(await response.json());
+    } catch (error) {
+      const failed = this.failedReports() + 1;
+      this.store.set(KEY.failedReports, String(failed));
+      console.warn(`engine host: the engine report failed (${failed} in a row): ${describe(error)}`);
+      return null;
+    }
+    const now = Date.now();
+    this.store.set(KEY.failedReports, "0");
+    const copy: StatsCopy = {
+      wakeId: wake.id,
+      atMs: now,
+      runningShows: report.runningShows,
+      idleForMs: report.idleForMs,
+      showRanSinceStart: report.showRanSinceStart,
+      stats: report.stats,
+    };
+    this.store.setJson(KEY.stats, copy);
+    if (report.showRanSinceStart) this.store.markShowRan(wake.id);
+    const ended = this.store.applyRunningShows(report.shows, now);
+    for (let i = 0; i < ended; i++) console.log(`engine host: a show ended (${report.runningShows} running)`);
+    if (report.apiVersion !== Number(ENGINE_API_VERSION)) this.beginDrain(wake, "api_version", now);
+    return report;
+  }
+
+  /** Section 9: a deploy that changes the image drains the running container. */
+  private async checkImage(ports: EnginePorts, wake: WakeRow): Promise<void> {
+    const current = ports.currentImage();
+    if (current === null) return;
+    try {
+      const running = await ports.runningImage();
+      if (running !== null && running !== current) this.beginDrain(wake, "new_image", Date.now());
+    } catch (error) {
+      console.warn(`engine host: inspect() failed: ${describe(error)}`);
+    }
+  }
+
+  // Draining and stopping (Section 9).
+
+  private beginDrain(wake: WakeRow, reason: Drain["reason"], now: number): void {
+    if (this.drain() !== null) return;
+    this.store.setJson(KEY.drain, { wakeId: wake.id, sinceMs: now, reason } satisfies Drain);
+    console.log(`engine host: draining the engine (${DRAIN_WORDS[reason]}): no new shows`);
+  }
+
+  /** `signal(15)`, then `destroy()` from the alarm if the container still runs 10 s later. */
+  private async stop(ports: EnginePorts, wake: WakeRow, reason: StopReason, now: number): Promise<void> {
+    if (this.stopping() !== null) return;
+    this.store.setJson(KEY.stopping, { wakeId: wake.id, sinceMs: now, reason } satisfies Stopping);
+    this.store.setStopReason(wake.id, reason);
+    console.log(`engine host: stopping the engine: ${STOP_WORDS[reason]}`);
+    ports.signal(15);
+    await this.ctx.storage.setAlarm(now + HOST.stopGraceMs);
+  }
+
+  /** `monitor()`: when the container exits, close its awake interval and return to asleep (Section 9). */
+  private watch(wakeId: number): void {
+    const ports = this.ports;
+    if (ports === null || this.watching === wakeId) return;
+    this.watching = wakeId;
+    ports.monitor().then(
+      () => this.exited(wakeId, "exited"),
+      (error: unknown) => this.exited(wakeId, `exited: ${describe(error)}`),
+    );
+  }
+
+  private exited(wakeId: number, outcome: string): void {
+    if (this.watching === wakeId) this.watching = null;
+    const wake = this.store.openWake();
+    if (wake === null || wake.id !== wakeId) return;
+    this.closeWake(wake, Date.now(), outcome);
+  }
+
+  /**
+   * A container that is gone though no `monitor()` said so (this object was evicted or redeployed while it
+   * stopped): its interval ends when it was last seen, plus at most the platform's inactivity timeout,
+   * which stops a container that long after the last request this object handled.
+   */
+  private settleGone(ports: EnginePorts, now: number): void {
+    const wake = this.store.openWake();
+    if (wake === null || ports.running()) return;
+    this.closeWake(wake, Math.min(now, wake.seenMs + HOST.inactivityTimeoutMs), "found stopped");
+  }
+
+  private closeWake(wake: WakeRow, endedMs: number, outcome: string): void {
+    const stopping = this.stopping();
+    this.store.closeWake(wake.id, endedMs, outcome);
+    this.store.endRunningShows(endedMs);
+    this.clearWakeState();
+    const awakeS = Math.round((endedMs - wake.startedMs) / 1000);
+    const why = stopping !== null ? `, stopped: ${STOP_WORDS[stopping.reason]}` : "";
+    console.log(`engine host: the engine has stopped (${outcome}${why}), awake ${awakeS} s`);
+  }
+
+  private clearWakeState(): void {
+    for (const key of Object.values(KEY)) this.store.set(key, null);
+  }
+
+  // Limits and answers.
+
+  /** D25: 10 shows in the last hour, and 30 minutes of shows today (UTC), per visitor. */
+  private visitorLimit(visitor: string, now: number): Response | null {
+    const starts = this.store.visitorShowStarts(visitor, now - TIME.HOUR);
+    if (starts.length >= HOST.visitorShowsPerHour) {
+      const freeAt = (starts[starts.length - HOST.visitorShowsPerHour] ?? now) + TIME.HOUR;
+      return visitorHourlyLimit(HOST.visitorShowsPerHour, Math.max(1, Math.ceil((freeAt - now) / 1000)));
+    }
+    if (this.store.visitorShowMsToday(visitor, now) >= HOST.visitorShowMsPerDay) {
+      const reopens = nextDayStartMs(now);
+      return visitorDailyLimit(HOST.visitorShowMsPerDay / TIME.MINUTE, new Date(reopens).toISOString(),
+        Math.max(1, Math.ceil((reopens - now) / 1000)));
+    }
+    return null;
+  }
+
+  private closed(now: number): Response {
+    const reopens = nextDayStartMs(now);
+    return closedForToday(new Date(reopens).toISOString(), Math.max(1, Math.ceil((reopens - now) / 1000)));
+  }
+
+  private engineState(ports: EnginePorts, wake: WakeRow | null): EngineState {
+    if (!ports.running() || wake === null) return "asleep";
+    if (this.stopping() !== null) return "restarting";
+    if (wake.readyMs === null) return "waking";
+    return this.drain() !== null ? "restarting" : "ready";
+  }
+
+  private awakeToday(now: number): number {
+    return awakeTodayMs(this.store.intervalsToday(now), now);
+  }
+
+  private stopping(): Stopping | null {
+    return this.store.getJson<Stopping>(KEY.stopping);
+  }
+
+  private drain(): Drain | null {
+    return this.store.getJson<Drain>(KEY.drain);
+  }
+
+  private failedReports(): number {
+    return Number(this.store.get(KEY.failedReports) ?? "0");
+  }
+
+  private lastShowRequest(wake: WakeRow): number | null {
+    const value = this.store.get(KEY.lastShowRequest);
+    if (value === null) return null;
+    const at = Number(value);
+    return at >= wake.startedMs ? at : null;
+  }
+
+  private statsCopy(wake: WakeRow): StatsCopy | null {
+    const copy = this.store.getJson<StatsCopy>(KEY.stats);
+    return copy !== null && copy.wakeId === wake.id ? copy : null;
+  }
+}
+
+function randomSalt(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function showIdOf(text: string): string | null {
+  try {
+    const body = JSON.parse(text) as { showId?: unknown };
+    return typeof body.showId === "string" ? body.showId : null;
+  } catch {
+    return null;
+  }
+}
+
+function problemCode(text: string): string | null {
+  try {
+    const body = JSON.parse(text) as { code?: unknown };
+    return typeof body.code === "string" ? body.code : null;
+  } catch {
+    return null;
+  }
+}
+
+function describe(error: unknown): string {
+  if (typeof error === "object" && error !== null && "exitCode" in error) {
+    return `exit code ${String((error as { exitCode: unknown }).exitCode)}`;
+  }
+  return error instanceof Error ? error.message : String(error);
+}

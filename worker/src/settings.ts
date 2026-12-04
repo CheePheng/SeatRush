@@ -1,0 +1,71 @@
+// Every number the Worker and the Durable Object decide by (ARCHITECTURE.md Sections 9 to 11, D22 to
+// D25). The show's own numbers (seats, bots, timings, show caps) stay in shared/show-settings.json,
+// which the engine reads strictly; these are the host's, and GET /api/v1/status publishes the ones the
+// page shows (Appendix A, "For engineers": the limits that keep the bill bounded).
+
+const SECOND = 1_000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+
+export const HOST = {
+  /** D24: from this much awake time in a UTC day, no new wakes or shows (`503 closed_for_today`). */
+  budgetClosesAtMs: 2 * HOUR + 50 * MINUTE,
+  /** D24: at this much awake time in a UTC day, the container is stopped, whatever is running. */
+  budgetStopsAtMs: 3 * HOUR,
+  /** D23: stop this long after the last show ended. */
+  idleStopMs: 5 * MINUTE,
+  /** D22, D23: stop this long after a wake that started no show is ready. */
+  idleStopNoShowMs: 2 * MINUTE,
+  /** D23: stop after this long with no request for a show, whatever the engine report says. */
+  noShowRequestStopMs: 10 * MINUTE,
+  /** D23: stop after this many engine reports in a row fail. */
+  failedReportsStop: 3,
+  /** Section 9: after this much continuous uptime, drain (no new shows) and restart. */
+  uptimeDrainMs: 45 * MINUTE,
+  /** Section 9: a drain stops the container once no show runs, or this long after it began. */
+  drainMaxMs: 30 * MINUTE,
+  /** Section 4, Wake: a wake that is not ready after this long is stopped and logged as failed. */
+  wakeTimeoutMs: 90 * SECOND,
+  /** Section 9: the alarm's period while waking (readiness probes). */
+  alarmWakingMs: 2 * SECOND,
+  /** Section 9: the alarm's period while awake (engine reports). */
+  alarmAwakeMs: 60 * SECOND,
+  /** Section 9: `signal(15)`, then `destroy()` if the container still runs this long after. */
+  stopGraceMs: 10 * SECOND,
+  /** D23: the platform's inactivity timeout, the last layer, set after every start. */
+  inactivityTimeoutMs: 5 * MINUTE,
+  /** Section 9: the stats copy is refreshed at most this often... */
+  statsRefreshMs: 5 * SECOND,
+  /** ...and only while some show has had a request within this window. */
+  statsShowWindowMs: MINUTE,
+  /** D22: after this many wakes that started no show in a UTC day, only Join wakes. */
+  showLessWakesPerDay: 20,
+  /** D25: shows per visitor in the last hour. */
+  visitorShowsPerHour: 10,
+  /** D25: show time per visitor in a UTC day. */
+  visitorShowMsPerDay: 30 * MINUTE,
+  /** Section 9: the typical wake is the median of this many latest wakes. */
+  typicalWakeSample: 20,
+  /** How long the Durable Object waits for the engine report or a readiness answer. */
+  managementTimeoutMs: 5 * SECOND,
+  /** How long the Durable Object waits for the engine's answer to a forwarded request. */
+  apiTimeoutMs: 30 * SECOND,
+  /** D4: the instance size, and the budget above is the one for this size (Section 10). */
+  instance: "basic",
+} as const;
+
+/** `Retry-After` seconds for the refusals that carry one (Section 5, Errors). */
+export const RETRY_SECONDS = {
+  rateLimited: 60,
+  waking: 2,
+  restarting: 10,
+  asleep: 60,
+} as const;
+
+/** The API version the Durable Object asks the engine for (`X-Engine-Api`, Section 5, Versioning). */
+export const ENGINE_API_VERSION = "1";
+
+/** Section 11: request bodies over this many bytes are refused in the Worker. */
+export const MAX_BODY_BYTES = 2_048;
+
+export const TIME = { SECOND, MINUTE, HOUR } as const;
