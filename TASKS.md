@@ -1,7 +1,7 @@
 # TASKS
 
-Last updated: 2026-12-04 (M5 reviewed a second time and fixed; its play run, like M1's and M3's
-checks, ran on another port than 8080, which another program still holds; M6 next).
+Last updated: 2026-12-04 (M5's third review passed and its test is committed; M5's play run, like
+M1's and M3's checks, ran on another port than 8080, which another program still holds; M6 next).
 
 ## Status
 
@@ -223,6 +223,14 @@ checks, ran on another port than 8080, which another program still holds; M6 nex
   fails on the script before the fix). All of M5's "Done when" checks were run again on the fixed
   code (Verified in M5): 245 tests and 1 integration test, 0 failures; `play.mjs` again on 18080,
   since another program still holds `127.0.0.1:8080`. Next: M6.
+- 2026-12-04: M5 reviewed a third time: passed. The review re-ran every check on a clean build (all
+  passed again: 245 tests and 1 integration test, 0 failures), found the findings of both earlier
+  reviews fixed, and found no stuck visitor, lost wake-up or deadlock in the second review's fix. It
+  reported one should-fix and one minor (details under "Third review of M5"): no test covered the
+  second half of the pay request's new condition (the hold's end in memory has passed), and a poll
+  handled after `away` ends the pause. The review's test for the first was run here on the code and
+  on a copy without that half (it passes, then fails) and is committed; no engine code changed. The
+  second is a protocol choice, now part of M10. Next: M6.
 
 ### Verified in M5
 
@@ -648,6 +656,42 @@ found three minor ones. Each was reproduced here first, on HEAD (e9af8b5) or on 
    `PLAY_SCRIPT` runs them on another copy): on HEAD's script (14:24:23 to 14:24:28) 1 pass (a whole
    show, the control) and 1 fail (exit code 0, expected 1); on the fix (14:24:08) 2 pass; the
    review's stand-in again (14:24:33): "FAILED a ticket was bought", exit code 1.
+
+### Third review of M5 (2026-12-04): passed; its test committed, one finding moved to M10
+
+An independent review re-ran every "Done when" check of M5 on a clean build and passed M5. Its
+numbers: 245 tests and 1 integration test, 0 failures (14:56:22 to 15:02:31); the node tests, 25 of
+25; `play.mjs` on 18080, 10 checks `ok`; its own real-time run of the limits and of keys after a
+show's end, 23 of 23; the log check clean. It found the findings of both earlier reviews fixed, and
+the second review's fix sound: every busy mark is ended under the show's lock, the locks are taken in
+one order (`pauseShifts`, then the show's lock) with no transaction held while waiting, no wake-up is
+lost, and no visitor is left stuck. It reported two problems. Times below are +08:00, on this
+machine, PowerShell after `. .\scripts\env.ps1`.
+
+1. Should-fix, closed: the second half of the condition that the second review put in
+   `afterPayment` (a pay request's `hold_expired` sends an HTTP buyer back to choosing only when
+   nothing else of theirs is running and the hold's end in memory has passed) had no test.
+   `HoldShiftRaceTests` has the pay request answer while the shift still waits for the seat's row,
+   so the busy mark decides alone. In the other order, the shift's end lands in the database and in
+   memory, and its busy mark ends, between the pay request finding the hold run out and the show
+   reading its answer: the pay request still writes its answer to the database in between, and a
+   shift reads show time before it gets a connection, so both can be held up there. The review's
+   `ReviewPayAnswerAfterShiftTests` (2 tests) makes that order with a stand-in payment service that
+   holds the answer back. The review ran the whole engine suite on a copy of HEAD (75c1b6d) whose
+   only change takes that half out (`LiveShow.java` line 1340): 247 tests, 2 failures, both in its
+   new test. Run here: on HEAD with the test (15:24:34 to 15:24:58), 2 tests, 0 failures, the
+   visitor holding seat 1 with the database's end in memory (200,500 after the away's push, 40,500
+   after the extension); on the review's copy (`git diff --no-index` shows that line as its only
+   change in `engine/src`; 15:25:07 to 15:25:30), 2 tests, 2 failures, `expected: "held"` but was
+   `"turn"`. Kept as written and committed; `ARCHITECTURE.md` Section 12 names it. No engine code
+   changed.
+2. Minor, moved to M10: a poll sent before `POST /away` but handled after it ends the pause. The
+   engine takes every `GET /state` as the page coming back (`ShowsController.state` calls
+   `polled`), and the page polls once a second and sends the away when it hides, so a poll in flight
+   at that moment can end the pause at once: the hold's end is pulled back and runs again, and the
+   quiet rule counts 60 s from that poll. A visitor hidden for between 1 and 3 minutes could come
+   back to a show ended `quiet`. Shown from the code only; no test ran it. The fix is a protocol
+   choice: an explicit back signal, or a sequence number on polls that the away carries.
 
 ### Found in M5, for later sessions
 
@@ -2688,6 +2732,11 @@ first tap or key press); the polling client (once a second, seat states applied 
 replayed a second behind); `away` when hidden and `leave` on `pagehide`, both with `keepalive`;
 every focus move with `preventScroll`; reduced motion; a cross-origin frame harness on port 5174
 with the portfolio's sandbox attributes.
+
+Before the polling client, settle a protocol gap from M5's third review (item 2): a poll sent before
+`away` but handled after it ends the pause, since the engine takes every `GET /state` as the page
+coming back. Choose an explicit back signal or a sequence number on polls that the away carries;
+either changes the engine, and the Worker's allowlist if it adds a header.
 
 Done when:
 

@@ -2060,6 +2060,13 @@ carrier threads, as the engine does (Surefire's `argLine`; `ShippedSettingsTests
   1 ms before the hold's end and waits for the seat's row, which a transaction of the test's keeps
   locked (`FOR UPDATE`). In each, the visitor still holds the seat the database holds for them, with
   the database's end in memory.
+- From M5's third review: the review's `ReviewPayAnswerAfterShiftTests`, kept as written: the pay
+  request and a shift in the other order. The away's push, or the visitor's extension, lands in the
+  database and in memory, and its busy mark ends, before the show reads the pay request's
+  `hold_expired` (a stand-in payment service holds the answer back). Only the second half of the
+  pay request's condition, the hold's end in memory has passed, then keeps the visitor holding the
+  seat: a copy of the engine without it fails both tests, and the review found that copy passing
+  every other test (`TASKS.md`, "Third review of M5").
 
 ### The API tests as built (M5)
 
