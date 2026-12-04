@@ -34,8 +34,8 @@ public class ShowStore {
 			VALUES (:id, :seed, :settingsVersion, :doorsOpenAtMs)""";
 
 	static final String INSERT_SHOW_WITH_VISITOR = """
-			INSERT INTO shows (id, seed, settings_version, doors_open_at_ms, visitor_buyer_id)
-			VALUES (:id, :seed, :settingsVersion, :doorsOpenAtMs, :visitorBuyerId)""";
+			INSERT INTO shows (id, seed, settings_version, doors_open_at_ms, visitor_buyer_id, visitor_hash)
+			VALUES (:id, :seed, :settingsVersion, :doorsOpenAtMs, :visitorBuyerId, :visitorHash)""";
 
 	static final String INSERT_BUYER = """
 			INSERT INTO buyers (id, show_id, kind, arrived_at_ms)
@@ -101,12 +101,23 @@ public class ShowStore {
 
 	/** A show and its visitor's row, the visitor in the waiting room from show time 0. */
 	public void insertShow(UUID showId, long seed, int settingsVersion, long doorsOpenAtMs, UUID visitorId) {
+		insertShow(showId, seed, settingsVersion, doorsOpenAtMs, visitorId, null);
+	}
+
+	/**
+	 * A show and its visitor's row, with the visitor's salted hash ({@code X-Visitor}, M5) when the show
+	 * came through the API. The hash is daily-salted (D25) and the database goes with the container
+	 * (D6); it is never logged.
+	 */
+	public void insertShow(UUID showId, long seed, int settingsVersion, long doorsOpenAtMs, UUID visitorId,
+			@Nullable String visitorHash) {
 		this.jdbc.sql(INSERT_SHOW_WITH_VISITOR)
 			.param("id", showId)
 			.param("seed", seed)
 			.param("settingsVersion", settingsVersion)
 			.param("doorsOpenAtMs", doorsOpenAtMs)
 			.param("visitorBuyerId", visitorId)
+			.param("visitorHash", visitorHash, Types.VARCHAR)
 			.update();
 		insertBuyers(showId, BuyerKind.VISITOR, 0, List.of(visitorId));
 	}

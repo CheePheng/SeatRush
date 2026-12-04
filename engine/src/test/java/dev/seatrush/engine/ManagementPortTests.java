@@ -48,17 +48,32 @@ class ManagementPortTests {
 		assertThat(get(this.managementPort, "/actuator/health/readiness").statusCode()).isEqualTo(200);
 	}
 
+	/** The API port serves no actuator route: neither health nor, since M5, the engine report. */
 	@Test
-	void theApiPortDoesNotServeHealth() throws Exception {
-		assertThat(get(this.apiPort, "/actuator/health").statusCode()).isEqualTo(404);
+	void theApiPortServesNoActuatorRoute() throws Exception {
+		for (String path : List.of("/actuator/health", "/actuator/health/readiness", "/actuator/engine", "/actuator")) {
+			HttpResponse<String> answer = get(this.apiPort, path);
+			assertThat(answer.statusCode()).as(path).isEqualTo(404);
+			assertThat(answer.body()).as(path).doesNotContain("runningShows", "UP");
+		}
 	}
 
+	/**
+	 * The management port exposes health and, since M5, the engine report (Section 9), nothing else:
+	 * the other endpoints, the links page, and Spring's {@code /error} route, which answered {@code 200}
+	 * with status 999 there until M5 (M1's review), all answer {@code 404}.
+	 */
 	@Test
-	void theManagementPortExposesNothingButHealth() throws Exception {
+	void theManagementPortExposesNothingButHealthAndTheEngineReport() throws Exception {
+		HttpResponse<String> report = get(this.managementPort, "/actuator/engine");
+		assertThat(report.statusCode()).isEqualTo(200);
+		assertThat(report.body()).contains("\"apiVersion\":1", "\"runningShows\":", "\"idleForMs\":",
+				"\"showRanSinceStart\":", "\"shows\":", "\"stats\":");
 		// "/actuator" is the endpoint links page, turned off with discovery.
 		for (String path : List.of("/actuator", "/actuator/info", "/actuator/env", "/actuator/beans",
 				"/actuator/configprops", "/actuator/metrics", "/actuator/loggers", "/actuator/threaddump",
-				"/actuator/heapdump")) {
+				"/actuator/heapdump", "/actuator/shutdown", "/actuator/engine/x", "/error", "/",
+				"/actuator/health/../env", "/actuator/%65ngine")) {
 			assertThat(get(this.managementPort, path).statusCode()).as(path).isEqualTo(404);
 		}
 	}
@@ -67,7 +82,7 @@ class ManagementPortTests {
 	@Test
 	void theManagementPortServesNoBankOrApiRoutes() throws Exception {
 		for (String path : List.of("/bank/charges/00000000-0000-0000-0000-000000000000", "/callbacks/pretend-bank",
-				"/api/v1/status")) {
+				"/api/v1/status", "/api/v1/shows", "/api/v1/shows/00000000-0000-0000-0000-000000000000/state")) {
 			assertThat(get(this.managementPort, path).statusCode()).as(path).isEqualTo(404);
 		}
 	}

@@ -9,7 +9,9 @@ import org.springframework.stereotype.Component;
 /**
  * The reconciler's bank calls (ARCHITECTURE.md 6.4): {@link BankClient}'s, retried with Spring
  * Framework 7's {@code @Retryable} when the bank gives no usable answer. Three tries in all (the
- * first and two retries), 200 ms then 400 ms apart, with up to 100 ms of jitter. Every call here is
+ * first and two retries), 200 ms then 400 ms apart, with 100 ms of jitter, which Spring scales by the
+ * multiplier and never lets go below the base delay: the first wait is 200 to 299 ms, the second 200
+ * to 599 ms (sampled in M5, ARCHITECTURE.md 6.4). Every call here is
  * safe to repeat: a status query, a keyed void, a keyed refund. The reconciler's 30 s lease
  * outlasts three tries of at most 5 s each. Other failures are not retried.
  */

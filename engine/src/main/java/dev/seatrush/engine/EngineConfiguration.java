@@ -5,6 +5,7 @@ import java.time.Clock;
 import dev.seatrush.engine.bank.PretendBankSettings;
 import dev.seatrush.engine.payments.PaymentSettings;
 import dev.seatrush.engine.show.ShowSettings;
+import dev.seatrush.engine.show.WallClock;
 
 import org.springframework.aot.hint.RuntimeHints;
 import org.springframework.aot.hint.RuntimeHintsRegistrar;
@@ -31,6 +32,16 @@ class EngineConfiguration {
 	@Bean
 	Clock clock() {
 		return Clock.systemUTC();
+	}
+
+	/**
+	 * The wall time the API's shows run on (M5): their show clocks, their 30-minute ceiling, the quiet
+	 * rule and the visitor's pause, and the engine report's idle time. The system's; tests of the API
+	 * move one by hand.
+	 */
+	@Bean
+	WallClock showWallClock() {
+		return WallClock.system();
 	}
 
 	/** The settings the engine ships with, from {@code shared/show-settings.json}. */

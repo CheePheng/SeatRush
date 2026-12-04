@@ -1,10 +1,6 @@
 package dev.seatrush.engine;
 
-import java.lang.management.GarbageCollectorMXBean;
-import java.lang.management.ManagementFactory;
-import java.util.stream.Collectors;
-
-import jdk.management.VirtualThreadSchedulerMXBean;
+import dev.seatrush.engine.report.RuntimeFacts;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,23 +49,9 @@ public class EngineApplication {
 	 */
 	@EventListener(ApplicationReadyEvent.class)
 	void logRuntime() {
-		String parallelism;
-		String collectors;
-		try {
-			parallelism = String
-				.valueOf(ManagementFactory.getPlatformMXBean(VirtualThreadSchedulerMXBean.class).getParallelism());
-			collectors = ManagementFactory.getGarbageCollectorMXBeans()
-				.stream()
-				.map(GarbageCollectorMXBean::getName)
-				.collect(Collectors.joining(", "));
-		}
-		catch (RuntimeException | LinkageError ex) {
-			parallelism = System.getProperty(PARALLELISM) + " (as set; the scheduler's bean is not available)";
-			collectors = "unknown";
-		}
+		RuntimeFacts runtime = RuntimeFacts.now();
 		logger.info("Runtime: {} processors, virtual-thread scheduler parallelism {}, max heap {} MiB, collectors {}",
-				Runtime.getRuntime().availableProcessors(), parallelism, Runtime.getRuntime().maxMemory() / (1024 * 1024),
-				collectors);
+				runtime.processors(), runtime.parallelism(), runtime.maxHeapMiB(), runtime.collectors());
 	}
 
 }

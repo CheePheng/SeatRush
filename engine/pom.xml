@@ -43,6 +43,12 @@
 		<seatrush.test.pg.dir>${project.basedir}/../.tools/embedded-pg</seatrush.test.pg.dir>
 		<embedded-postgres.version>2.2.2</embedded-postgres.version>
 		<embedded-postgres-binaries.version>18.7.0</embedded-postgres-binaries.version>
+		<!-- The dev engine: .\mvnw.cmd spring-boot:test-run starts DevEngineApplication, named here,
+		     because src/test has another class with a main (ParallelismProbe, since M4's review) and
+		     the plugin will not choose between them: "Unable to find a single main class" (found in
+		     M5, 2026-12-04). Only the run, start and test-run goals read this property; the jar's own
+		     main class (repackage) stays EngineApplication. -->
+		<spring-boot.run.main-class>dev.seatrush.engine.DevEngineApplication</spring-boot.run.main-class>
 	</properties>
 
 	<dependencyManagement>

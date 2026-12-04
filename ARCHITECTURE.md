@@ -410,12 +410,75 @@ Every error is RFC 9457 problem details, `Content-Type: application/problem+json
   own transaction; the `202` path marks the key retryable in the same transaction that moves the
   payment to `UNKNOWN`, so a retry sent the moment the `202` arrives never meets
   `409 request_in_progress` (a broken copy without that line failed the test, TASKS.md).
+- Built for every `POST` under `/shows` in M5: `ActionKeys` claims the key of a skip, an extension
+  of the turn or the hold, a hold, a release, `away` and `leave`, in the buyer's scope; the pay
+  request keeps its own claim inside `PaymentService`, which resumes its work on a retry; `POST
+  /shows` claims in the visitor's scope (`visitor:{X-Visitor}`). Decided in M5: the hash stays the
+  request's fields as sorted JSON, not the raw bytes. A client that sends the same fields in another
+  order or spacing is retrying the same action, and a `422` for it would only confuse; and since
+  every route refuses a field it does not take (`invalid_request`), two requests that hash the same
+  cannot differ in anything the engine reads. A route's own `4xx` found after the claim (an unknown
+  seat, say) is stored with the key like any final answer.
 
 ### Versioning
 
 The path carries the major version. The Durable Object adds `X-Engine-Api: 1`. An engine that
 speaks another version answers `503 engine_restarting`, and the Durable Object drains and restarts
 the container on the current image (Section 9).
+
+### As built in M5 (`dev.seatrush.engine.api`)
+
+The contract tests (`ApiContractTests`, `ShowLimitsTests`, `CrowdRoutesTests`, Section 12) and a
+whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified in M5").
+
+- Order of the checks. `X-Engine-Api` first, in a filter (`ApiGuardFilter`): a request that names
+  another version, or none, answers `503 engine_restarting` with `Retry-After: 10`. Then, on a show
+  route, the show (`404 show_not_found` for an unknown or malformed id, and after a restart, whose
+  new key no old token passes), the token (`401 unauthorized` if it is missing, wrong, or another
+  show's buyer's), the idempotency key and the body (`400`), and last the show's step. `X-Visitor`
+  (8 to 128 characters of `[A-Za-z0-9_-]`) is required on `POST /shows` only; it is the
+  idempotency scope there and the visitor of the one-show rule.
+- Bodies: at most 2,048 bytes (by `Content-Length`, then by reading at most one byte more); a JSON
+  object with no field the route does not take; an empty body is `{}`. Ids in paths and bodies must
+  be canonical UUIDs.
+- Answers the table left open: `release` answers `200 { seatId }`; `leave`
+  `200 { endReason: "visitor_left" }`; `GET /payments/{id}` `200 { paymentId, status, staged,
+  settledBy, retryFoundCharge, recoveredFromTimeout, refund, ticket }`, and `400 invalid_request` for
+  a payment that is not this buyer's in this show (an unknown id, like an unknown seat; no new code);
+  `server_full` carries `retryAfterSeconds: 10`. Paths under `/api/v1` that the engine does not have
+  answer `404` as problem details without a `code` (the Worker answers them first in production).
+- `/state`. The `cursor` counts one stream per show that holds both the seat changes and the
+  admissions (`SeatChanges`, one counter), so one number covers both; a poll gets what came after its
+  `since` up to the newest cursor, read together, so the next poll from that cursor misses nothing and
+  repeats nothing. An admission enters the stream with the turn it gives, under the show's lock, and
+  the state reads the buyer's view before the stream, so a state that shows the turn shows the
+  admission (found in M5: read the other way round, a state showed `turn` with `admitted: []`).
+  `queue.admitted` is `[showTimeMs, count]`, admissions at one show time together. Added to `you`:
+  `suggestedSeatId` (the best free seat now, while choosing: what the "Take row F, seat 12" button
+  sends with `fallback: "next_best"`) and `outcome` (why a buyer is done: `ticket`, `sold_out`,
+  `turn_lost`, `left` and so on). The shapes: `hold` is `{ holdId, seatId, heldUntilMs,
+  extensionsLeft }`; `payment` is `GET /payments/{id}`'s without the ticket, whose `staged` is what
+  the payment's `202` said, kept by the show (`payments.staged` records only that the first call
+  carried the header, M3's review); `ticket` is the `201`'s. `phase` is `ended` once the show is
+  ending or has ended, and `result` follows with the check. `nextPollMs` is 1,000, or 5,000 for a
+  crowd's buyer still waiting (Section 12). `shared/state.example.json` is a real answer, captured by
+  `scripts/play.mjs --example` just after the staged `202` on the dev engine (`TASKS.md`), only its
+  arrays put on one line each; `ApiContractTests` checks that a real answer has its shape.
+- An ended show. The engine keeps a compact record of it (`EndedShow`: each HTTP buyer's last view,
+  their staged payments, the counters and the result) until the container sleeps, a few hundred
+  bytes for the visitor instead of the running show's 3,000 bots. Its actions answer
+  `410 show_ended` with `endReason`; its state has `phase: "ended"` and the result, and no more seat
+  changes (the cursor stays the client's). If its check failed, its state answers `410` as well, so
+  the page stops polling.
+- Load-test routes (profile `loadtest` only, `CrowdController`): `POST /api/v1/test/crowds`
+  `{ seats? }` answers `201 { showId, seed, settingsVersion, seats }` (whole rows of the usual
+  length, 432 if not given; no bots; it takes a show slot, else `503 server_full`);
+  `POST /api/v1/test/crowds/{showId}/buyers` answers `201 { showId, buyerId, buyerToken, state }`.
+  Neither needs an idempotency key: they are not under `/shows`. A crowd's buyers then play through
+  the show routes. They cannot skip (`not_in_queue`) or leave (`not_your_turn`: one buyer must not end
+  a crowd's show, and a buyer leaving the queue while later places are admitted would count as passed
+  over, 6.6); `away` does nothing for them; 1 in 10 have their first payment staged, from a stream of
+  the show's seed. Without the profile both routes answer `404`.
 
 ## 6. Engine rules and how each guarantee is enforced
 
@@ -523,6 +586,44 @@ limits, away and quiet are M5's):
 - The engine sets the virtual-thread scheduler's parallelism to 2 in `main` unless the JVM was
   started with one, and logs at start the processors, that parallelism, the maximum heap and the
   collectors (Section 14's M9 row). The tests' JVM gets the same 2 from Surefire's `argLine`.
+
+As built in M5 (`LiveShow`, `ShowService`; `ShowLimitsTests` runs each rule on a clock moved by hand
+with the shipped limits, and a live run on the dev engine repeated them in real time, `TASKS.md`):
+
+- The show limits (D15). `ShowService.createFor` makes one show at a time. The cap counts shows whose
+  sale is on: a show that is ending (bots stopped, payments settling, check running) holds no slot,
+  as "Ending frees the show's slot" says. The visitor's own running show is left out of the count
+  first: if the others take every slot the answer is `503 server_full` and the visitor's show runs
+  on; otherwise it ends (`replaced`) and the new one takes its slot. (Ending it first would leave a
+  visitor of a full server with no show at all.) The engine report's `runningShows`, which idleness
+  reads, counts every show until its check is done (Section 9).
+- Ending early: `leave` (`visitor_left`), a new show (`replaced`) and the quiet rule (`quiet`). The
+  end is set under the show's lock; from then on the gate admits nobody, every action answers
+  `show_ended`, and the conductor ends the show at its next look (or at once while it waits for the
+  doors). So the admissions made by then are those made "before the bots stopped" of 6.6, and a
+  visitor who leaves the queue (outcome `left`) is never counted as passed over. A show that ends
+  before its doors open reports `durationWallMs` and `durationShowMs` 0 (found in M5: a show replaced
+  at once reported `durationShowMs: -3000`).
+- Quiet (D21). Only a show created through the API watches its page (`LiveShow.watchPolls`); the
+  in-process shows of M4's tests have none, and some move their clocks minutes on. A poll is
+  `GET /state`. The show ends `quiet` 60 s (wall time) after the last poll; while the page has said it
+  is hidden, not before `max(last poll + 60 s, away + pause left)`, so a page with little pause left
+  still gets the ordinary minute. A crowd show goes quiet when none of its buyers has polled or joined
+  for as long.
+- Away (D19). The turn, which lives in memory, stops counting (what was left is kept); the hold's end
+  is pushed ahead in the database by the pause left (`SeatService.PUSH_HOLD`, only a hold with time
+  left, so a hold that has run out stays on sale); any fast-forward stops. The first poll after it
+  counts the pause used and gives both back: the hold's end is pulled back by the part of the pause
+  not used (`PULL_HOLD`), so the hold has what it had when the page hid. Both shifts are relative, so
+  an extension made meanwhile keeps its two minutes, and a hold made while away (a request already
+  on its way) is pushed by the pause left then, which the same pull leaves with its whole length; a
+  turn that starts while away starts paused. Away for longer than the pause left, the time beyond it
+  counts against both timers. The pushes and pulls are single statements outside the show's lock,
+  serialized by a lock of their own.
+- HTTP buyers. The conductor follows every HTTP buyer's hold as it followed the visitor's (6.1 above):
+  the visitor, or a crowd's buyers (Section 12). A crowd's buyer joins through `joinCrowd`: their row
+  is written first, then they wait in the waiting room, or, once the doors are open, the conductor
+  places them before its gate runs, as it places the bots; a join wakes the conductor at once.
 
 ### 6.2 Fair queue, the gate and the honest wait estimate
 
@@ -1039,9 +1140,12 @@ departs from the above:
   database; in the tests, several Spring contexts share one database, and each must settle only
   its own. The lease's subquery is an array (`id = ANY (ARRAY(...))`), as the sweep's is (6.3), so
   it runs once whatever plan PostgreSQL picks, and the outer statement checks the state again.
-  `@Retryable`: three tries in all (`maxRetries = 2`), 200 ms then 400 ms apart with up to 100 ms
-  of jitter, only for `BankUnavailableException`; at most 3 x (1 s + 4 s) plus the delays, inside
-  the 30 s lease. The plain client, on the visitor's path, never retries. A run catches what one
+  `@Retryable`: three tries in all (`maxRetries = 2`), 200 ms then 400 ms apart with 100 ms of
+  jitter, only for `BankUnavailableException`; at most 3 x (1 s + 4 s) plus the delays, inside
+  the 30 s lease. (Corrected in M5: Spring scales the jitter by the multiplier and never goes below
+  the base delay, so the first wait is 200 to 299 ms and the second 200 to 599 ms, sampled 100,000
+  times from Spring Framework 7.1.0's `ExponentialBackOff` with these settings; this read "up to
+  100 ms of jitter" for both. `TASKS.md`, "Found in M5", has the test this broke.) The plain client, on the visitor's path, never retries. A run catches what one
   payment's step throws and goes on; an `Error` stops the run, as a crash would, and the payments it
   had leased come back when their lease runs out (the fault-injection run does this).
 - Pretend Bank's late answer is a sleep after the commit, outside its transaction and its pool. Its
@@ -1155,7 +1259,11 @@ SELECT count(*) FROM (
   `leave` ends the show, so stopping the bots at the leave, as the sell-out does, keeps
   `:admittedBeforeStop` right; a leave that lets the gate go on needs each buyer's own count of the
   admissions made before they left (a column written when they leave), compared in place of
-  `:admittedBeforeStop`.
+  `:admittedBeforeStop`. Built in M5 the first way: an early end (`leave`, `replaced`, `quiet`) is set
+  under the show's lock, the gate admits nobody after it, and the show then ends, so the admissions
+  counted at the end are those made before the visitor left; and a crowd's buyer, who could leave
+  while the gate went on, cannot leave (Section 5, "As built in M5"). `ApiContractTests` ends a show
+  with `leave` and checks `outOfOrderAdmissions: 0`.
 
 - `refunds`, `triedTakenSeats`, `races`, `paymentsRetried`, the estimate errors (fast-forwarded
   waits apart), the visitor's wait, `durationWallMs` and `durationShowMs` (doors open to the end
@@ -1345,7 +1453,8 @@ once per start, and M9 records what it is.
 Found in M1's review: Boot also serves an endpoint links page at `/actuator` on 8081; it is off
 (`management.endpoints.web.discovery.enabled=false`), and a test checks its `404`. Spring's
 `/error` route answered on every port (`200` with status 999 on 8081, `500` on 8080); since M3's
-port filter it answers `404` on 8080 and 8090, and on 8081 M5's port tests cover it.
+port filter it answers `404` on 8080 and 8090, and since M5 on 8081 too (the management server's
+own filter, below), which `ManagementPortTests` checks.
 `ShippedSettingsTests` checks the port numbers as shipped, since the HTTP tests run on random
 ports.
 
@@ -1357,8 +1466,9 @@ As built in M3 (`dev.seatrush.engine.web`):
   application as the API port. The management server is a server of its own, which this
   customizer and the filter never meet; it serves only what its exposure allows (a test checks the
   bank and API routes answer `404` there). The second connector gets Tomcat's own defaults (200
-  threads), not Boot's `server.tomcat.*` settings: M5 or M8b sizes it (the staged answer holds one
-  of its threads for 6 s).
+  threads), not Boot's `server.tomcat.*` settings: M8b sizes it (the staged answer holds one of its
+  threads for 6 s). M5 did not: nothing it measured needs it, and the size depends on the capacity
+  M8b finds.
 - The filter (`LocalPortFilter`, first in the chain) decides by the port the request came in on:
   the bank's connector's port allows `/bank/**` and `/callbacks/pretend-bank`, any other port
   `/api/v1/**`. It checks the path Tomcat routes, and refuses any request whose raw path differs
@@ -1373,6 +1483,31 @@ The engine report, `GET /actuator/engine` on 8081: `{ apiVersion, runningShows, 
 showRanSinceStart, shows: [{ showId, visitor, runningForMs }], stats }`. `idleForMs` is the time
 since the last show ended, or since start if none has run, and 0 while one runs. It is a duration,
 so the Durable Object's clock and the container's never need to agree.
+
+As built in M5 (`dev.seatrush.engine.report.EngineReportEndpoint`, an actuator endpoint exposed with
+health and nothing else):
+
+- `apiVersion` is the number 1. `runningShows` counts every show until its end-of-show check is done,
+  so the end's own work (the wait for payments, the check) counts as running; `idleForMs` is 0 while
+  any runs. `visitor` is the show's `X-Visitor` hash (null for a crowd show), which the Durable Object
+  needs for each visitor's show time today; the report is read on the management port only, and the
+  hash is never logged. `runningForMs` is wall time since the show was created.
+- `stats`, since the engine started: `uptimeMs`, `showsStarted`, `showsEnded`, `buyers` (who joined a
+  queue), `secondTicketsRefused`, `seatRequests` and `seatRequestP95Ms` (every hold, the visitor's and
+  the bots', from the call into the seat service to its answer, in buckets of 1 ms, the percentile
+  being its bucket's upper edge: Appendix A's "95 in 100 seat requests answered within {12} ms,
+  measured inside the server"), and `runtime` (`processors`, `parallelism`, `maxHeapMiB`,
+  `collectors`, as in the start-up line, for the engineer view's "Java sees {1} processor").
+- Nothing else answers on 8081: a filter of the management server's own context
+  (`dev.seatrush.management.ManagementPortRoutes`, listed in
+  `META-INF/spring/...ManagementContextConfiguration.imports`) answers `404` for every path but
+  `/actuator/health`, its groups and `/actuator/engine`, Spring's `/error` route included, which
+  answered `200` with status 999 there until M5 (M1's review). It lives outside
+  `dev.seatrush.engine` because `@ManagementContextConfiguration` is a `@Configuration`, and the
+  engine's component scan would also have put its filter on the API's server.
+- The engine logs the first API request's remote address once per start (`ApiGuardFilter`). On the
+  dev engine here it was `0:0:0:0:0:0:0:1`, `scripts/play.mjs` reaching `localhost` over IPv6; M9
+  records the platform's.
 
 ### Waking and stopping (the Durable Object)
 
@@ -1620,6 +1755,16 @@ list the portfolio. Production values:
   record request headers, the visitor's IP included, for 7 days. Console logs from the Worker, the
   Durable Object and the engine never contain IPs, buyer tokens, idempotency keys or visitor
   hashes. M5 checks the engine's log and M9 the Cloudflare logs.
+- Checked in M5 (`TASKS.md`, "Verified in M5"): the engine writes no line per request (Tomcat's access
+  log is off, `spring.mvc.log-request-details` false, and no code of the API logs a request); a
+  show's lines are its own (ending, the bots' stop, its end with the result). `scripts/check-log.mjs`
+  searches a log for the visitor hash, the buyer token, its mac, every idempotency key that
+  `scripts/play.mjs` used, IP addresses and request lines; from the first API request on, the dev
+  engine's log of two whole shows had none of them but the once-per-start line of the first request's
+  address (Section 9), which on Cloudflare names the platform's address, never a visitor's. The dev
+  engine's start-up has the embedded PostgreSQL's own listen addresses (loopback); the container's
+  PostgreSQL logs apart from the engine (Section 9, M8a). `ApiContractTests` makes the same search of
+  the test log during a whole show over HTTP.
 - Nothing in the repo or on the page names the owner beyond the public portfolio origin in the CSP.
 
 ## 12. Testing
@@ -1847,6 +1992,32 @@ carrier threads, as the engine does (Surefire's `argLine`; `ShippedSettingsTests
   a stand-in for a service (a subclass whose method waits for the test) on a wall clock moved by
   hand.
 
+### The API tests as built (M5)
+
+Results and dates are in `TASKS.md` ("Verified in M5"). They run in a context of their own
+(`@ApiTest`): the engine on random ports, the shipped payment timings (the staged first payment
+times out after 4 s of real time), and the API's shows small (one row of 4 seats, no bots) on a wall
+clock moved by hand (`ApiTestConfiguration`), with the shipped limits: 2 shows, 60 s of quiet, 3
+minutes of pause.
+
+- `ApiContractTests`: a whole show over HTTP (create and its replay with the token made again, the
+  doors, the turn and its suggested seat, a hold and its extension, the staged `202`, a release
+  refused while the payment is open, the retry's `201` and its replay, the payment's status, the ticket
+  in the state, `leave`, an action after the end, the result), with a search of the test log during
+  it; and every engine code of Section 5's table, each with its status, `type` and
+  `application/problem+json`. Other buyers' holds are planted in the seat rows; `internal_error` comes
+  from a route of the test context that throws (`ApiTestConfiguration.FailingRoute`). Also the crowd
+  routes' `404` without their profile, and the shape of `shared/state.example.json` against a real
+  answer.
+- `ShowLimitsTests`: a third show (`server_full`), a second show of one visitor (`replaced`), quiet
+  after 60 s without a poll (not at 59.9 s), away for 2 minutes without a poll with the hold's
+  remaining time unchanged, and the engine report as shows start and end.
+- `CrowdRoutesTests` (profile `loadtest`): a crowd show, its buyers joining before and after the
+  doors, their polls (5 s waiting, 1 s admitted), a hold and a payment, and its end.
+- `ManagementPortTests` and `PortTests` (extended): `/actuator/*` answers `404` on the API port and
+  `/api/*` on 8081 and 8090; 8081 serves health and the engine report and nothing else, `/error`
+  included.
+
 ### Load test (D33, D34)
 
 - `loadtest/`: Java 25, `java.net.http.HttpClient`, one virtual thread per buyer. It uses a crowd
@@ -1894,9 +2065,10 @@ engine/            Spring Boot app: pom.xml, src/, Dockerfile, entrypoint.sh
 loadtest/          Java load generator
 worker/            Worker and Durable Object (TypeScript), Vitest tests
 game/              Vite + TypeScript + Preact game; public/_headers is generated
-shared/            show-settings.json, the example /state response
+shared/            show-settings.json, the example /state response (state.example.json, M5)
 results/           startup/, load-tests/ and replays/ JSON, written by CI only
-scripts/           setup-jdk.ps1, env.ps1, build-image.sh, play.mjs, check-live.mjs, results table generator
+scripts/           setup-jdk.ps1, env.ps1, build-image.sh, play.mjs, check-log.mjs (M5), check-live.mjs,
+                   results table generator
 .github/workflows/ ci.yml, image.yml, native.yml, deploy.yml, load-test.yml
 pom.xml            Maven aggregator (engine, loadtest), with mvnw, mvnw.cmd and .mvn/
 .dockerignore      keeps .git, .private, .tools, node_modules and target out of image builds
@@ -1939,6 +2111,12 @@ cannot show a number the engine does not use. The constants of the earlier miles
   its console window, kills the JVM before that hook runs; the next test run or dev start stops
   that PostgreSQL, `clean verify` included, since it lives in `.tools/embedded-pg` and not in
   `target/`. By hand: `pg_ctl -D <data-dir> -m fast stop` from `.tools/embedded-pg/PG-*/bin`.
+  Since M5 `engine/pom.xml` names the dev app (`spring-boot.run.main-class`, read by the plugin's run,
+  start and test-run goals only, so the jar's main class stays `EngineApplication`): M4's review added
+  a second test class with a `main` (`ParallelismProbe`), and from then until M5 `test-run` stopped
+  with "Unable to find a single main class". Then `node scripts/play.mjs http://localhost:8080` (or
+  the port given) plays a whole show against it; `--report http://localhost:8081` prints the engine
+  report around it, `--secrets <file>` keeps the values it sent for `scripts/check-log.mjs`.
 - Worker: `npx wrangler dev -c wrangler.dev.jsonc`. That config has no `containers` block; its
   Durable Object uses an HTTP transport to `ENGINE_URL` and `ENGINE_MGMT_URL`
   (`http://localhost:8080` and `http://localhost:8081`, from `.dev.vars`) instead of
@@ -2025,7 +2203,7 @@ deploy`. Test it once before relying on it.
 | Which remote address the engine sees for Durable Object traffic | M9 | The engine's once-per-start log line; no design decision depends on it (D37) |
 | Whether requests or alarms keep the container awake | M9 | Harmless by design (D23); M9 leaves the engineer view open and checks the container stops within 7 minutes of the last show |
 | Base image digests for the GraalVM builder and PostgreSQL 18 | M8a | Pull them in CI; the binary must run in the final image |
-| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M7, M8a | Weekly `nativeTest` from M7; the native smoke test in M8a. M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange. On those records, after M3's review: Spring's AOT step (`spring-boot:process-aot`, run on the JVM here on 4 Dec) wrote reflection hints for the controllers' declared types only (`PretendBank.ChargeRequest`, `PretendBankController.ChargeAnswer` and `PayerCharges`, `BankCallback`), none for the `RestClient` payloads (`BankClient.ChargeBody`, `BankCharge`, `BankRefund`, `BankClient.PayerCharges`, `PretendBankOutbox.Event`) or the `ResponseEntity<?>` bodies (`PretendBankController.RefundAnswer`, `BankProblem`). Whether a native image then fails was not run (no GraalVM here); if it does, `@RegisterReflectionForBinding` on those types |
+| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M7, M8a | Weekly `nativeTest` from M7; the native smoke test in M8a. M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange. On those records, after M3's review: Spring's AOT step (`spring-boot:process-aot`, run on the JVM here on 4 Dec) wrote reflection hints for the controllers' declared types only (`PretendBank.ChargeRequest`, `PretendBankController.ChargeAnswer` and `PayerCharges`, `BankCallback`), none for the `RestClient` payloads (`BankClient.ChargeBody`, `BankCharge`, `BankRefund`, `BankClient.PayerCharges`, `PretendBankOutbox.Event`) or the `ResponseEntity<?>` bodies (`PretendBankController.RefundAnswer`, `BankProblem`). Whether a native image then fails was not run (no GraalVM here); if it does, `@RegisterReflectionForBinding` on those types. Added in M5, also not run natively: the buyer tokens' `HmacSHA256` and `SecureRandom` (made at run time, in a bean), the engine report's actuator endpoint, and the management server's filter, registered through `META-INF/spring/...ManagementContextConfiguration.imports`; the API writes its answers from maps, not records |
 | `/dev/shm` size, the user and signals in Cloudflare's VM | M9 | Checked on the first live wake; `mmap` shared memory and `tini` make the first two harmless |
 | Registry storage price and limit | M9 | `wrangler containers images list` and the billing page |
 | zonky's Windows PostgreSQL 18 binaries on this machine | M1 | Settled 3 Dec 2026: PostgreSQL 18.7 (binaries 18.7.0, zonky 2.2.2) ran here, and the database tests pass |

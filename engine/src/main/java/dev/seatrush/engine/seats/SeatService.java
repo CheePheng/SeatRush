@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
@@ -129,6 +130,26 @@ public class SeatService {
 			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId
 			   AND status = 'HELD' AND held_until_ms > :now AND hold_extensions < :maxExtensions
 			RETURNING held_until_ms, hold_extensions""";
+
+	/**
+	 * Pushes the end of the buyer's hold ahead while the visitor is away (6.1, M5): only a hold with
+	 * time left, so a hold that has run out stays on sale. Relative, so an extension made meanwhile
+	 * keeps its own two minutes.
+	 */
+	static final String PUSH_HOLD = """
+			UPDATE seats SET held_until_ms = held_until_ms + :shiftMs
+			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId
+			   AND status = 'HELD' AND held_until_ms > :now
+			RETURNING held_until_ms""";
+
+	/**
+	 * Takes back, when the visitor returns, the part of a push the pause did not use (M5). Relative, as
+	 * the push was; a hold this brings to its end runs out as any other does.
+	 */
+	static final String PULL_HOLD = """
+			UPDATE seats SET held_until_ms = held_until_ms - :shiftMs
+			 WHERE show_id = :showId AND hold_id = :holdId AND held_by = :buyerId AND status = 'HELD'
+			RETURNING held_until_ms""";
 
 	/** The buyer's hold, read after an extension failed, to say why. */
 	static final String READ_HOLD = """
@@ -403,6 +424,43 @@ public class SeatService {
 			return new ExtendOutcome.NoExtensionsLeft();
 		}
 		return new ExtendOutcome.HoldExpired();
+	}
+
+	/**
+	 * Pushes the end of the buyer's hold {@code shiftMs} ahead, if the hold still has time left
+	 * ({@link #PUSH_HOLD}): the visitor's pause while their page is hidden (6.1, M5). One statement.
+	 * @return the hold's new end, in show time, or empty if the buyer has no such hold with time left
+	 */
+	public OptionalLong pushHold(ShowSeats show, UUID buyerId, UUID holdId, long shiftMs) {
+		requireNoTransaction("pushHold");
+		return this.jdbc.sql(PUSH_HOLD)
+			.param("shiftMs", shiftMs)
+			.param("showId", show.showId())
+			.param("holdId", holdId)
+			.param("buyerId", buyerId)
+			.param("now", show.clock().nowMs())
+			.query(Long.class)
+			.optional()
+			.map(OptionalLong::of)
+			.orElse(OptionalLong.empty());
+	}
+
+	/**
+	 * Pulls the end of the buyer's hold {@code shiftMs} back ({@link #PULL_HOLD}): the part of a push
+	 * that the pause did not use. One statement.
+	 * @return the hold's new end, in show time, or empty if the buyer no longer holds it
+	 */
+	public OptionalLong pullHold(ShowSeats show, UUID buyerId, UUID holdId, long shiftMs) {
+		requireNoTransaction("pullHold");
+		return this.jdbc.sql(PULL_HOLD)
+			.param("shiftMs", shiftMs)
+			.param("showId", show.showId())
+			.param("holdId", holdId)
+			.param("buyerId", buyerId)
+			.query(Long.class)
+			.optional()
+			.map(OptionalLong::of)
+			.orElse(OptionalLong.empty());
 	}
 
 	/**

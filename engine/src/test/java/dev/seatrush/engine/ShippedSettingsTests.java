@@ -57,9 +57,10 @@ class ShippedSettingsTests {
 		assertThat(this.environment.getProperty("management.server.port", Integer.class)).isEqualTo(8081);
 	}
 
+	/** Health, and since M5 the engine report the Durable Object reads (Section 9). */
 	@Test
-	void theManagementServerExposesOnlyHealthWithoutDetailsOrALinksPage() {
-		assertThat(this.environment.getProperty("management.endpoints.web.exposure.include")).isEqualTo("health");
+	void theManagementServerExposesOnlyHealthAndTheEngineReportWithoutDetailsOrALinksPage() {
+		assertThat(this.environment.getProperty("management.endpoints.web.exposure.include")).isEqualTo("health,engine");
 		assertThat(this.environment.getProperty("management.endpoint.health.show-details")).isEqualTo("never");
 		assertThat(this.environment.getProperty("management.endpoints.web.discovery.enabled", Boolean.class))
 			.isFalse();

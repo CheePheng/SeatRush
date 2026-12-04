@@ -57,7 +57,8 @@ class PortTests extends PaymentTestSupport {
 	void theBanksPortServesTheBankAndItsCallbackRouteOnly() throws Exception {
 		int bankPort = this.bankConnector.localPort();
 		UUID key = UUID.randomUUID();
-		for (String path : List.of("/api/v1/status", "/api/v1/shows", "/error", "/actuator/health", "/",
+		for (String path : List.of("/api/v1/status", "/api/v1/shows", "/api/v1/shows/" + key + "/state",
+				"/api/v1/test/crowds", "/error", "/actuator/health", "/actuator/engine", "/",
 				"/bank/charges/../../api/v1/status", "/bank/%63harges/" + key)) {
 			HttpResponse<String> answer = get(bankPort, path);
 			assertThat(answer.statusCode()).as(path).isEqualTo(404);

@@ -1,7 +1,7 @@
 # TASKS
 
-Last updated: 2026-12-04 (M4 built, checked, reviewed twice and fixed; M1's and M3's checks on port
-8080 itself still wait for the port, which another program holds; M5 next).
+Last updated: 2026-12-04 (M5 built and checked; its play run, like M1's and M3's checks, ran on
+another port than 8080, which another program still holds; M6 next).
 
 ## Status
 
@@ -163,6 +163,216 @@ Last updated: 2026-12-04 (M4 built, checked, reviewed twice and fixed; M1's and 
   review's untracked `ReviewLayerTwoRefundTests` now plant their second hold past the seat service.
   All of M4's "Done when" checks were run again on the fixed code (Verified in M4): 221 tests, 0
   failures. Next: M5.
+- 2026-12-04: M5 built and checked on this machine: API v1 over HTTP (`dev.seatrush.engine.api`):
+  every engine route of `ARCHITECTURE.md` Section 5 with its payloads and problem details, an
+  idempotency key on every `POST` under `/shows`, HMAC buyer tokens with nothing stored, `/state`
+  with one cursor for the seat changes and the admissions and `nextPollMs`, `X-Visitor` and
+  `X-Engine-Api` (`503 engine_restarting` for another version or none); the show limits (2 at once,
+  one per visitor with `replaced`, quiet after 60 s or after the pause of a hidden page, `away`
+  with the turn and the hold paused, `leave`); the engine report on 8081 (`/actuator/engine`), the
+  management port closed to everything else, `/error` included; the load-test crowd routes under
+  the `loadtest` profile only; quiet logging with the first request's address once per start;
+  `shared/state.example.json` (a real answer), `scripts/play.mjs` and `scripts/check-log.mjs`.
+  Every "Done when" item was run (Verified in M5); one could not run as written: `play.mjs` played
+  against the dev engine on 18080, since another program still holds `127.0.0.1:8080`. Found on the
+  way and fixed, each now covered ("Found in M5"): `spring-boot:test-run` had stopped working in M4's
+  review (a second test class with a `main`); a state could show the turn without its admission; a
+  show ended before its doors reported `durationShowMs: -3000`; a crowd join waited out the
+  conductor's look on a clock moved by hand. A test of the third M3 review, still untracked, failed
+  once on a timing bound that Spring's back-off does not keep; the docs' jitter sentence was wrong
+  too, and is corrected ("Found in M5"). Next: M6.
+
+### Verified in M5
+
+All from runs on 2026-12-04 (times in +08:00) on this Windows 11 machine (an 8-core, 16-thread AMD
+Ryzen 7 9850X3D, 31.1 GB of memory), from Windows PowerShell 5.1 after `. .\scripts\env.ps1`, on the
+JVM (Temurin 25.0.5.1+2), with Node 26 for the scripts. They describe this machine and the JVM, not
+production, the Worker or the native image. The JUnit API tests run the API's shows small (one row
+of 4 seats, no bots) on a wall clock moved by hand, with the shipped limits (`ARCHITECTURE.md` 12,
+"The API tests as built"); the dev-engine runs are real time with the shipped settings (432 seats,
+3,000 bots).
+
+- `.\mvnw.cmd -B clean verify`, started 08:03:57: BUILD SUCCESS, 232 tests, 0 failures. Maven's
+  "Total time: 04:34 min", 275.46 s wall clock (`Measure-Command`), finished 08:08:33. No
+  "terminating connection" line, and no `postgres` process left (looked at 08:08:53). The 232: M4's
+  221 (6 of them in the four untracked `Review*` classes of the third M3 review, one bound of which M5
+  changed in the working tree, "Found in M5"), and 11 new: `ApiContractTests` 6, `ShowLimitsTests` 4,
+  `CrowdRoutesTests` 1. `ManagementPortTests` (4) and `PortTests` (3) were extended, one test of each
+  of `ManagementPortTests` and `ShippedSettingsTests` renamed. Surefire's times: `ApiContractTests`
+  20.56 s, `PortTests` 6.084 s, `CrowdRoutesTests` 1.033 s, `ShowLimitsTests` 0.922 s (its clock
+  moved by hand), `ManagementPortTests` 0.641 s. M4's seeded in-process show, run on M5's `LiveShow`
+  in the same build: `sold_out`, sold 432, every check 0, `outOfOrderAdmissions` 0, `checkComplete`
+  true; the visitor's place 178, skip at 4,000 ms, turn at 18,688 ms; 36,207 ms from creating the show
+  to the checked result (M4's three records: 36,138 to 36,217 ms). PostgreSQL logged 2,533 `ERROR:`
+  lines, all from tests at work: 2,464 `seats_one_hold_per_buyer`, 61 `tickets_one_per_payment`, 4
+  `tickets_one_per_buyer` (M4's 3 and M5's `payment_refunded` case), 1 `tickets_one_per_seat`, 1
+  `payments_one_live_per_hold`, the planted deadlock and `BuyerRowLockTests`' `NOWAIT` refusal. The
+  two full runs before it failed only on the untracked reviewer test of "Found in M5" (its gaps in
+  this run: [221, 385] ms). After it, one line of `LiveShow.ended` was wrapped at 120 characters
+  (whitespace only; `test-compile` again at 08:10:04, no error).
+
+- Every engine route and every engine code of Section 5's table, over HTTP on random ports
+  (`ApiContractTests`, `ShowLimitsTests`, `CrowdRoutesTests`; each code checked with its status,
+  `type` and `application/problem+json`). Routes: `POST /shows` (`201`, and its replay with
+  `Idempotency-Replayed: true` and the same token made again), `GET /state` (the cursor: `0` at
+  create, `1` after the visitor's admission with `admitted: [[3000,1]]`, `2` after their hold with
+  `changes: [[3000,2,"held"]]`, nothing again from `2`), `skip` (`200 {speed: 8}`, the visitor kept in
+  the queue by planting every seat as held), `turn/extend` (10 times, `extensionsLeft` 9 to 0),
+  `holds` (`201`, seat 2 until 123,000 ms, 10 extensions, `fellBack: false`), `holds/{id}/extend`
+  (243,000 ms, 9 left), `holds/{id}/release` (`200 {seatId: 3}`, then a new turn), `payments` (the
+  staged `202` after at least 4,000 ms, then the retry's `201`: `chargeCount` 1,
+  `recoveredFromTimeout` true, `settledBy` retry, `retryFoundCharge` true; the replay the same body
+  with `Idempotency-Replayed`), `GET /payments/{id}` (`captured`, `staged` true, the ticket), `away`
+  (`200 {pauseLeftWallMs: 180000}`), `leave` (`200 {endReason: "visitor_left"}`), and the crowd
+  routes with the `loadtest` profile. Codes: `invalid_request` (bad JSON, an array, a wrong type, an
+  unknown field, a body over 2 KB, an unknown seat, a bad `fallback`, a bad hold id in a path and in
+  a payment's body, a payment that is not the buyer's, `since=-1`, a bad key, a visitor of 2
+  characters), `idempotency_key_missing`,
+  `unauthorized` (none, a wrong mac, not a token, another show's buyer's), `show_not_found` (unknown
+  and malformed ids), `not_in_queue`, `not_your_turn`, `seat_taken` (with `nextBest` 3),
+  `already_holding`, `sold_out`, `hold_expired`, `payment_in_progress`, `payment_refunded` (with a
+  `refund.status`), `no_extensions_left`, `request_in_progress`, `show_ended` (with `endReason`),
+  `idempotency_key_reused` (another route with the key, and the same route with another body),
+  `amount_mismatch`, `engine_restarting` (version 2, and none; `Retry-After: 10`), `server_full` and
+  `internal_error` (with an `errorId`). Without the profile the two crowd routes answer `404` as
+  problem details, as do an unknown path and `GET /shows`. The whole show's result over HTTP: `visitor_left`, sold 1, every check
+  0, `outOfOrderAdmissions` 0, `checkComplete` true.
+- The ports (`ManagementPortTests`, `PortTests`, random ports): `/actuator/health`, its readiness
+  group, `/actuator/engine` and `/actuator` answer `404` on the API port, and `/bank/*` as before;
+  `/api/v1/status`, `/api/v1/shows` and `/api/v1/shows/{id}/state` answer `404` on 8081, and on the
+  bank's port with `/api/v1/test/crowds` and `/actuator/engine`; 8081 serves health and the engine
+  report, and answers `404` for every other endpoint, the links page, `/actuator/shutdown`,
+  `/actuator/engine/x`, `/`, `/error`, `/actuator/health/../env` and `/actuator/%65ngine`.
+- `node scripts/play.mjs http://localhost:18080 --report http://localhost:8081 --example
+  shared/state.example.json --secrets .tools/play-secrets.json` against `.\mvnw.cmd -B -o
+  spring-boot:test-run "-Dspring-boot.run.arguments=--server.port=18080"` (not 8080, which another
+  program still holds, "Found in M5"). The dev engine: "Started EngineApplication in 2.327 seconds
+  (process running for 6.816)" at 07:44:02, this Windows machine, JVM. The run, 07:44:16 to 07:44:56:
+  show seed 758286; the visitor's place 172 (170 ahead, estimate 14,167 ms, `gate_rate`; first
+  estimate 14,250 ms); skip `200 {"speed":8}`; the turn at 18,301 ms of show time; the suggested seat
+  32 held with `next_best` (`201` in 22 ms, until 138,322 ms); pay `202` after 4,013 ms
+  (`bank_timeout`, `staged: true`); the same key again `201` after 18 ms: ticket `5K3-B8` (row B seat
+  8, Front left), `chargeCount` 1, `recoveredFromTimeout` true, `settledBy` retry, `retryFoundCharge`
+  true; done at 22,384 ms; ended at 50,581 ms; 35 polls, which saw 863 seat changes and 440
+  admissions in the stream. The result:
+
+  ```
+  {"endReason":"sold_out","seats":432,"sold":432,"durationWallMs":34346,"durationShowMs":47495,
+   "secondTicketsRefused":0,"seatLedgerMismatches":0,"chargedTwice":0,
+   "chargesWithoutTicketOrRefund":0,"ticketsWithoutOneCharge":0,"refunds":0,"triedTakenSeats":63,
+   "races":0,"paymentsRetried":35,"outOfOrderAdmissions":0,
+   "yourWait":{"estimateMs":14250,"actualMs":15122,"skipped":true},
+   "estimateError":{"buyers":2,"medianAbsMs":9,"p90AbsMs":10,
+    "fastForwarded":{"buyers":438,"medianAbsMs":889,"p90AbsMs":966},"noEstimate":0},
+   "checkComplete":true}
+  ```
+
+  Its nine checks printed `ok`, exit code 0. `shared/state.example.json` is the state it polled just
+  after the `202` (phase `paying`, cursor 586, show time 22,353 ms), its arrays then put on one line
+  each by the same script's formatter (the values checked equal before and after).
+- The limits in real time on that dev engine, 07:46:48 to 07:48:55 (a scratch script, not kept; the
+  JUnit tests are the kept checks): visitors A and B `201`; a third visitor `503 server_full`
+  (`running` 2, `max` 2, `retryAfterSeconds` 10, `Retry-After: 10`); A again `201`, and A's first show
+  ended `replaced` 8 ms later; B's `leave` `200`. A's second show: seat 6 held, the state at 22,046 ms
+  of show time with 119,985 ms left on the hold, `away` (`pauseLeftWallMs` 180,000), then 120,000 ms
+  of wall time with no request at all: the show still running, phase `held`, `paused` false after the
+  first poll, show time 142,070, the hold until 262,035, so 119,965 ms left (20 ms less: the time
+  between that state and the `away`, and the pull's millisecond rounding; on the clock moved by hand
+  the two are equal, below); every other seat sold meanwhile (431); a second `away` offered 59,996 ms;
+  then `leave`: `visitor_left`, sold 431, `secondTicketsRefused` 0, `chargedTwice` 0,
+  `outOfOrderAdmissions` 0, `checkComplete` true, its one hold released at the end.
+- Quiet in real time: `play.mjs`'s first attempt (07:44:07) stopped on a bug of its own after one
+  poll (a `const` used before its line, fixed), leaving its show (seed 660545, created at 07:44:08)
+  unpolled; the engine ended it `quiet` at 07:45:08.354, about 60 s after that poll, with 431 seats
+  sold and its bots never stopped (no sell-out, no 3:00). The JUnit check: on the clock moved by hand, still running 59.9 s
+  after the last poll, `quiet` at 60.1 s (`ShowLimitsTests`).
+- The engine report (`/actuator/engine`, read by `play.mjs --report` and a scratch watcher): before any
+  show `runningShows` 0, `idleForMs` 5,755, `showRanSinceStart` false; with the first show
+  `runningShows` 1, `idleForMs` 0; with both 2; then, with neither, every 5 s from 07:45:09: `idleForMs`
+  1,354, 6,383, 11,404, 16,424, 21,452 and 26,473, `showsStarted` 2, `showsEnded` 2, `buyers` 5,299,
+  `seatRequests` 971, `seatRequestP95Ms` 2. In `ShowLimitsTests` on the clock moved by hand:
+  `runningShows` 1 and `idleForMs` 0 with a show (its `visitor` the test's hash, `runningForMs` at
+  least 1,500 after 1,500 ms), 0 after its end, and `idleForMs` exactly 5,000 more after 5,000 ms.
+- The away rule exactly (`ShowLimitsTests`, the clock moved by hand): a hold with 120,000 ms left, then
+  `away`: its end pushed by 180,000 ms in `seats`; then 120,000 ms without a poll (past the 60 s quiet
+  rule and the hold's own 2 minutes): the show running, the seat `HELD`; the first poll: 120,000 ms
+  left (show time 3,000 then 123,000), `paused` false, `seats` agreeing; a second `away` offered
+  60,000 ms. A third show `503` and the replaced first show's result `replaced`, as above.
+- The log (`node scripts/check-log.mjs .tools/m5-dev-engine.log .tools/play-secrets.json --from "The
+  first API request"`): the dev engine's log from its first API request to the end of both shows
+  (07:44:08 to 07:45:08), 5 lines, 4 of them log lines: the first request's address
+  (`0:0:0:0:0:0:0:1`, designed, once per start), the bots' stop and the end of the played show, and
+  the end of the quiet one; none of the 8 values searched for (the visitor hash, the buyer token, its
+  mac, and the keys of the 5 `POST`s, 4 of them distinct: the pay and its retry share one), no other
+  IP address, no line per request. The whole log (128 lines, the start-up included) adds only the embedded PostgreSQL's own
+  listen addresses (`::1`, `127.0.0.1`), logged at 07:44:00 before any request. During a whole show
+  over HTTP in `ApiContractTests` (the clean verify above), the test log had 3 lines: the show's
+  ending and its end, and the end of an earlier test's show; none with the token, its mac, the visitor
+  hash, either key, `/api/v1/shows`, `GET ` or `POST `, and none with an IP address.
+
+### Found in M5, for later sessions
+
+- `.\mvnw.cmd spring-boot:test-run` had stopped working since M4's review, which added a second test
+  class with a `main` (`ParallelismProbe`): "Unable to find a single main class from the following
+  candidates [dev.seatrush.engine.ParallelismProbe, dev.seatrush.engine.DevEngineApplication]" (07:43,
+  the first dev start). `engine/pom.xml` now names the dev app in `spring-boot.run.main-class`, which
+  only the plugin's run, start and test-run goals read (read in the plugin's descriptor), so the jar's
+  main class stays `EngineApplication`. The second start (begun 07:43:52) worked. No test covers the
+  Maven goal itself; this run is its check.
+- Port 8080: `Get-NetTCPConnection` showed `127.0.0.1:8080` held by a `python` process (PID 49328)
+  at the start of the session and again at 08:00:17; the dev engine ran on 18080. M1's and M3's
+  checks on 8080 and M5's play run still wait for the port.
+- A state could show `phase: "turn"` with `admitted: []` (`ApiContractTests`, the run of 07:39:29 to
+  07:40:04): the admission entered the stream after the admission's write, and the state read the
+  stream before the view. Now the admission enters the stream with the turn, under the show's lock,
+  and the state reads the view first (`ARCHITECTURE.md` Section 5, "As built in M5").
+- A show that ended before its doors opened reported `durationShowMs: -3000` (`ShowLimitsTests`, a
+  show replaced at once, in the same run). Both durations are now 0 for such a show.
+- On a clock moved by hand, a crowd buyer who joined after the doors waited out the join's 5 s, since
+  the conductor looks only when show time moves (`CrowdRoutesTests`, the same run); on real time it
+  would have waited up to a look (50 ms). A join now wakes the conductor.
+- `ReviewCapturedBeforeHoldEndTests` (M4's review, kept as written) reads `LiveShow.visitorPaymentAtMs`
+  by reflection; M5 first moved that time onto each HTTP buyer and the test failed (the run of
+  07:30:41 to 07:32:55, `NoSuchFieldException`). The field is kept for the visitor; a crowd's buyers
+  keep their own. The same run failed `ShippedSettingsTests` on the exposure list, now
+  `health,engine` on purpose.
+- The untracked `ReviewReconcilerRetryTests` (the third M3 review's) failed in both of M5's first two
+  full runs (`aReconcilerBankCallThatGetsNoUsableAnswerIsTriedThreeTimesInAll`). The first `clean
+  verify`, 07:49:46 to 07:54:54: 231 tests, 1 failure, gaps [255, 222] ms, "Expecting actual: 222L
+  to be greater than or equal to: 250L"; the second, 07:58:32 to 08:03:16: 232 tests, 1 failure, gaps
+  [235, 217] ms. Neither is a record. Its bound assumes the second retry waits 400 ms with up to
+  100 ms of jitter, as `ARCHITECTURE.md` 6.4 and `ReconcilerBank` said. But Spring scales the jitter
+  by the multiplier and never goes below the base delay: Spring Framework 7.1.0's
+  `ExponentialBackOff(200, 2)` with jitter 100, sampled 100,000 times in each of two scratch
+  programs, gave a first wait of 200 to 299 ms and a second of 200 to 599 ms, evenly over 50 ms bins
+  (12,552 of 100,000 under 250 ms). So the test failed whenever the second wait fell under 250 ms,
+  about one run in eight, and passed in every earlier run by chance; M5 changed nothing it covers.
+  The two sentences are corrected, and, as M4's second review did with `ReviewLayerTwoRefundTests`,
+  the bound is changed in the working tree to 190 ms (the base delay less the clock's grain), with a
+  comment; the file stays untracked, like the other three.
+- At the end of a test run, a show still waiting for an open payment (no reconciler runs in the
+  tests) went on asking the database while the run closed it, and logged "the end-of-show check
+  failed" (07:57). The end's wait for payments now stops when the engine stops (`abandon`), as its
+  other waits did; and the API test that left a payment open settles it first.
+- Not done in M5, left to M8b: sizing the bank connector's threads (Tomcat's defaults, 200), and
+  turning on virtual threads for the API's connector (`ARCHITECTURE.md` Section 9).
+- For M6 (the Worker and the Durable Object): every request to the engine needs `X-Engine-Api: 1`
+  (else `503 engine_restarting`, `Retry-After: 10`); `POST /shows` needs `X-Visitor` matching
+  `[A-Za-z0-9_-]{8,128}` (a hex or base64url hash fits); an idempotency key may be a structured-field
+  string (its quotes are taken off) of `[A-Za-z0-9_.:-]`, at most 64 characters. The engine report's
+  `shows[].visitor` is that hash, `runningForMs` wall time; `stats` is what `/engine/stats` copies.
+  The Worker never routes `/api/v1/test/**`. `play.mjs` sends `Origin` (its base URL's) on `POST`s,
+  and `X-Visitor`/`X-Engine-Api`, which the Worker's allowlist drops.
+- For M10 and M11 (the game): `/state` has `you.suggestedSeatId` (while choosing) and `you.outcome`;
+  the shapes of `you.hold`, `you.payment` and `you.ticket`, `phase: "ended"` before the result, and an
+  ended show's state answering `410` when its check failed, are in `ARCHITECTURE.md` Section 5, "As
+  built in M5". `shared/state.example.json` is a real answer of the paying phase (hold and payment
+  set, ticket and result null).
+- For M13 (the load test): the crowd routes' payloads and rules are in Section 5, "As built in M5":
+  whole rows of 24 seats, no bots, 1 in 10 first payments staged from the seed, `nextPollMs` 5,000
+  while waiting; a crowd show takes a slot and ends quiet 60 s after its last poll or join.
+- A crowd show's 3:00 stop and sell-out work as for the visitor (its buyers stay in the queue at 3:00
+  and are done at the sell-out); none of that ran with many crowd buyers yet (one test, 4 buyers).
 
 ### Verified in M4
 
@@ -1886,6 +2096,10 @@ Done when:
   steps (from M3's review).
 
 ### M5. HTTP API v1, the management port and a full show over HTTP
+
+Built and checked 2026-12-04 (Status, "Verified in M5", "Found in M5"). One check could not run as
+written: `node scripts/play.mjs http://localhost:8080` ran against the dev engine on 18080, because
+another program still holds `127.0.0.1:8080`; rerun it on 8080 when the port is free.
 
 Do: the endpoints, payloads and error codes of `ARCHITECTURE.md` Section 5 (problem details,
 idempotency on every `POST` under `/shows`, HMAC buyer tokens with nothing stored, `/state` with

@@ -108,11 +108,12 @@ public class ShowCheck {
 	 * @param durationWallMs doors open to the end of the sale, wall time
 	 * @param durationShowMs the same, show time
 	 * @param checkComplete whether the show's payments were all settled when the check ran
+	 * @param visitorId the visitor, for {@code yourWait}; null in a crowd show (M5), which has none
 	 * @param admittedBeforeStop the admissions made before the bots stopped (or the show ended): every
 	 * buyer never admitted waited through these
 	 */
 	public record Facts(UUID showId, ShowSeats seats, ShowSettings settings, String endReason, long durationWallMs,
-			long durationShowMs, UUID visitorId, boolean checkComplete, int admittedBeforeStop) {
+			long durationShowMs, @Nullable UUID visitorId, boolean checkComplete, int admittedBeforeStop) {
 	}
 
 	/**
@@ -244,8 +245,11 @@ public class ShowCheck {
 		return Objects.requireNonNull(this.jdbc.sql(NO_ESTIMATE).param("showId", showId).query(Long.class).single());
 	}
 
-	/** The visitor's estimate and real wait, or null if they were never admitted. */
-	private @Nullable Map<String, Object> visitorWait(UUID showId, UUID visitorId) {
+	/** The visitor's estimate and real wait, or null if they were never admitted (or there is no visitor). */
+	private @Nullable Map<String, Object> visitorWait(UUID showId, @Nullable UUID visitorId) {
+		if (visitorId == null) {
+			return null;
+		}
 		return this.jdbc.sql(VISITOR_WAIT)
 			.param("showId", showId)
 			.param("visitorId", visitorId)
