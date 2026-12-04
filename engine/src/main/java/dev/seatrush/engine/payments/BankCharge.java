@@ -24,4 +24,15 @@ public record BankCharge(UUID chargeId, UUID key, String status, @Nullable UUID 
 		return "charged".equals(this.status);
 	}
 
+	/**
+	 * This row as a request that found it already there sees it: {@code replayed: true}. The bank's
+	 * lookup of a key ({@code GET /bank/charges/{key}}) answers {@code replayed: false}, since it made
+	 * nothing; for the engine, a charge found that way was made by an earlier try (M5's review).
+	 */
+	public BankCharge asFound() {
+		return this.replayed ? this
+				: new BankCharge(this.chargeId, this.key, this.status, this.showId, this.payerRef, this.amountCoins, true,
+						this.voided);
+	}
+
 }

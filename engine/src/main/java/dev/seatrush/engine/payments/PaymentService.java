@@ -185,7 +185,34 @@ public class PaymentService {
 	public PaymentAnswer pay(ShowSeats show, UUID buyerId, String idempotencyKey, PaymentRequest request,
 			boolean staged) {
 		requireNoTransaction("pay");
-		String methodPath = "POST /api/v1/shows/" + show.showId() + "/payments";
+		return claimed(show.showId(), buyerId, idempotencyKey, request,
+				(owned) -> attempt(show, buyerId, request, staged, owned));
+	}
+
+	/**
+	 * A pay request once the show is over: ending, or ended (added after M5's review). The key decides
+	 * first, as for a running show (D12): its stored answer is replayed, a key still claimed is
+	 * {@code 409 request_in_progress}, another request with it {@code 422}. A key that made a payment and
+	 * was left retryable (a {@code 202}) resumes the work, so "Try again" after the callback or the
+	 * reconciler captured the payment returns the ticket (Section 4, "Payment with the staged timeout").
+	 * But the show takes no new payment and makes no new charge: a key that made none, or whose payment
+	 * was cancelled, answers {@code 410 show_ended}; an open payment settles the charge an earlier try
+	 * made, or voids the key, as a retry does for a hold that is gone. Each answer is stored with the
+	 * key, as a final answer on a running show is.
+	 * @param hall the show's hall, for the ticket
+	 * @param endReason why the show ended, for {@code show_ended}
+	 */
+	public PaymentAnswer payAfterEnd(UUID showId, Hall hall, UUID buyerId, String idempotencyKey,
+			PaymentRequest request, @Nullable String endReason) {
+		requireNoTransaction("payAfterEnd");
+		return claimed(showId, buyerId, idempotencyKey, request,
+				(owned) -> resumeAfterEnd(showId, hall, buyerId, owned, endReason));
+	}
+
+	/** Claims the pay request's key (D12, Section 5), and runs {@code work} if this request now holds it. */
+	private PaymentAnswer claimed(UUID showId, UUID buyerId, String idempotencyKey, PaymentRequest request,
+			Function<Claim.Owned, PaymentAnswer> work) {
+		String methodPath = "POST /api/v1/shows/" + showId + "/payments";
 		Claim claim = this.idempotency.claim(buyerId.toString(), idempotencyKey, methodPath,
 				IdempotencyStore.hash(methodPath, canonicalBody(request)));
 		return switch (claim) {
@@ -194,7 +221,7 @@ public class PaymentService {
 			// Not stored: the key belongs to the other request.
 			case Claim.Reused _ -> answer(problem(422, "idempotency_key_reused", "Idempotency key reused",
 					"This key was already used for a different request."));
-			case Claim.Owned owned -> attempt(show, buyerId, request, staged, owned);
+			case Claim.Owned owned -> work.apply(owned);
 		};
 	}
 
@@ -389,36 +416,93 @@ public class PaymentService {
 					}
 				}
 			}
-			return drive(show, buyerId, payment, created, claim);
+			return drive(new Stage.Live(show), buyerId, payment, created, claim);
 		}
 		catch (RuntimeException ex) {
-			UUID errorId = UUID.randomUUID();
-			logger.error("A pay request failed: error {}", errorId, ex);
-			try {
-				this.idempotency.retryable(claim);
-			}
-			catch (RuntimeException failed) {
-				// The claim then runs out on its own.
-				ex.addSuppressed(failed);
-			}
-			Reply reply = problem(500, "internal_error", "Internal error", "Something went wrong. Try again.");
-			reply.body().put("errorId", errorId.toString());
-			return answer(reply);
+			return failed(claim, ex);
 		}
 	}
 
 	/**
+	 * {@link #payAfterEnd}'s work once the request holds the key: the payment the key made, if any, taken
+	 * to its answer without a new payment or a new charge.
+	 */
+	private PaymentAnswer resumeAfterEnd(UUID showId, Hall hall, UUID buyerId, Claim.Owned claim,
+			@Nullable String endReason) {
+		try {
+			UUID earlier = claim.resourceId();
+			if (earlier == null) {
+				// A key that made no payment: the show takes none now.
+				return done(claim, showEnded(endReason));
+			}
+			Payment payment = findRequired(earlier);
+			// A retry, as on a running show (paymentsRetried), while this engine still has the show open.
+			this.openShows.find(showId).ifPresent((show) -> show.countPaymentRetried(payment.id()));
+			return drive(new Stage.Over(hall, endReason), buyerId, payment, false, claim);
+		}
+		catch (RuntimeException ex) {
+			return failed(claim, ex);
+		}
+	}
+
+	/** A pay request that failed: {@code 500 internal_error}, its id logged, the key left free for a retry. */
+	private PaymentAnswer failed(Claim.Owned claim, RuntimeException ex) {
+		UUID errorId = UUID.randomUUID();
+		logger.error("A pay request failed: error {}", errorId, ex);
+		try {
+			this.idempotency.retryable(claim);
+		}
+		catch (RuntimeException failed) {
+			// The claim then runs out on its own.
+			ex.addSuppressed(failed);
+		}
+		Reply reply = problem(500, "internal_error", "Internal error", "Something went wrong. Try again.");
+		reply.body().put("errorId", errorId.toString());
+		return answer(reply);
+	}
+
+	/**
+	 * The show as a pay request finds it: running ({@link Live}), or over ({@link Over}: ending or ended;
+	 * added after M5's review), when the request makes no new payment and no new charge.
+	 */
+	private sealed interface Stage {
+
+		/** The show's hall, for the ticket. */
+		Hall hall();
+
+		record Live(ShowSeats show) implements Stage {
+
+			@Override
+			public Hall hall() {
+				return this.show.hall();
+			}
+
+		}
+
+		record Over(Hall hall, @Nullable String endReason) implements Stage {
+		}
+
+	}
+
+	/**
 	 * Takes the payment to an answer: a new payment for a cancelled one's hold, the bank call for an
-	 * open one, or the outcome of a settled one.
+	 * open one, or the outcome of a settled one. Once the show is over ({@link Stage.Over}), a cancelled
+	 * payment answers {@code 410 show_ended} instead of getting a new payment, and an open one's bank
+	 * call only looks for the charge an earlier try made, or voids the key, whether its hold is there or
+	 * not.
 	 * @param created whether this request recorded the payment, so its bank call is the first
 	 */
-	private PaymentAnswer drive(ShowSeats show, UUID buyerId, Payment start, boolean created, Claim.Owned claim) {
+	private PaymentAnswer drive(Stage stage, UUID buyerId, Payment start, boolean created, Claim.Owned claim) {
 		Payment payment = start;
 		boolean firstCall = created;
 		// A void answer is followed by a new payment; each void needs another payment to race it.
 		for (int round = 0; round < 4; round++) {
 			switch (payment.status()) {
 				case CANCELLED -> {
+					if (stage instanceof Stage.Over over) {
+						return done(claim, showEnded(over.endReason()));
+					}
+					ShowSeats show = ((Stage.Live) stage).show();
 					// Its key is voided, so it never moved money. A new payment for the hold, if it is
 					// still the buyer's: a new id, so a new bank key.
 					Opened opened = open(show, buyerId, payment.holdId(), payment.amountCoins(), false, claim);
@@ -437,7 +521,7 @@ public class PaymentService {
 					continue;
 				}
 				case CAPTURED, REFUND_DUE, REFUNDED -> {
-					return answerSettled(show, claim, outcome(payment));
+					return answerSettled(stage.hall(), claim, outcome(payment));
 				}
 				case PENDING, UNKNOWN -> {
 					// The bank call, below.
@@ -448,8 +532,8 @@ public class PaymentService {
 			try {
 				// The first call charges. A later one (a retry, or another key's request) charges only if
 				// the hold is still there to sell; a request just made the payment for a hold with time
-				// left, so the first call needs no look.
-				charge = (firstCall || heldUntil(payment) != null)
+				// left, so the first call needs no look. Once the show is over, no call charges.
+				charge = (stage instanceof Stage.Live && (firstCall || heldUntil(payment) != null))
 						? this.bank.charge(payment.id(), payment.showId(), payment.buyerId(), payment.amountCoins(),
 								stagedCall)
 						: earlierChargeOrVoid(payment);
@@ -469,24 +553,28 @@ public class PaymentService {
 				firstCall = false;
 				continue;
 			}
-			return answerSettled(show, claim, settle(payment.id(), charge, firstCall ? SettledBy.ANSWER : SettledBy.RETRY));
+			return answerSettled(stage.hall(), claim,
+					settle(payment.id(), charge, firstCall ? SettledBy.ANSWER : SettledBy.RETRY));
 		}
 		throw new IllegalStateException("The payments for hold " + start.holdId() + " were voided again and again");
 	}
 
 	/**
 	 * The bank call for an open payment whose hold is gone: its seat was swept, or taken by another
-	 * buyer, once the hold ran out (from M3's second review). A seat that can no longer be sold gets
-	 * no new charge; an earlier try may have charged the key all the same, so the bank is asked. A
-	 * charge found is returned, to be settled, and refunded at once since the hold is gone. No charge:
-	 * the key is voided, a tombstone that refuses any late charge with it, and the void is returned,
-	 * so the payment is cancelled and the answer is {@code hold_expired} with no refund, as for a first
-	 * request after the hold ran out. A late charge that reaches the bank before the void is the
-	 * void's answer, and is settled.
+	 * buyer, once the hold ran out (from M3's second review); and, since M5's review, for any open
+	 * payment once the show is over. A seat that can no longer be sold, or a show that sells no more,
+	 * gets no new charge; an earlier try may have charged the key all the same, so the bank is asked. A
+	 * charge found is returned, to be settled: refunded at once if the hold is gone, sold if an over
+	 * show still keeps the hold for this payment. It is returned as found ({@code replayed}), since an
+	 * earlier try made it, so a retry that settles it says {@code retryFoundCharge: true}. No charge:
+	 * the key is voided, a tombstone that refuses any late charge with it, and the void is returned, so
+	 * the payment is cancelled and the answer is {@code hold_expired} with no refund, as for a first
+	 * request after the hold ran out (or {@code show_ended} once the show is over). A late charge that
+	 * reaches the bank before the void is the void's answer, and is settled.
 	 */
 	private BankCharge earlierChargeOrVoid(Payment payment) {
 		Optional<BankCharge> found = this.bank.findCharge(payment.id());
-		return found.isPresent() ? found.get() : this.bank.voidCharge(payment.id());
+		return found.isPresent() ? found.get().asFound() : this.bank.voidCharge(payment.id());
 	}
 
 	/**
@@ -527,9 +615,9 @@ public class PaymentService {
 	}
 
 	/** The final answer for a settled payment, stored with the key. */
-	private PaymentAnswer answerSettled(ShowSeats show, Claim.Owned claim, Settlement settlement) {
+	private PaymentAnswer answerSettled(Hall hall, Claim.Owned claim, Settlement settlement) {
 		return switch (settlement) {
-			case Settlement.Captured captured -> done(claim, captured(show.hall(), captured, chargeCount(captured.payment())));
+			case Settlement.Captured captured -> done(claim, captured(hall, captured, chargeCount(captured.payment())));
 			case Settlement.RefundDue due -> {
 				// The request that finds out refunds at once (D20).
 				Settlement after = refundNow(due.payment(), this.bank::refund);
@@ -792,6 +880,16 @@ public class PaymentService {
 		if (refund != null) {
 			reply.body().put("refund", Map.of("status", refund));
 		}
+		return reply;
+	}
+
+	/**
+	 * {@code 410 show_ended} with its {@code endReason}, as the API answers every action of a show that is
+	 * over (Section 5): here, a pay request whose key has no payment to finish (M5's review).
+	 */
+	private static Reply showEnded(@Nullable String endReason) {
+		Reply reply = problem(410, "show_ended", "Show ended", "This show has ended.");
+		reply.body().put("endReason", endReason);
 		return reply;
 	}
 

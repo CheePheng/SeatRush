@@ -290,8 +290,9 @@ public final class LiveShow implements Bot.Stage {
 	private int recordedSpeed = ShowClock.NORMAL_SPEED;
 
 	/**
-	 * Serializes the pushes and pulls of the visitor's hold for a pause (M5), each a statement run
-	 * outside the show's lock; nothing takes the show's lock and then waits for this one.
+	 * Serializes the pushes and pulls of the visitor's hold for a pause (M5), and the visitor's hold
+	 * extensions (after M5's review), each a statement run outside the show's lock; nothing takes the
+	 * show's lock and then waits for this one.
 	 */
 	private final ReentrantLock pauseShifts = new ReentrantLock();
 
@@ -783,8 +784,32 @@ public final class LiveShow implements Bot.Stage {
 		return extendHoldAs(visitorId(), holdId);
 	}
 
+	/**
+	 * Adds one hold length to the buyer's hold (D19). The visitor's extension runs under
+	 * {@link #pauseShifts}, as the pause's push and pull of the same hold do, so that each statement's
+	 * end is in memory before the next statement runs: memory keeps the end the database has. Changed
+	 * after M5's review: an away whose push ran between the extension's statement and its write to
+	 * memory lost the push in memory, and the conductor sent the visitor back to choosing at the
+	 * extension's end while the database held the seat for them until the pushed end
+	 * ({@code ExtendWhileAwayTests}). A crowd's buyers have no page, so nothing pushes their holds.
+	 */
 	public ExtendOutcome extendHoldAs(UUID buyerId, UUID holdId) {
 		Buyer buyer = httpBuyer(buyerId);
+		boolean visitor = buyer == this.visitor;
+		if (visitor) {
+			this.pauseShifts.lock();
+		}
+		try {
+			return extendBuyersHold(buyer, holdId);
+		}
+		finally {
+			if (visitor) {
+				this.pauseShifts.unlock();
+			}
+		}
+	}
+
+	private ExtendOutcome extendBuyersHold(Buyer buyer, UUID holdId) {
 		begin(buyer, false);
 		ExtendOutcome outcome = null;
 		try {

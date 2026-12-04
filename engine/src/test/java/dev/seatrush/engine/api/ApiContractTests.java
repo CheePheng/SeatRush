@@ -1,5 +1,6 @@
 package dev.seatrush.engine.api;
 
+import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
@@ -217,9 +218,9 @@ class ApiContractTests {
 
 	/**
 	 * Requests the engine refuses before any show logic: {@code show_not_found}, {@code unauthorized},
-	 * {@code idempotency_key_missing}, {@code invalid_request}, {@code engine_restarting},
-	 * {@code internal_error}, and {@code 404} for paths the API does not have, the load test's crowd
-	 * routes included (no {@code loadtest} profile here).
+	 * {@code idempotency_key_missing}, {@code invalid_request} (the 2 KB limit with a hold that is taken
+	 * at the limit), {@code engine_restarting}, {@code internal_error}, and {@code 404} for paths the API
+	 * does not have, the load test's crowd routes included (no {@code loadtest} profile here).
 	 */
 	@Test
 	void requestsThatAreRefusedBeforeTheShowActs() throws Exception {
@@ -247,8 +248,26 @@ class ApiContractTests {
 		assertCode(this.api.post(show, "holds", "{\"seatId\":\"two\"}"), 400, "invalid_request");
 		assertCode(this.api.post(show, "holds", "[2]"), 400, "invalid_request");
 		assertCode(this.api.post(show, "holds", "{\"seatId\":2,\"colour\":\"red\"}"), 400, "invalid_request");
-		assertCode(this.api.post(show, "holds", "{\"seatId\":2,\"pad\":\"" + "x".repeat(2_100) + "\"}"), 400,
-				"invalid_request");
+		// A body over 2 KB: a valid hold padded with whitespace to 2,049 bytes, refused for its size alone,
+		// whether it gives its length or comes chunked (read up to one byte past the limit). At 2,048 bytes
+		// the same hold is taken. (Changed after M5's review: the oversized body had an unknown field,
+		// refused anyway, so the test passed with the size checks removed.)
+		String hold = "{\"seatId\":2}";
+		String padded = hold + " ".repeat(2_049 - hold.length());
+		ApiClient.Answer sized = this.api.post(show, "holds", padded);
+		ApiClient.Answer chunked = this.api.send(this.api.request("/api/v1/shows/" + show.showId() + "/holds")
+			.header("Content-Type", "application/json")
+			.header("Authorization", "Bearer " + show.token())
+			.header("Idempotency-Key", UUID.randomUUID().toString())
+			.POST(HttpRequest.BodyPublishers
+				.ofInputStream(() -> new ByteArrayInputStream(padded.getBytes(StandardCharsets.UTF_8)))));
+		for (ApiClient.Answer oversized : List.of(sized, chunked)) {
+			assertCode(oversized, 400, "invalid_request");
+			assertThat(oversized.json().path("detail").asString()).isEqualTo("The body is over 2 KB.");
+		}
+		ApiClient.Answer atTheLimit = this.api.post(show, "holds", padded.substring(0, 2_048));
+		assertThat(atTheLimit.status()).as(atTheLimit.body()).isEqualTo(201);
+		assertThat(atTheLimit.json().path("seatId").asInt()).isEqualTo(2);
 		assertCode(this.api.post(show, "holds", "{\"seatId\":99}"), 400, "invalid_request");
 		assertCode(this.api.post(show, "holds", "{\"seatId\":2,\"fallback\":\"any\"}"), 400, "invalid_request");
 		assertCode(this.api.post(show, "holds/not-a-hold/extend", null), 400, "invalid_request");

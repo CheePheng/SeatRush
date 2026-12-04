@@ -11,6 +11,7 @@ import dev.seatrush.engine.payments.IdempotencyStore;
 import dev.seatrush.engine.payments.IdempotencyStore.Claim;
 import dev.seatrush.engine.payments.Payment;
 import dev.seatrush.engine.payments.PaymentAnswer;
+import dev.seatrush.engine.payments.PaymentRequest;
 import dev.seatrush.engine.payments.PaymentService;
 import dev.seatrush.engine.payments.Settlement;
 import dev.seatrush.engine.seats.ExtendOutcome;
@@ -46,8 +47,10 @@ import org.springframework.web.bind.annotation.RestController;
  * <p>Show routes need the buyer token ({@link BuyerTokens}): an unknown show is
  * {@code 404 show_not_found} (after a restart too, whose new key no token passes); then a token that
  * is missing, wrong or another show's is {@code 401 unauthorized}. Every {@code POST} under
- * {@code /shows} needs an {@code Idempotency-Key}; an ended show's actions answer
- * {@code 410 show_ended} with its {@code endReason}, and its state carries the result.
+ * {@code /shows} needs an {@code Idempotency-Key}, which decides before the show's step: on an ended
+ * show, a key's stored answer is replayed and a pay request's key resumes its payment, and any other
+ * action answers {@code 410 show_ended} with its {@code endReason}; the ended show's state carries the
+ * result.
  */
 @RestController
 @RequestMapping("/api/v1")
@@ -268,18 +271,38 @@ class ShowsController {
 	/**
 	 * {@code POST /shows/{showId}/payments} {@code { holdId, amountCoins }}: {@code 201} captured with the
 	 * ticket, or {@code 202} unknown (6.4). The pay request claims its key itself and resumes its work on
-	 * a retry, so this route does not claim it again.
+	 * a retry, so this route does not claim it again. Once the show is over (ending, or ended), the key
+	 * still decides first ({@link PaymentService#payAfterEnd}, from M5's review): a stored answer is
+	 * replayed, and "Try again" with the key of a {@code 202} returns the ticket the callback or the
+	 * reconciler settled; a key that made no payment answers {@code 410 show_ended}.
 	 */
 	@PostMapping("/shows/{showId}/payments")
 	ResponseEntity<String> pay(@PathVariable String showId, HttpServletRequest request) {
 		Caller caller = caller(showId, request);
 		String key = ApiRequests.idempotencyKey(request);
 		ObjectNode body = ApiRequests.object(this.json, ApiRequests.body(request), Set.of("holdId", "amountCoins"));
-		UUID holdId = ApiRequests.uuid(body, "holdId");
-		int amountCoins = ApiRequests.integer(body, "amountCoins");
-		LiveShow show = liveOrEnded(caller);
-		PaymentAnswer answer = refused(show, () -> show.payAs(caller.buyerId(), key, holdId, amountCoins));
+		PaymentRequest payment = new PaymentRequest(ApiRequests.uuid(body, "holdId"),
+				ApiRequests.integer(body, "amountCoins"));
+		PaymentAnswer answer = pay(caller, key, payment);
 		return new ApiAnswer(answer.status(), answer.body(), answer.replayed(), null).response();
+	}
+
+	private PaymentAnswer pay(Caller caller, String key, PaymentRequest payment) {
+		LiveShow live = caller.live();
+		if (live != null) {
+			try {
+				return live.payAs(caller.buyerId(), key, payment.holdId(), payment.amountCoins());
+			}
+			catch (ShowActionRefused refused) {
+				if (!"show_ended".equals(refused.code())) {
+					throw problem(live, refused);
+				}
+				// The show is over: as for an ended show, below.
+			}
+		}
+		Hall hall = (live != null) ? live.seats().hall() : caller.ended().hall();
+		String endReason = (live != null) ? live.endReason() : caller.ended().endReason();
+		return this.payments.payAfterEnd(caller.showId(), hall, caller.buyerId(), key, payment, endReason);
 	}
 
 	/** {@code GET /shows/{showId}/payments/{paymentId}}: the payment's status, and its ticket once captured. */
@@ -373,20 +396,22 @@ class ShowsController {
 
 	/**
 	 * A show action under its idempotency key ({@link ActionKeys}): the caller and the show, the key,
-	 * the body with only the {@code fields} the route takes, and then the work.
+	 * the body with only the {@code fields} the route takes, and then the work. The key comes before the
+	 * show's step (D12): once the show has ended, a key with a stored answer still replays it, and a new
+	 * key is answered {@code 410 show_ended}, which it keeps, as on a show that is ending. (Changed after
+	 * M5's review: an ended show answered {@code 410} before the key was looked at.)
 	 */
 	private ResponseEntity<String> action(String showIdText, HttpServletRequest request, String route,
 			Set<String> fields, Function<Call, ApiAnswer> work) {
 		Caller caller = caller(showIdText, request);
 		String key = ApiRequests.idempotencyKey(request);
 		ObjectNode body = ApiRequests.object(this.json, ApiRequests.body(request), fields);
-		LiveShow show = liveOrEnded(caller);
 		Map<String, Object> canonical = new LinkedHashMap<>();
 		body.propertyNames().forEach((name) -> canonical.put(name, this.json.convertValue(body.get(name), Object.class)));
 		String methodPath = "POST /api/v1/shows/" + caller.showId() + "/" + route;
 		return this.keys
 			.run(caller.buyerId().toString(), key, methodPath, ApiRequests.canonical(this.json, canonical),
-					() -> work.apply(new Call(show, caller.buyerId(), body)))
+					() -> work.apply(new Call(liveOrEnded(caller), caller.buyerId(), body)))
 			.response();
 	}
 
@@ -400,15 +425,20 @@ class ShowsController {
 			return action.get();
 		}
 		catch (ShowActionRefused refused) {
-			throw switch (refused.code()) {
-				case "not_in_queue" -> ApiProblem.notInQueue(refused.getMessage());
-				case "not_your_turn" -> ApiProblem.notYourTurn(refused.getMessage());
-				case "no_extensions_left" -> ApiProblem.noExtensionsLeft();
-				case "sold_out" -> ApiProblem.soldOut();
-				case "show_ended" -> ApiProblem.showEnded(show.endReason());
-				default -> new IllegalStateException("A refusal without an API code: " + refused.code(), refused);
-			};
+			throw problem(show, refused);
 		}
+	}
+
+	/** A show's refusal as Section 5's code. */
+	private static RuntimeException problem(LiveShow show, ShowActionRefused refused) {
+		return switch (refused.code()) {
+			case "not_in_queue" -> ApiProblem.notInQueue(refused.getMessage());
+			case "not_your_turn" -> ApiProblem.notYourTurn(refused.getMessage());
+			case "no_extensions_left" -> ApiProblem.noExtensionsLeft();
+			case "sold_out" -> ApiProblem.soldOut();
+			case "show_ended" -> ApiProblem.showEnded(show.endReason());
+			default -> new IllegalStateException("A refusal without an API code: " + refused.code(), refused);
+		};
 	}
 
 	private static long cursor(@Nullable String since) {

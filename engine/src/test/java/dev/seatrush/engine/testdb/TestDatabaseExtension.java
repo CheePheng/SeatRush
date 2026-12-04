@@ -46,4 +46,13 @@ public final class TestDatabaseExtension implements BeforeAllCallback, TestInsta
 			.computeIfAbsent(RunDatabase.class, (key) -> RunDatabase.obtain(), RunDatabase.class);
 	}
 
+	/**
+	 * The run's database, for a test that runs the engine outside Spring's test contexts and passes it
+	 * the URL ({@code PackagedJarIT}, added after M5's review). The test class still needs
+	 * {@link WithTestDatabase}, so that the database stops when the run ends.
+	 */
+	public static TestDatabase database() {
+		return RunDatabase.obtain().database();
+	}
+
 }

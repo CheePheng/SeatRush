@@ -2,6 +2,7 @@ package dev.seatrush.engine.api;
 
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import dev.seatrush.engine.show.LiveShow;
 import dev.seatrush.engine.show.ManualWallClock;
@@ -104,6 +105,10 @@ class ShowLimitsTests {
 		LiveShow running = this.shows.find(UUID.fromString(show.showId())).orElseThrow();
 		assertThat(running.saleOn()).isTrue();
 		this.wall.advanceMs(200);
+		// The end is awaited without polling: a poll tells the show the page is alive, and one handled
+		// before the show's next look at the clock would start the 60 s again on a clock that does not
+		// move again (changed after M5's review). Once the show has ended, a poll reads its result.
+		running.result().get(60, TimeUnit.SECONDS);
 		JsonNode quiet = awaitEnded(show);
 		System.out.println("limits: a show left without polls: " + quiet.path("result"));
 		assertThat(quiet.path("result").path("endReason").asString()).isEqualTo("quiet");

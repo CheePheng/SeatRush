@@ -4,6 +4,8 @@ Guidance for Claude Code sessions working on Seat Rush.
 
 ## Start here
 
+0. If `.tools/HANDOVER.md` exists (local, gitignored), read it first: an interrupted build left it,
+   and it says where to pick up.
 1. Read `TASKS.md`: status, decisions, what is verified and what is next.
 2. Read `ARCHITECTURE.md` once it exists: the design and the reasons behind it.
 3. Keep both up to date as you work. Future sessions depend on them.

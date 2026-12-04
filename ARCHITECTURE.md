@@ -365,7 +365,7 @@ Every error is RFC 9457 problem details, `Content-Type: application/problem+json
 | `sold_out` | 409 | No free seats |
 | `hold_expired` | 409 | Pay or extend after the hold ran out; carries `refund.status` (`refunded` or `will_refund`) if a charge was made |
 | `payment_in_progress` | 409 | Release while a payment is `PENDING` or `UNKNOWN` |
-| `payment_refunded` | 409 | Pay: the database refused the ticket (layer 2: the seat or the buyer already has one from another payment), so the charge is refunded; carries `refund.status`. Added in M3; it should never be seen, as `secondTicketsRefused` should stay 0 |
+| `payment_refunded` | 409 | Pay: the database refused the ticket (layer 2: the seat or the buyer already has one from another payment), so the charge is refunded; carries `refund.status`. Added in M3; it should never be seen. A refusal for the seat counts in `secondTicketsRefused`, which should stay 0; one for the buyer does not, but since M4's second review a buyer who has a ticket gets no hold (`already_holding`), so the API cannot reach it (M3's third review found the row said only the first) |
 | `no_extensions_left` | 409 | The 11th extension |
 | `request_in_progress` | 409 | The same key is still being processed; retry after 1 s |
 | `show_ended` | 410 | The show has ended; carries `endReason` |
@@ -435,9 +435,13 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   another version, or none, answers `503 engine_restarting` with `Retry-After: 10`. Then, on a show
   route, the show (`404 show_not_found` for an unknown or malformed id, and after a restart, whose
   new key no old token passes), the token (`401 unauthorized` if it is missing, wrong, or another
-  show's buyer's), the idempotency key and the body (`400`), and last the show's step. `X-Visitor`
-  (8 to 128 characters of `[A-Za-z0-9_-]`) is required on `POST /shows` only; it is the
-  idempotency scope there and the visitor of the one-show rule.
+  show's buyer's), the idempotency key and the body (`400`), and last the show's step. The key
+  decides before the show's step even once the show is over, ending or ended (D12): a key that has
+  an answer replays it, and a pay key that a `202` left retryable resumes its payment; only a new
+  key meets the over show (below). (Changed after M5's review, which found every `POST` to an ended
+  show answering `410`, a stored answer and "Try again" included.) `X-Visitor` (8 to 128 characters
+  of `[A-Za-z0-9_-]`) is required on `POST /shows` only; it is the idempotency scope there and the
+  visitor of the one-show rule.
 - Bodies: at most 2,048 bytes (by `Content-Length`, then by reading at most one byte more); a JSON
   object with no field the route does not take; an empty body is `{}`. Ids in paths and bodies must
   be canonical UUIDs.
@@ -466,10 +470,19 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   arrays put on one line each; `ApiContractTests` checks that a real answer has its shape.
 - An ended show. The engine keeps a compact record of it (`EndedShow`: each HTTP buyer's last view,
   their staged payments, the counters and the result) until the container sleeps, a few hundred
-  bytes for the visitor instead of the running show's 3,000 bots. Its actions answer
-  `410 show_ended` with `endReason`; its state has `phase: "ended"` and the result, and no more seat
-  changes (the cursor stays the client's). If its check failed, its state answers `410` as well, so
-  the page stops polling.
+  bytes for the visitor instead of the running show's 3,000 bots. An action with a new key answers
+  `410 show_ended` with `endReason`, which the key keeps like any final answer; a key that already
+  has an answer replays it with `Idempotency-Replayed: true`, and the same key with another request
+  is `422 idempotency_key_reused`. A pay request whose key a `202` left retryable resumes its
+  payment, but a show that is over (ending, or ended) takes no new payment and makes no new charge
+  (`PaymentService.payAfterEnd`, 6.4): the charge an earlier call made is settled, sold while the
+  show's end still keeps the hold for the open payment (`201`, `settledBy: "retry"`,
+  `retryFoundCharge: true`) and refunded if the hold is gone; a payment the bank never charged has
+  its key voided, is cancelled and answers `410 show_ended`. That is what the reconciler would have
+  done with the payment. A pay request to a show that is ending, which the show itself refuses with
+  `show_ended`, takes the same way. Its state has `phase: "ended"` and
+  the result, and no more seat changes (the cursor stays the client's). If its check failed, its
+  state answers `410` as well, so the page stops polling.
 - Load-test routes (profile `loadtest` only, `CrowdController`): `POST /api/v1/test/crowds`
   `{ seats? }` answers `201 { showId, seed, settingsVersion, seats }` (whole rows of the usual
   length, 432 if not given; no bots; it takes a show slot, else `503 server_full`);
@@ -619,7 +632,12 @@ with the shipped limits, and a live run on the dev engine repeated them in real 
   on its way) is pushed by the pause left then, which the same pull leaves with its whole length; a
   turn that starts while away starts paused. Away for longer than the pause left, the time beyond it
   counts against both timers. The pushes and pulls are single statements outside the show's lock,
-  serialized by a lock of their own.
+  serialized by a lock of their own, and the visitor's hold extension runs under that lock too, so
+  that each of these statements writes its end to memory before the next one runs and memory keeps
+  the end the database has. (Added after M5's review: an away whose push ran between an extension's
+  statement and its write to memory lost the push in memory, and at the extension's end, within the
+  pause, the conductor sent the visitor back to choosing while the database held the seat for them;
+  `ExtendWhileAwayTests`.)
 - HTTP buyers. The conductor follows every HTTP buyer's hold as it followed the visitor's (6.1 above):
   the visitor, or a crowd's buyers (Section 12). A crowd's buyer joins through `joinCrowd`: their row
   is written first, then they wait in the waiting room, or, once the doors are open, the conductor
@@ -1168,6 +1186,18 @@ departs from the above:
 - Wall-clock times (`created_at_wall_ms`, `next_check_at`, `settled_at_wall_ms`, claims, the bank's
   due times) come from an injected `java.time.Clock` bean; a ticket's `boughtAtServerMs` is the
   payment's `settled_at_wall_ms`, so every path names the same time.
+- A pay request once its show is over, ending or ended (added after M5's review,
+  `PaymentService.payAfterEnd`; `PayAfterEndTests`, `ShowEndKeysTests`). The key decides first, as
+  on a running show (D12): a stored answer is replayed, and a key that made no payment answers
+  `410 show_ended`, which the key keeps. A key that a `202` left retryable takes its payment to an
+  answer without a new payment or a new charge, as the reconciler would: the payment's bank key is
+  looked up, and a charge found is settled as found (`retryFoundCharge: true`; sold while the show's
+  end keeps the hold for the open payment, refunded if the hold is gone); no charge voids the key
+  and cancels the payment, `410 show_ended`. A show that is ending refuses the request itself
+  (`show_ended`), and the request then takes the same way. Before the fix, every pay request to an
+  ended show answered `410` before its key was looked at, so a lost `201` could not be replayed,
+  and "Try again" after the callback got `410` instead of its ticket (Section 4, "Payment with the
+  staged timeout").
 
 ### 6.5 No seat sold twice
 
@@ -1918,6 +1948,18 @@ moved by hand.
 - Found by M3's review: no test ran real payments for many buyers in one show, though the table
   above lists them (the seat tests sold through stand-in payment rows, and the fault-injection run
   gives each payment a show of its own). Built in M4, below.
+- From M3's third review, committed in M5's review (`TASKS.md`, "Third review of M3"), each shown to
+  fail on a copy of the code with what it guards taken out: `ReviewSettleLockTests` (a second
+  settle of a payment waits for the first's lock on the payment, not at the seat),
+  `ReviewLayerTwoRefundTests` (a ticket refused by layer 2 for the buyer is refunded, `409
+  payment_refunded`, on the answer path and on the callback path with a retry after it),
+  `ReviewReconcilerRetryTests` (a reconciler bank call that gets no usable answer is tried three
+  times in all, the second try answering after one failure; the plain client does not retry) and
+  `ReviewTwoKeysInsertRaceTests` (a second key whose insert meets `payments_one_live_per_hold` takes
+  the first key's payment).
+- From M5's review: `PayAfterEndTests` (a pay request once the show is over: a payment the bank never
+  saw is voided and cancelled, `410 show_ended`; "Try again" after a lost answer settles the first
+  call's charge, `retryFoundCharge: true`; a new key makes no payment).
 
 ### The show tests as built (M4)
 
@@ -1991,6 +2033,10 @@ carrier threads, as the engine does (Surefire's `argLine`; `ShippedSettingsTests
   queued visitor's wait, `sold_out`, and the show). Each of the show tests holds one request up with
   a stand-in for a service (a subclass whose method waits for the test) on a wall clock moved by
   hand.
+- From M5's review: `ExtendWhileAwayTests` (the visitor's hold extension, held up after its
+  statement while the page goes away: the hold's end in memory is the pushed end the database has,
+  the visitor still holds the seat past the extension's end within the pause, and the first poll
+  gives the hold what it had left at the away), the same way.
 
 ### The API tests as built (M5)
 
@@ -2010,13 +2056,30 @@ minutes of pause.
   routes' `404` without their profile, and the shape of `shared/state.example.json` against a real
   answer.
 - `ShowLimitsTests`: a third show (`server_full`), a second show of one visitor (`replaced`), quiet
-  after 60 s without a poll (not at 59.9 s), away for 2 minutes without a poll with the hold's
-  remaining time unchanged, and the engine report as shows start and end.
+  after 60 s without a poll (not at 59.9 s; the end is awaited on the show's result, not by polling,
+  since a poll handled before the show's next look would start the 60 s again: M5's review), away for
+  2 minutes without a poll with the hold's remaining time unchanged, and the engine report as shows
+  start and end.
+- `ShowEndKeysTests` (after M5's review): once the show has ended, an action's key replays its
+  answer, the same key with another request is `422`, and a new key is `410 show_ended`, which it
+  keeps; "Try again" while the show's end waits for the open payment settles the charge of the
+  staged first call (`201`, `settledBy: "retry"`, `retryFoundCharge: true`, the result's checks 0),
+  and a new key for the hold makes no payment. The review's `ReviewReplayAfterEndTests`, kept as
+  written: a payment's stored `201` replayed after the show's end, and "Try again" after the
+  callback and the end returns the ticket.
 - `CrowdRoutesTests` (profile `loadtest`): a crowd show, its buyers joining before and after the
   doors, their polls (5 s waiting, 1 s admitted), a hold and a payment, and its end.
 - `ManagementPortTests` and `PortTests` (extended): `/actuator/*` answers `404` on the API port and
   `/api/*` on 8081 and 8090; 8081 serves health and the engine report and nothing else, `/error`
   included.
+- `PackagedJarIT` (after M5's review; Failsafe, which `verify` runs after `package`): the jar's
+  `Start-Class` is `EngineApplication`, the jar holds no class from `src/test`, and `java -jar`
+  starts it on free ports against the test database, its health `UP`.
+- `scripts/tests/check-log.test.mjs` (after M5's review; `node --test "scripts/tests/*.test.mjs"`,
+  no Maven): the log checker finds IPv6 addresses in every form (compressed, link-local with a zone,
+  in brackets with a port, IPv4-mapped, the full form), IPv4 addresses, the secrets and lines per
+  request, and nothing in times, a show's id, `Foo::bar`, a MAC address, a Java version or Spring's
+  banner.
 
 ### Load test (D33, D34)
 
@@ -2111,10 +2174,16 @@ cannot show a number the engine does not use. The constants of the earlier miles
   its console window, kills the JVM before that hook runs; the next test run or dev start stops
   that PostgreSQL, `clean verify` included, since it lives in `.tools/embedded-pg` and not in
   `target/`. By hand: `pg_ctl -D <data-dir> -m fast stop` from `.tools/embedded-pg/PG-*/bin`.
-  Since M5 `engine/pom.xml` names the dev app (`spring-boot.run.main-class`, read by the plugin's run,
-  start and test-run goals only, so the jar's main class stays `EngineApplication`): M4's review added
-  a second test class with a `main` (`ParallelismProbe`), and from then until M5 `test-run` stopped
-  with "Unable to find a single main class". Then `node scripts/play.mjs http://localhost:8080` (or
+  Since M5 `engine/pom.xml` names the dev app, because M4's review added a second test class with a
+  `main` (`ParallelismProbe`), and from then until M5 `test-run` stopped with "Unable to find a single
+  main class". It names it for the goals run from the command line only (Maven's `default-cli`
+  execution of `spring-boot-maven-plugin`), and names the engine as `start-class` for the rest: the
+  jar's `Start-Class` and the native profile's `process-aot`. (M5 first set
+  `spring-boot.run.main-class`, which it read as used by the run, start and test-run goals only. Its
+  review found that Spring Boot's parent POM passes that property to every goal of the plugin, so
+  the jar named a class that is only in `src/test` and did not start, and `process-aot` stopped on
+  it too. `PackagedJarIT`, run by `verify` after `package`, now starts the jar, Section 12.) Then
+  `node scripts/play.mjs http://localhost:8080` (or
   the port given) plays a whole show against it; `--report http://localhost:8081` prints the engine
   report around it, `--secrets <file>` keeps the values it sent for `scripts/check-log.mjs`.
 - Worker: `npx wrangler dev -c wrangler.dev.jsonc`. That config has no `containers` block; its

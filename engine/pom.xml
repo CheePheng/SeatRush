@@ -43,12 +43,14 @@
 		<seatrush.test.pg.dir>${project.basedir}/../.tools/embedded-pg</seatrush.test.pg.dir>
 		<embedded-postgres.version>2.2.2</embedded-postgres.version>
 		<embedded-postgres-binaries.version>18.7.0</embedded-postgres-binaries.version>
-		<!-- The dev engine: .\mvnw.cmd spring-boot:test-run starts DevEngineApplication, named here,
-		     because src/test has another class with a main (ParallelismProbe, since M4's review) and
-		     the plugin will not choose between them: "Unable to find a single main class" (found in
-		     M5, 2026-12-04). Only the run, start and test-run goals read this property; the jar's own
-		     main class (repackage) stays EngineApplication. -->
-		<spring-boot.run.main-class>dev.seatrush.engine.DevEngineApplication</spring-boot.run.main-class>
+		<!-- The engine's main class, named rather than found: Spring Boot's parent POM passes it, through
+		     spring-boot.run.main-class, to every goal of spring-boot-maven-plugin, so it is the jar's
+		     Start-Class (repackage) and the class that process-aot prepares for the native image. The dev
+		     engine's class is given to the goals run from the command line only (default-cli, below).
+		     Changed after M5's review: M5 set spring-boot.run.main-class to the dev app, which is in
+		     src/test, so the jar named a class it does not contain and did not start, and the native
+		     profile's process-aot stopped on the same missing class (PackagedJarIT). -->
+		<start-class>dev.seatrush.engine.EngineApplication</start-class>
 	</properties>
 
 	<dependencyManagement>
@@ -162,6 +164,19 @@
 						<seatrush.test.pg.dir>${seatrush.test.pg.dir}</seatrush.test.pg.dir>
 					</systemPropertyVariables>
 				</configuration>
+				<executions>
+					<!-- Goals run from the command line (Maven's default-cli execution), such as
+					     .\mvnw.cmd spring-boot:test-run: the dev engine. It must be named, because src/test
+					     has another class with a main (ParallelismProbe, since M4's review) and the plugin
+					     will not choose: "Unable to find a single main class" (found in M5). Goals bound to
+					     the build (repackage, and process-aot in the native profile) keep start-class. -->
+					<execution>
+						<id>default-cli</id>
+						<configuration>
+							<mainClass>dev.seatrush.engine.DevEngineApplication</mainClass>
+						</configuration>
+					</execution>
+				</executions>
 			</plugin>
 			<plugin>
 				<!-- The show settings (ARCHITECTURE.md D32) live in shared/, outside the engine, because
@@ -221,6 +236,21 @@
 						     own sources and finds every SQL statement that uses :now. -->
 						<seatrush.main.sources>${project.build.sourceDirectory}</seatrush.main.sources>
 						<seatrush.main.resources>${project.basedir}/src/main/resources</seatrush.main.resources>
+					</systemPropertyVariables>
+				</configuration>
+			</plugin>
+			<plugin>
+				<!-- The tests that need the packaged jar (*IT), run after package by verify. Added after
+				     M5's review: PackagedJarIT starts the jar, which no test did, so a jar that named a
+				     test-only class as its start class passed clean verify. -->
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-failsafe-plugin</artifactId>
+				<configuration>
+					<systemPropertyVariables>
+						<seatrush.test.db>${seatrush.test.db}</seatrush.test.db>
+						<seatrush.test.pg.dir>${seatrush.test.pg.dir}</seatrush.test.pg.dir>
+						<seatrush.build.dir>${project.build.directory}</seatrush.build.dir>
+						<seatrush.jar>${project.build.directory}/${project.build.finalName}.jar</seatrush.jar>
 					</systemPropertyVariables>
 				</configuration>
 			</plugin>

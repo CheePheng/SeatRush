@@ -1,6 +1,6 @@
 # TASKS
 
-Last updated: 2026-12-04 (M5 built and checked; its play run, like M1's and M3's checks, ran on
+Last updated: 2026-12-04 (M5 reviewed and fixed; its play run, like M1's and M3's checks, ran on
 another port than 8080, which another program still holds; M6 next).
 
 ## Status
@@ -142,7 +142,8 @@ another port than 8080, which another program still holds; M6 next).
   parallelism in JVMs of their own. Recorded: a note here that blamed the 2 carriers for run-to-run
   spread (corrected), and what M5's `leave` must keep for the out-of-order check. The reviewer's
   three tests are kept, one changed so that a fix can pass it. All of M4's "Done when" checks were
-  run again on the fixed code (Verified in M4): 212 tests, 0 failures. Next: M5.
+  run again on the fixed code (Verified in M4): 212 tests, 0 failures (6 of them in the four
+  `Review*` classes of the third M3 review, untracked until M5's review committed them). Next: M5.
 - 2026-12-04: M4 reviewed a second time and fixed. The review re-ran every check (all matched) and
   found no false number here, but failed M4 on one must-fix problem: a visitor whose payment a
   callback or the reconciler had captured could hold a second seat, and paying for it charged them
@@ -162,7 +163,7 @@ another port than 8080, which another program still holds; M6 next).
   The reviewer's four tests are kept as written; M2's `aBuyerGetsOneTicket` and the third M3
   review's untracked `ReviewLayerTwoRefundTests` now plant their second hold past the seat service.
   All of M4's "Done when" checks were run again on the fixed code (Verified in M4): 221 tests, 0
-  failures. Next: M5.
+  failures (the same 6 untracked tests among them). Next: M5.
 - 2026-12-04: M5 built and checked on this machine: API v1 over HTTP (`dev.seatrush.engine.api`):
   every engine route of `ARCHITECTURE.md` Section 5 with its payloads and problem details, an
   idempotency key on every `POST` under `/shows`, HMAC buyer tokens with nothing stored, `/state`
@@ -175,14 +176,98 @@ another port than 8080, which another program still holds; M6 next).
   `shared/state.example.json` (a real answer), `scripts/play.mjs` and `scripts/check-log.mjs`.
   Every "Done when" item was run (Verified in M5); one could not run as written: `play.mjs` played
   against the dev engine on 18080, since another program still holds `127.0.0.1:8080`. Found on the
-  way and fixed, each now covered ("Found in M5"): `spring-boot:test-run` had stopped working in M4's
-  review (a second test class with a `main`); a state could show the turn without its admission; a
-  show ended before its doors reported `durationShowMs: -3000`; a crowd join waited out the
-  conductor's look on a clock moved by hand. A test of the third M3 review, still untracked, failed
-  once on a timing bound that Spring's back-off does not keep; the docs' jitter sentence was wrong
-  too, and is corrected ("Found in M5"). Next: M6.
+  way and fixed ("Found in M5"): `spring-boot:test-run` had stopped working in M4's review (a second
+  test class with a `main`); a state could show the turn without its admission; a show ended before
+  its doors reported `durationShowMs: -3000`; a crowd join waited out the conductor's look on a clock
+  moved by hand. The last three are covered by tests; the first is not, and its fix broke the jar
+  ("Review of M5", item 1). A test of the third M3 review, still untracked, failed in both of M5's
+  first two full runs on a timing bound that Spring's back-off does not keep; the docs' jitter
+  sentence was wrong too, and is corrected ("Found in M5"). (This entry said "each now covered" and
+  "failed once" until M5's review, item 4.) Next: M6.
+- 2026-12-04: M5 reviewed and fixed. An independent review re-ran every check (all matched) and
+  found no false number here, but failed M5 on two must-fix problems: the engine jar did not start
+  (its `Start-Class` named the dev app, which is only in `src/test`: M5's own fix for
+  `spring-boot:test-run` did that), and once a show had ended, a used idempotency key was not
+  honoured (a stored answer was not replayed, and "Try again" got `410` instead of its ticket). It
+  also found five minor ones: the 2 KB test passed for the wrong reason, two sentences of the entry
+  above were wrong, the quiet test could fail by timing, a hold extension could race with `away`,
+  and the log checker missed compressed IPv6 addresses (details under "Review of M5"). Each was
+  reproduced here first, then fixed with a test that fails on the code before the fix:
+  `PackagedJarIT` starts the jar in `verify`; the key decides before the show's step, and a pay
+  request to a show that is over takes no new payment and makes no new charge; the visitor's hold
+  extension takes the lock of the pause's shifts; the checker uses Node's own IPv6 parser and has
+  tests of its own. Also closed: the third review of M3, never recorded until now, whose four tests
+  M4 and M5 ran and counted but never committed. Each was shown to fail on a copy of the code
+  without what it guards, and all four are committed ("Third review of M3"); the counts above that
+  included them now say so. All of M5's "Done when" checks were run again on the fixed code
+  (Verified in M5): 240 tests and 1 integration test, 0 failures; `play.mjs` again on 18080, since
+  another program still holds `127.0.0.1:8080`. Next: M6.
 
 ### Verified in M5
+
+After M5's review, on the code as fixed and committed with it: runs of 2026-12-04 from 09:46 to
+09:57, on the same machine and in the same conditions as M5's record below. Every "Done when" item
+was run again.
+
+- `.\mvnw.cmd -B -o clean verify`, started 09:46:25: BUILD SUCCESS, 240 tests (Surefire) and 1
+  (Failsafe), 0 failures. Maven's "Total time: 05:16 min", 317.72 s wall clock (`Measure-Command`),
+  finished 09:51:43. No "terminating connection" line, and no `postgres` process left (looked at
+  09:51:46). The 240: the 232 of M5's record below (its 6 untracked tests now committed) and 8 new:
+  `ReviewReplayAfterEndTests` 2 (21.92 s), `ShowEndKeysTests` 2 (4.299 s), `PayAfterEndTests` 3
+  and `ExtendWhileAwayTests` 1 (2.478 s); `ApiContractTests` (6, 20.77 s) and `ShowLimitsTests`
+  (4, 0.891 s) changed. The 1: `PackagedJarIT` (7.623 s): `Start-Class`
+  `dev.seatrush.engine.EngineApplication`, health `UP`, "Started EngineApplication in 2.564
+  seconds (process running for 2.827)". M4's seeded in-process show in the same build: `sold_out`,
+  sold 432, every check 0, `outOfOrderAdmissions` 0, `checkComplete` true; the visitor's place 178,
+  skip at 4,000 ms, turn at 18,623 ms; 36,227 ms from creating the show to the checked result.
+  PostgreSQL logged 2,587 `ERROR:` lines, all from tests at work: 2,498 `seats_one_hold_per_buyer`,
+  81 `tickets_one_per_payment`, 4 `tickets_one_per_buyer`, 1 `tickets_one_per_seat`, 1
+  `payments_one_live_per_hold` (from `ReviewTwoKeysInsertRaceTests`: the branch it is there to
+  run), the planted deadlock and `BuyerRowLockTests`' `NOWAIT` refusal. `ReviewReconcilerRetryTests`:
+  3 tries, gaps [206, 576] ms.
+- `node --test "scripts/tests/*.test.mjs"` (09:57:26): 23 tests, 23 pass.
+- Contract tests (the first item): in that build, `ApiContractTests`, `ShowLimitsTests`,
+  `CrowdRoutesTests`, `ShowEndKeysTests` and `ReviewReplayAfterEndTests`: every engine route and
+  code as below, the 2 KB limit now with a valid body (sized and chunked `400`, 2,048 bytes `201`),
+  the keys of an ended show, and the crowd routes `404` without the profile.
+- Ports (the second): `ManagementPortTests` (4) and `PortTests` (3) in that build, as below.
+- `node scripts/play.mjs http://localhost:18080 --report http://localhost:8081 --example
+  .tools/m5fix-state.example.json --secrets .tools/m5fix-play-secrets.json` against `.\mvnw.cmd -B -o
+  spring-boot:test-run "-Dspring-boot.run.arguments=--server.port=18080"` (8080 was still held by
+  another program at 09:57:15). The dev engine, started by the plugin's `default-cli` execution with
+  the dev app: "Started EngineApplication in 2.144 seconds (process running for 6.821)" at 09:53:08.
+  The run, 09:53:22 to 09:53:58: show seed 956196; the visitor's place 151 (148 ahead, estimate
+  12,333 ms, `gate_rate`; first estimate 12,500 ms); skip `200 {"speed":8}`; the turn at 16,768 ms
+  of show time; the suggested seat 61 held (`201` in 23 ms, until 136,791 ms); pay `202` after
+  4,011 ms (`bank_timeout`, `staged: true`); the same key `201` after 7 ms: ticket `BGR-C13` (row C
+  seat 13, Front centre), `chargeCount` 1, `recoveredFromTimeout` true, `settledBy` retry,
+  `retryFoundCharge` true; ended at 44,885 ms; 31 polls, which saw 862 seat changes and 434
+  admissions. The result: `sold_out`, sold 432, `secondTicketsRefused` 0, `seatLedgerMismatches` 0,
+  `chargedTwice` 0, `chargesWithoutTicketOrRefund` 0, `ticketsWithoutOneCharge` 0,
+  `outOfOrderAdmissions` 0, `checkComplete` true. Its nine checks printed `ok`, exit code 0.
+  `shared/state.example.json` was not rewritten: the state's shape did not change.
+- The limits in real time on that dev engine, 09:54:05 to 09:56:27 (a scratch script under
+  `.tools/`, not kept; the JUnit tests are the kept checks), 16 checks ok: visitors A and B `201`; a
+  third visitor `503 server_full` (`running` 2, `max` 2, `retryAfterSeconds` 10, `Retry-After:
+  10`); A again `201`, and A's first show's state `ended` with `replaced`, read 3 ms later; B's
+  `leave` `200`. A show never polled left the engine report 60,569 ms after its create answered
+  (the report read every second), `quiet`. A's second show: seat 157 held with 119,986 ms left,
+  `away` (`pauseLeftWallMs` 180,000), then 120,021 ms with no request to it: still running; the
+  first poll: phase `held`, `paused` false, 119,969 ms left (17 ms less: the time between that
+  state and the `away`, as M5 found below); a second `away` offered 59,970 ms; then `leave`:
+  `visitor_left`, sold 431, every check 0, `checkComplete` true.
+- The engine report: `play.mjs` read `runningShows` 0 and `idleForMs` 14,145 before its show, 1
+  and 0 with it, 0 and 2,615 after; the limits run read 2 with two shows, then 0 with `idleForMs`
+  475, 5,500, 10,519 and 15,539, 5 s apart (`showsStarted` 5, `showsEnded` 5).
+- The log: `node scripts/check-log.mjs .tools/m5fix-dev-engine.log .tools/m5fix-play-secrets.json
+  --from "The first API request"` (09:56:37): 11 lines from the first request to the end of the
+  limits run, 10 of them log lines (the designed first-request address, and the shows' ending and
+  end lines); none of the 8 values searched for, no other IP address, no line per request. The
+  whole log (135 lines) adds only the embedded PostgreSQL's own listen addresses, as before.
+- The dev engine and its PostgreSQL were stopped by the process ids started (09:57:10); no
+  `postgres` process was left.
+
+M5's own record, from before its review (corrected where the review found it wrong):
 
 All from runs on 2026-12-04 (times in +08:00) on this Windows 11 machine (an 8-core, 16-thread AMD
 Ryzen 7 9850X3D, 31.1 GB of memory), from Windows PowerShell 5.1 after `. .\scripts\env.ps1`, on the
@@ -225,7 +310,7 @@ of 4 seats, no bots) on a wall clock moved by hand, with the shipped limits (`AR
   with `Idempotency-Replayed`), `GET /payments/{id}` (`captured`, `staged` true, the ticket), `away`
   (`200 {pauseLeftWallMs: 180000}`), `leave` (`200 {endReason: "visitor_left"}`), and the crowd
   routes with the `loadtest` profile. Codes: `invalid_request` (bad JSON, an array, a wrong type, an
-  unknown field, a body over 2 KB, an unknown seat, a bad `fallback`, a bad hold id in a path and in
+  unknown field, a body over 2 KB (a case that passed for the wrong reason: "Review of M5", item 3), an unknown seat, a bad `fallback`, a bad hold id in a path and in
   a payment's body, a payment that is not the buyer's, `since=-1`, a bad key, a visitor of 2
   characters), `idempotency_key_missing`,
   `unauthorized` (none, a wrong mac, not a token, another show's buyer's), `show_not_found` (unknown
@@ -310,15 +395,116 @@ of 4 seats, no bots) on a wall clock moved by hand, with the shipped limits (`AR
   ending and its end, and the end of an earlier test's show; none with the token, its mac, the visitor
   hash, either key, `/api/v1/shows`, `GET ` or `POST `, and none with an IP address.
 
+### Review of M5 (2026-12-04): each problem reproduced, then fixed
+
+An independent review re-ran every "Done when" check of M5 (all matched) and found no false number
+here, but failed M5 on two must-fix problems; it also found five minor ones. Each was checked here
+first, on a copy of the committed code (`git archive HEAD` under `.tools/`) or on the code with one
+change, then fixed, with a test that fails on the code before the fix. A session that had begun the
+fixes stopped at 08:57, leaving uncommitted changes for item 2 (`ShowsController`, `PaymentService`,
+`BankCharge` and `ShowEndKeysTests`); they were read again, kept, and finished here. All times
++08:00, on this machine, PowerShell after `. .\scripts\env.ps1`.
+
+1. Must-fix: the engine jar did not start. Reproduced on HEAD's copy (09:16:40 to 09:16:45,
+   `package -DskipTests`): the manifest's `Start-Class` was `dev.seatrush.engine.DevEngineApplication`,
+   the jar had no such class, and `java -jar` stopped with `ClassNotFoundException`. `-Pnative
+   package -DskipTests` on the same copy (09:16:58 to 09:17:06) stopped in `process-aot` on the same
+   missing class, so M8a's native image would not have built either. Spring Boot's parent POM passes
+   `spring-boot.run.main-class` (by default `start-class`) to every goal of
+   `spring-boot-maven-plugin`, `repackage` and `process-aot` included. Fixed in `engine/pom.xml`:
+   `start-class` names `EngineApplication`, and the dev app is named only for goals run from the
+   command line (the plugin's `default-cli` execution, `spring-boot:test-run` among them). New:
+   `PackagedJarIT`, run by Failsafe in `verify` after `package`: the jar's `Start-Class` is the
+   engine, no class from `src/test` is in it, and `java -jar` starts it on free ports against the
+   test database, health `UP`. It failed on HEAD's copy (09:21:12 to 09:21:25: expected
+   `EngineApplication`, but was `DevEngineApplication`) and passed on the fix (finished 09:20:43, in
+   7.513 s: "Started EngineApplication in 2.374 seconds", health `UP`). `-Pnative package
+   -DskipTests` on the fix (09:21:36 to 09:21:50): BUILD SUCCESS, `process-aot` generating
+   `EngineApplication__ApplicationContextInitializer` (the native image itself needs GraalVM, M8a's).
+   The dev engine still starts with `spring-boot:test-run` ("Verified in M5"). The false sentences
+   ("Found in M5", `ARCHITECTURE.md` Section 13, the POM's comment) are corrected.
+2. Must-fix: once a show had ended, a used idempotency key was not honoured (D12): every `POST` to
+   it answered `410 show_ended` before the key was looked at, so a lost `201` could not be replayed
+   and "Try again" after the callback got `410`, not its ticket. Reproduced on HEAD's copy (finished
+   09:15:25): the review's `ReviewReplayAfterEndTests` (2) and the stopped session's
+   `ShowEndKeysTests` (2), 4 tests, 4 failures, each "expected: 201" but `410`; in the second
+   `ShowEndKeysTests` test the show's result then had `chargesWithoutTicketOrRefund` 1, sold 0,
+   `checkComplete` false. Fixed: the key decides first. An action's work runs inside its keyed
+   call, so an ended show replays a stored answer, and a new key gets `410 show_ended`, kept with the
+   key. A pay request to an over show (ending, which the show refuses with `show_ended`, or ended)
+   goes to `PaymentService.payAfterEnd`: it claims the key, and takes the payment of a key a `202`
+   left retryable to its answer without a new payment or charge, as the reconciler would: the bank
+   key's charge, found, is settled as found (`BankCharge.asFound`, so `retryFoundCharge: true`), and
+   no charge voids the key and cancels the payment (`410`). `ARCHITECTURE.md` Section 5 ("As built in
+   M5") and 6.4 say so. Tests: the review's `ReviewReplayAfterEndTests`, kept as written;
+   `ShowEndKeysTests` (2, over HTTP; its second test now also checks that the show was still ending,
+   its payment `UNKNOWN`, when "Try again" came); `PayAfterEndTests` (3, the payment service). On the
+   fix, all 15 API tests passed (09:17:30): "Try again" after the callback and the end `201`,
+   `settledBy` callback; the stored `201` replayed; in `ShowEndKeysTests` "Try again" `201`,
+   `settledBy` retry, `retryFoundCharge` true, the result sold 1, `paymentsRetried` 1, every check
+   0, `checkComplete` true. The three classes that changed, again at 09:30:33 to 09:31:10: 11 tests,
+   0 failures. Copies with one change each: without the guard that only a running show charges,
+   `PayAfterEndTests`' first test failed (an over show charged; 09:42:51 to 09:43:40); without
+   `asFound()`, its second test and `ShowEndKeysTests`' second failed on `retryFoundCharge`
+   (09:43:40 to 09:44:29).
+3. Minor: the contract test for the 2 KB body limit passed for the wrong reason (its oversized body
+   had an unknown field, refused anyway). Reproduced: HEAD's test on a copy without either size
+   check in `ApiRequests.body` passed (09:52:29 to 09:52:47). Fixed in `ApiContractTests`: a valid
+   hold body padded with spaces to 2,049 bytes is refused (`400`, "The body is over 2 KB."), sent
+   with its length and sent chunked (no length, so only the read can refuse it); the same body cut to
+   2,048 bytes holds the seat (`201`). Without the read's check (09:44:29 to 09:45:02) the chunked
+   body held seat 2 (`201`), and without both checks (09:45:02 to 09:45:34) the sized one did: the
+   test failed both times. The engine was right as built.
+4. Minor: two sentences of M5's Status entry were wrong. The untracked `ReviewReconcilerRetryTests`
+   failed in both of M5's first two full runs, not once ("Found in M5" had it right), and not every
+   fix found on the way was covered: no test covers `spring-boot:test-run`. Corrected in place, with a
+   note.
+5. Minor, found by reading: `ShowLimitsTests`' quiet test could fail by timing. It moved the clock
+   past the 60 s and then waited for the end by polling; a poll handled before the show's next look
+   at the clock starts the 60 s again, and the clock never moves again. Reproduced on a scratch copy
+   (09:38:47 to 09:40:11; `QuietWaitScratchTests` under `.tools/`, not kept, since it holds the
+   show's clock's private lock by reflection so that the conductor cannot look until a poll is in):
+   M5's wait failed, "The state never matched", after 59,998 ms, the show at 63,100 ms of show time
+   still in `turn`; the fixed wait, under the same hold, saw the show end `quiet` 38 ms after letting
+   it go. Fixed: the test waits on the show's result (`LiveShow.result()`), not by polling, and polls
+   only once the show has ended. The engine is right as built: a poll is the page saying it is alive.
+6. Minor, found by reading: a hold extension and `away` could race. An away whose push ran between
+   an extension's statement and its write to memory lost the push in memory. Reproduced with a new
+   test, `ExtendWhileAwayTests` (a stand-in seat service holds the extension up after its statement
+   while the away runs), before the fix (09:38:47 to 09:39:09): memory had the hold until 40,500 ms,
+   the database until 220,500 (the push); at 41,500 ms, within the pause, the visitor was back
+   choosing (`turn`) while seat 1 stayed `HELD` for them, and after their return they had no hold
+   (failure: "the hold's end in memory: expected 220500L but was 40500L"). Fixed: the visitor's
+   extension runs under the lock that already serialized the pause's push and pull
+   (`LiveShow.pauseShifts`), so each statement's end is in memory before the next one runs. After
+   the fix (09:39:52 to 09:41:13): the away waited for the extension; memory and database 220,500;
+   at 41,500 ms `held`, seat 1 `HELD`; back: held until 81,500 in both, the 40,000 ms left at the
+   away. That run's cleanup then timed out after the assertions had passed: with the hold kept, the
+   visitor got a new turn on a clock that no longer moved; the test now ends its show with `leave`.
+7. Minor: the log checker missed compressed IPv6 addresses. Reproduced with HEAD's
+   `scripts/check-log.mjs` on a log with `2001:db8::5`, `fe80::1`, `[2001:db8:0:1::7]:443` and
+   `::ffff:c000:280`: "nothing found", exit 0. Fixed: each run of hex digits, colons and dots that
+   holds a colon goes through Node's own `net.isIPv6` (also without a full stop or a single colon
+   after it); a run without a hex digit is not an address (the fix's first version flagged Spring's
+   banner, ":: Spring Boot ::", in M5's dev log). New: `scripts/tests/check-log.test.mjs`, 23 tests
+   (`node --test "scripts/tests/*.test.mjs"`; `CHECK_LOG_SCRIPT` runs them on another copy): on the
+   fix 23 pass; on HEAD's checker 16 pass and 7 fail, the compressed forms (both first between 09:28
+   and 09:30, and again at 09:57); without the hex-digit rule 22 pass and the banner fails. M5's dev log with `--from "The first API
+   request"` still holds only the designed line; the whole log, only the embedded PostgreSQL's two
+   listen-address lines, as M5 found.
+
 ### Found in M5, for later sessions
 
 - `.\mvnw.cmd spring-boot:test-run` had stopped working since M4's review, which added a second test
   class with a `main` (`ParallelismProbe`): "Unable to find a single main class from the following
   candidates [dev.seatrush.engine.ParallelismProbe, dev.seatrush.engine.DevEngineApplication]" (07:43,
-  the first dev start). `engine/pom.xml` now names the dev app in `spring-boot.run.main-class`, which
-  only the plugin's run, start and test-run goals read (read in the plugin's descriptor), so the jar's
-  main class stays `EngineApplication`. The second start (begun 07:43:52) worked. No test covers the
-  Maven goal itself; this run is its check.
+  the first dev start). `engine/pom.xml` then named the dev app in `spring-boot.run.main-class`, and
+  this note said that only the plugin's run, start and test-run goals read it (from the plugin's
+  descriptor), so the jar's main class stayed `EngineApplication`. That was false: Spring Boot's
+  parent POM passes the property to every goal of the plugin, so the jar's `Start-Class` named the dev
+  app, which is only in `src/test`, and the jar did not start ("Review of M5", item 1, which fixed it
+  and added `PackagedJarIT`). The second start (begun 07:43:52) worked. No test covers the Maven goal
+  itself; the dev-engine runs are its check.
 - Port 8080: `Get-NetTCPConnection` showed `127.0.0.1:8080` held by a `python` process (PID 49328)
   at the start of the session and again at 08:00:17; the dev engine ran on 18080. M1's and M3's
   checks on 8080 and M5's play run still wait for the port.
@@ -349,7 +535,8 @@ of 4 seats, no bots) on a wall clock moved by hand, with the shipped limits (`AR
   about one run in eight, and passed in every earlier run by chance; M5 changed nothing it covers.
   The two sentences are corrected, and, as M4's second review did with `ReviewLayerTwoRefundTests`,
   the bound is changed in the working tree to 190 ms (the base delay less the clock's grain), with a
-  comment; the file stays untracked, like the other three.
+  comment; the file stayed untracked, like the other three, until M5's review committed all four
+  ("Third review of M3").
 - At the end of a test run, a show still waiting for an open payment (no reconciler runs in the
   tests) went on asking the database while the run closed it, and logged "the end-of-show check
   failed" (07:57). The end's wait for payments now stops when the engine stops (`abandon`), as its
@@ -820,7 +1007,8 @@ M4"). A clean verify between the two (06:12:52 to 06:17:14: 220 tests, 0 failure
 - A third review of M3 left four untracked test classes in the working tree (written 02:30 to 02:45
   on 4 Dec): `ReviewLayerTwoRefundTests`, `ReviewReconcilerRetryTests`, `ReviewSettleLockTests` and
   `ReviewTwoKeysInsertRaceTests`. They passed in every run here and are in the counts above (6
-  tests); M4 did not commit them and did not record that review, which is not in this file.
+  tests); M4 did not commit them and did not record that review. (M5's review committed them and
+  recorded the review: "Third review of M3".)
   `ReviewTwoKeysInsertRaceTests` builds a `ShowSeats` through its 4-argument constructor by
   reflection; M4 kept it. M4's second review changed `ReviewLayerTwoRefundTests` in the working
   tree (still untracked): it held a second seat for a buyer who had a ticket, which the seat service
@@ -1300,6 +1488,47 @@ the clean verify, "Verified in M3").
    with `55P03`), then got the seat; an update of `outcome` did not make the hold wait. No code
    changed. `ARCHITECTURE.md` 6.3 now lists the buyer's row, and M4's section has the rule: an
    admission transaction must not wait for a seat's lock or a payment's.
+
+### Third review of M3 (2026-12-04): recorded and closed in M5's review
+
+A third independent review of M3 ran early on 4 Dec, at commit `8b880b9` (the second M3 review's
+fixes). It passed M3: every check it re-ran matched, and it found no false number here. It reported two
+should-fix problems and four minor ones, all about tests or wording, not money, and left four test
+classes untracked in the working tree (6 tests). M4 and M5 ran them in every build and counted them
+(Status, "Found in M4"), but committed neither the tests nor this record; M5's review did both. Each
+kept test was first shown to fail on a copy of the code with what it guards taken out (copies under
+`.tools/`, one change each, 09:42 to 09:45 on 4 Dec), and to pass on the code as it is (the clean
+`verify` in "Verified in M5").
+
+1. Should-fix: no test failed if `settle()` stopped locking the payment row (D36; 6.4, step 1).
+   Kept as written: `ReviewSettleLockTests` (a second settle of a payment starts while the first,
+   holding the payment's lock, waits at its sale). With `settleLocked`'s `lock(paymentId)` made
+   `findRequired(paymentId)` (09:42:50 to 09:43:12) it failed: expected "the first settle's lock on
+   the payment", but was "the seat, past the payment: it read the payment as open while the first
+   settle had it".
+2. Should-fix: the refund after layer 2 refuses a ticket never ran through `PaymentService`. Kept:
+   `ReviewLayerTwoRefundTests` (the answer path, and the callback path with a retry after it), as
+   M4's second review changed it (it plants the second hold in the seat row, since a buyer who has a
+   ticket now gets no hold). With `settle()` throwing the ticket's refusal on instead of refunding
+   (09:43:12 to 09:43:35), both tests failed (`500` for the `409 payment_refunded`).
+3. Minor: `ARCHITECTURE.md` Section 5's `payment_refunded` row said it should never be seen, "as
+   `secondTicketsRefused` should stay 0"; a refusal for the buyer is not counted there. The row now
+   says that, and that the API cannot reach that refusal since M4's second review (a buyer who has a
+   ticket gets no hold, `already_holding`), the rule this review asked M4 to state.
+4. Minor: no test checked that the reconciler's bank calls are retried. Kept:
+   `ReviewReconcilerRetryTests`, with the bound M5 changed ("Found in M5"). Without
+   `@EnableResilientMethods` (09:43:35 to 09:43:56): 1 try where 3 were expected, and the
+   one-failure test threw the fault's `BankUnavailableException`.
+5. Minor: no test ran two keys racing to insert a payment for one hold. Kept:
+   `ReviewTwoKeysInsertRaceTests`. With `open()` throwing the duplicate key on instead of taking the
+   other key's payment (09:43:56 to 09:44:15): `500` where `201` was expected, PostgreSQL logging the
+   `payments_one_live_per_hold` violation.
+6. Minor, recorded for M11 and not changed: two pay answers do not let the page say what happened.
+   A same-key retry that finds its payment voided by the reconciler makes a new payment and answers
+   `201` with another `paymentId` and `settledBy: "answer"`, like a plain first answer; and when two
+   keys race for one hold, the first key's own answer says `settledBy: "retry"`,
+   `retryFoundCharge: false`. M11, which writes the page's words for each answer, decides how the
+   page tells these apart.
 
 ### Found in M3, for later sessions
 
@@ -2097,9 +2326,10 @@ Done when:
 
 ### M5. HTTP API v1, the management port and a full show over HTTP
 
-Built and checked 2026-12-04 (Status, "Verified in M5", "Found in M5"). One check could not run as
-written: `node scripts/play.mjs http://localhost:8080` ran against the dev engine on 18080, because
-another program still holds `127.0.0.1:8080`; rerun it on 8080 when the port is free.
+Built and checked 2026-12-04 (Status, "Verified in M5", "Found in M5"), then reviewed and fixed the
+same day ("Review of M5"). One check could not run as written: `node scripts/play.mjs
+http://localhost:8080` ran against the dev engine on 18080, because another program still holds
+`127.0.0.1:8080`; rerun it on 8080 when the port is free.
 
 Do: the endpoints, payloads and error codes of `ARCHITECTURE.md` Section 5 (problem details,
 idempotency on every `POST` under `/shows`, HMAC buyer tokens with nothing stored, `/state` with
@@ -2188,6 +2418,12 @@ test classes run natively and keep zonky and Testcontainers out of that image. L
 `rerunFailingTestsCount` off (a rerun hides a failure). `.mvn/maven.config` gives every run the
 Maven Central settings; check in the first CI log that every "Downloading from" line names
 `central`.
+
+From M5's review: `verify` also runs Failsafe's `PackagedJarIT`, which starts the packaged jar with
+`java -jar` against the run's test database (on Testcontainers in CI, the jar reaches the
+container's mapped port); check in the first CI log that it ran. The log checker has tests of its
+own, run with Node and no Maven: `node --test "scripts/tests/*.test.mjs"` (Node 26 takes a pattern
+there, not a folder); CI runs them too.
 
 Done when:
 
