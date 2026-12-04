@@ -192,6 +192,39 @@ class ShowLimitsTests {
 		assertThat(ended.path("runningShows").asInt()).isZero();
 		assertThat(later.path("idleForMs").asLong()).isEqualTo(ended.path("idleForMs").asLong() + 5_000);
 		assertThat(later.path("stats").path("showsEnded").asLong()).isPositive();
+
+		// Since M6's review the report lists the shows that ended in the last 10 minutes, with how long each ran
+		// and how long ago it ended, so the Durable Object ends the visitor's show time when the show ended.
+		JsonNode end = endedEntry(ended, show.showId());
+		assertThat(end).as("the ended show in " + ended).isNotNull();
+		assertThat(end.path("visitor").asString()).isEqualTo("limits-visitor-report");
+		assertThat(end.path("ranForMs").asLong()).isGreaterThanOrEqualTo(1_500);
+		assertThat(end.path("endedForMs").asLong()).isEqualTo(ended.path("idleForMs").asLong());
+		JsonNode endLater = endedEntry(later, show.showId());
+		assertThat(endLater).isNotNull();
+		assertThat(endLater.path("ranForMs").asLong()).isEqualTo(end.path("ranForMs").asLong());
+		assertThat(endLater.path("endedForMs").asLong()).isEqualTo(end.path("endedForMs").asLong() + 5_000);
+		// Listed for 10 minutes after the end (600,000 ms; ShowService.ENDED_SHOWS_LISTED_FOR), then no more.
+		this.wall.advanceMs(600_000 - endLater.path("endedForMs").asLong() - 1);
+		JsonNode last = report();
+		assertThat(endedEntry(last, show.showId())).as(last.toString()).isNotNull();
+		assertThat(endedEntry(last, show.showId()).path("endedForMs").asLong()).isEqualTo(599_999);
+		this.wall.advanceMs(1);
+		JsonNode gone = report();
+		System.out.println("limits: the ended show in the report " + end + "; 5,000 ms later " + endLater
+				+ "; listed until 599,999 ms after its end: " + endedEntry(last, show.showId()) + "; at 600,000 ms: "
+				+ gone.path("endedShows"));
+		assertThat(endedEntry(gone, show.showId())).as(gone.toString()).isNull();
+	}
+
+	private static JsonNode endedEntry(JsonNode report, String showId) {
+		assertThat(report.path("endedShows").isArray()).as(report.toString()).isTrue();
+		for (JsonNode entry : report.path("endedShows")) {
+			if (showId.equals(entry.path("showId").asString())) {
+				return entry;
+			}
+		}
+		return null;
 	}
 
 	private JsonNode report() {

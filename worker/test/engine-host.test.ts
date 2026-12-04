@@ -1,12 +1,13 @@
 // EngineHost, the one Durable Object (Section 9; D22 to D25), on a fake container over a fake engine and on
 // real SQLite: waking for a show, each stop rule as the alarm meets it, the alarm's own guarantees, the
 // daily budget with no alarm running, the rollover at 00:00 UTC, the uptime and deploy drains, the visitor
-// limits, the show-less wake cap, the stats copy, and what reaches the engine.
+// limits, the show-less wake cap, the stats copy, what reaches the engine, and (since M6's review) a show
+// created while the alarm decides a stop.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  HOUR, MINUTE, SECOND, T0, VISITOR_A, VISITOR_B, flush, hostHarness, hostNamespace, setNow, workerHarness,
-  type HostHarness,
+  HOUR, MINUTE, SECOND, T0, VISITOR_A, VISITOR_B, flush, holdPort, hostHarness, hostNamespace, isEngineReport, isJoin,
+  isReadiness, setNow, workerHarness, type HostHarness,
 } from "./support/fakes";
 
 const MIDNIGHT = Date.UTC(2026, 11, 5, 0, 0, 0);
@@ -449,6 +450,29 @@ describe("the drains (Section 9)", () => {
     await h.advanceTo(T0 + 3 * MINUTE);
     expect(lastWake(h).stopReason).toBe("drained");
   });
+
+  it("stops a drained engine a minute after the last show ended, so the page's next poll still gets the result", async () => {
+    // M6's review, minor 5: the drain stopped the engine at the first alarm whose report showed no show running,
+    // so an alarm between a show's end and the page's next poll (every second) lost the show's result (404).
+    const h = await hostHarness();
+    // Created at T0 + 4 s, when the engine is ready: the show ends by itself at T0 + 46 min 34 s.
+    h.engine.showMs = 46 * MINUTE + 30 * SECOND;
+    const end = T0 + 4 * SECOND + 46 * MINUTE + 30 * SECOND;
+    const showId = await startShow(h);
+    await keepPlaying(h, showId, T0 + 46 * MINUTE);
+    expect((await status(h)).engine).toBe("restarting");
+    // An alarm a second after the show's end, before the page polls again.
+    setNow(end + SECOND);
+    h.storage.alarmAt = null;
+    await h.host.alarm();
+    expect(h.container.signals).toEqual([]);
+    const last = await state(h, showId);
+    expect(last.status).toBe(200);
+    expect(await bodyOf(last)).toMatchObject({ phase: "ended" });
+    expect(h.storage.alarmAt).toBe(end + MINUTE);
+    await h.advanceTo(end + 5 * MINUTE);
+    expect(lastWake(h)).toMatchObject({ stopReason: "drained", endedMs: end + MINUTE });
+  });
 });
 
 describe("stopping (Section 9)", () => {
@@ -487,6 +511,27 @@ describe("stopping (Section 9)", () => {
     expect(h.storage.sql.rows("SELECT ended_ms FROM visitor_shows")).toEqual([{ ended_ms: T0 + 2 * MINUTE }]);
     await h.advanceTo(T0 + 5 * MINUTE);
     expect(h.storage.alarmAt).toBeNull();
+  });
+
+  it("counts a show whose 201 arrives after its container exited as ended then, with no show time", async () => {
+    // M6's review, should-fix 3: such a show was counted as running for good.
+    const h = await hostHarness();
+    expect((await h.request("POST", "/api/v1/shows", { key: "join-1" })).status).toBe(503);
+    await h.advanceTo(T0 + 4 * SECOND);
+    const join = holdPort(h, 8080, isJoin, "answer-first");
+    const pending = h.request("POST", "/api/v1/shows", { key: "join-1" });
+    await join.reached;
+    setNow(T0 + 5 * SECOND);
+    h.container.stopNow(137);
+    await flush();
+    expect(lastWake(h)).toMatchObject({ endedMs: T0 + 5 * SECOND, outcome: "exited: exit code 137" });
+    setNow(T0 + 6 * SECOND);
+    join.release();
+    expect((await pending).status).toBe(201);
+    expect(h.storage.sql.rows("SELECT started_ms, ended_ms FROM visitor_shows"))
+      .toEqual([{ started_ms: T0 + 6 * SECOND, ended_ms: T0 + 6 * SECOND }]);
+    // It still counts as one of the visitor's shows this hour (the engine created it).
+    expect(h.storage.sql.rows("SELECT COUNT(*) AS n FROM visitor_shows WHERE visitor = ?", VISITOR_A)).toEqual([{ n: 1 }]);
   });
 
   it("after the object restarts, watches the running container and sets the inactivity timeout again", async () => {
@@ -609,6 +654,35 @@ describe("the visitor limits (D25)", () => {
     await h.advanceTo(MIDNIGHT);
     expect(await bodyOf(await h.request("POST", "/api/v1/shows"))).toMatchObject({ code: "engine_waking" });
   });
+
+  it("counts a show's time up to when the engine says it ended, not up to the next report", async () => {
+    // M6's review, minor 4: a show was ended at the report that no longer listed it, up to the alarm's minute later.
+    const h = await hostHarness();
+    h.engine.showMs = 50 * SECOND;
+    await startShow(h);
+    // Created at T0 + 4 s and ended at T0 + 54 s; the alarm reads the report at T0 + 64 s.
+    await h.advanceTo(T0 + 2 * MINUTE);
+    expect(h.storage.sql.rows("SELECT visitor, started_ms, ended_ms FROM visitor_shows"))
+      .toEqual([{ visitor: VISITOR_A, started_ms: T0 + 4 * SECOND, ended_ms: T0 + 54 * SECOND }]);
+    // A show the object never counted (its 201 lost, say) is added from the report, with its own times: it ran
+    // from T0 + 2 min to T0 + 2 min 20 s, and the alarm reads it at T0 + 3 min 4 s.
+    await h.advanceTo(T0 + 2 * MINUTE + 30 * SECOND);
+    h.engine.endShow(h.engine.createShow(VISITOR_B, T0 + 2 * MINUTE), T0 + 2 * MINUTE + 20 * SECOND);
+    await h.advanceTo(T0 + 3 * MINUTE + 10 * SECOND);
+    expect(h.storage.sql.rows("SELECT started_ms, ended_ms FROM visitor_shows WHERE visitor = ?", VISITOR_B))
+      .toEqual([{ started_ms: T0 + 2 * MINUTE, ended_ms: T0 + 2 * MINUTE + 20 * SECOND }]);
+  });
+
+  it("ends a show at the report that no longer lists it when the engine does not say when it ended", async () => {
+    // An engine from before M6's review (a deploy's old container): its report has no endedShows.
+    const h = await hostHarness();
+    h.engine.listsEndedShows = false;
+    h.engine.showMs = 50 * SECOND;
+    await startShow(h);
+    await h.advanceTo(T0 + 2 * MINUTE);
+    expect(h.storage.sql.rows("SELECT started_ms, ended_ms FROM visitor_shows"))
+      .toEqual([{ started_ms: T0 + 4 * SECOND, ended_ms: T0 + 64 * SECOND }]);
+  });
 });
 
 describe("the show-less wake cap (D22)", () => {
@@ -702,5 +776,83 @@ describe("the Worker and the Durable Object together", () => {
       expect(line).not.toContain(buyerToken);
       expect(line).not.toContain("worker-key-1");
     }
+  });
+});
+
+describe("a show created while the alarm decides a stop (M6's review)", () => {
+  // The review's own tests are in ReviewShowCreationRace.test.ts; these cover the rest of the fix.
+
+  it("a Join the engine refuses while the alarm reads its report puts the idle stop off by a second only", async () => {
+    const h = await hostHarness();
+    expect((await h.request("POST", "/api/v1/wake")).status).toBe(202);
+    await h.advanceTo(T0 + 2 * MINUTE - 1);
+    expect(h.storage.alarmAt).toBe(T0 + 2 * MINUTE);
+    // Both show slots are taken (another engine's state, as far as this test goes): the engine answers server_full.
+    h.engine.full = true;
+    const report = holdPort(h, 8081, isEngineReport, "answer-first");
+    setNow(T0 + 2 * MINUTE);
+    h.storage.alarmAt = null;
+    const alarm = h.host.alarm();
+    await report.reached;
+    const refused = await h.request("POST", "/api/v1/shows", { key: "join-1" });
+    expect(refused.status).toBe(503);
+    expect(await bodyOf(refused)).toMatchObject({ code: "server_full" });
+    report.release();
+    await alarm;
+    // The report may have missed a show the Join created, so the alarm did not stop on it, and looks again a second later.
+    expect(h.container.signals).toEqual([]);
+    expect(h.storage.alarmAt).toBe(T0 + 2 * MINUTE + SECOND);
+    await h.advanceTo(T0 + 5 * MINUTE);
+    expect(lastWake(h)).toMatchObject({ stopReason: "idle_no_show", endedMs: T0 + 2 * MINUTE + SECOND });
+  });
+
+  it("a report asked for before a show was counted does not end that show", async () => {
+    const h = await hostHarness();
+    expect((await h.request("POST", "/api/v1/wake")).status).toBe(202);
+    await h.advanceTo(T0 + MINUTE);
+    const report = holdPort(h, 8081, isEngineReport, "answer-first");
+    setNow(T0 + 64 * SECOND);
+    h.storage.alarmAt = null;
+    const alarm = h.host.alarm();
+    await report.reached;
+    setNow(T0 + 64 * SECOND + 200);
+    const created = await h.request("POST", "/api/v1/shows", { key: "join-1" });
+    expect(created.status).toBe(201);
+    report.release();
+    await alarm;
+    expect(h.storage.sql.rows("SELECT started_ms, ended_ms FROM visitor_shows"))
+      .toEqual([{ started_ms: T0 + 64 * SECOND + 200, ended_ms: null }]);
+    expect(logs.filter((line) => line.includes("a show ended"))).toEqual([]);
+    // The next report lists it, and the engine stays awake while it runs.
+    await h.advanceTo(T0 + 10 * MINUTE);
+    expect(h.container.running).toBe(true);
+    expect(h.storage.sql.rows("SELECT ended_ms FROM visitor_shows")).toEqual([{ ended_ms: null }]);
+  });
+
+  it("refuses a show whose request waited for readiness while its wake was stopped, and does not count that wake", async () => {
+    const h = await hostHarness();
+    h.container.exitsOnSignal = false;
+    h.engine.neverReady = true;
+    expect((await h.request("POST", "/api/v1/shows", { key: "late" })).status).toBe(503);
+    await h.advanceTo(T0 + 90 * SECOND - 1);
+    // The visitor's retry asks for readiness, and its answer (ready) reaches the object only after the alarm has
+    // stopped the wake for its 90 s, its own probe having found the engine not ready.
+    h.engine.neverReady = false;
+    const probe = holdPort(h, 8081, isReadiness, "answer-first");
+    const pending = h.request("POST", "/api/v1/shows", { key: "late" });
+    await probe.reached;
+    h.engine.neverReady = true;
+    setNow(T0 + 90 * SECOND);
+    h.storage.alarmAt = null;
+    await h.host.alarm();
+    expect(h.container.signals).toEqual([15]);
+    probe.release();
+    const answer = await pending;
+    expect(answer.status).toBe(503);
+    expect(await bodyOf(answer)).toMatchObject({ code: "engine_restarting" });
+    expect(h.engine.apiRequests).toHaveLength(0);
+    await h.advanceTo(T0 + 5 * MINUTE);
+    expect(lastWake(h)).toMatchObject({ stopReason: "wake_timeout", readyMs: null });
+    expect(await status(h)).toMatchObject({ engine: "asleep", typicalWakeMs: null, wakesMeasured: 0 });
   });
 });

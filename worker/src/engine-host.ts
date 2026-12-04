@@ -76,6 +76,16 @@ export class EngineHost extends DurableObject<Env> {
   /** The wake whose `monitor()` this instance watches. */
   private watching: number | null = null;
 
+  /**
+   * `POST /shows` requests on their way to the engine and not answered yet, and a count of each one's start and
+   * end (M6's review). The alarm may run while one is (the input gate is open during a fetch to the container),
+   * and the engine lists a show only once it has made it, so a report read meanwhile may miss it; the alarm
+   * then takes nothing about idleness from that report. Kept in memory: no request outlives this instance.
+   */
+  private creating = 0;
+
+  private creationEvents = 0;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new HostStore(ctx.storage.sql);
@@ -258,15 +268,31 @@ export class EngineHost extends DurableObject<Env> {
     let wake = this.store.openWake();
     if (!ports.running() || wake === null) wake = await this.startEngine(ports, "show", now);
     if (!(await this.probe(ports, wake))) return engineWaking();
+    // The awaits above let other events in, the alarm among them (M6's review): look again, and count the request
+    // as on its way with nothing in between, so a stop decided from here on knows of it, and one decided
+    // meanwhile refuses it.
+    if (this.stopping() !== null || this.drain() !== null) return engineRestarting();
+    if (!ports.running() || this.store.openWake()?.id !== wake.id) return engineWaking();
     // D23: the 10-minute rule counts show requests only.
     this.store.set(KEY.lastShowRequest, String(Date.now()));
-    const answer = await this.forward(ports, wake, request);
+    this.creating++;
+    this.creationEvents++;
+    let answer: Response;
+    try {
+      answer = await this.forward(ports, wake, request);
+    } finally {
+      this.creating--;
+      this.creationEvents++;
+    }
     // Count the show against the visitor only for a new show: a 201 that is not a replay (Section 4).
     if (answer.status === 201 && answer.headers.get("idempotency-replayed") !== "true") {
       const text = await answer.text();
       const showId = showIdOf(text);
       if (showId !== null) {
-        this.store.countShow(showId, visitor, Date.now());
+        // A 201 read after the container exited (a crash, or a stop the engine finished the request through):
+        // the show ended with its container (M6's review).
+        const ended = this.store.openWake()?.id === wake.id ? null : (this.store.wake(wake.id)?.endedMs ?? Date.now());
+        this.store.countShow(showId, visitor, Date.now(), ended);
         this.store.markShowRan(wake.id);
       }
       return apiResponse(201, answer.headers, text);
@@ -352,13 +378,18 @@ export class EngineHost extends DurableObject<Env> {
     }
     if (now - wake.startedMs >= HOST.uptimeDrainMs) this.beginDrain(wake, "uptime", now);
     await this.checkImage(ports, wake);
+    // A Join on its way to the engine when the report is asked for, or one that starts or ends while it is read,
+    // may have made a show the report does not list (M6's review): one on its way now, or a start or an end since.
+    const eventsBefore = this.creationEvents;
     const report = await this.readReport(ports, wake);
+    const showMayBeStarting = this.creating > 0 || this.creationEvents !== eventsBefore;
     const later = Date.now();
-    const reason = decideStop(this.stopInput(this.store.openWake() ?? wake, later, this.awakeToday(later), report));
+    const reason = decideStop(this.stopInput(this.store.openWake() ?? wake, later, this.awakeToday(later), report,
+      showMayBeStarting));
     if (reason !== null) await this.stop(ports, wake, reason, later);
   }
 
-  private stopInput(wake: WakeRow, now: number, awake: number, report: ReportFacts | null) {
+  private stopInput(wake: WakeRow, now: number, awake: number, report: ReportFacts | null, showMayBeStarting = false) {
     return {
       now,
       wakeStartedMs: wake.startedMs,
@@ -368,6 +399,7 @@ export class EngineHost extends DurableObject<Env> {
       failedReports: this.failedReports(),
       report,
       drainSinceMs: this.drain()?.sinceMs ?? null,
+      showMayBeStarting,
     };
   }
 
@@ -433,7 +465,8 @@ export class EngineHost extends DurableObject<Env> {
     if (!ready) return false;
     const now = Date.now();
     const current = this.store.openWake();
-    if (current !== null && current.id === wake.id && current.readyMs === null) {
+    // A wake stopped while this probe waited (its 90 s ran out) is not ready, nor a measured wake (M6's review).
+    if (current !== null && current.id === wake.id && current.readyMs === null && this.stopping() === null) {
       this.store.markReady(wake.id, now);
       console.log(`engine host: the engine is ready, ${now - wake.startedMs} ms after the start call`);
       await this.ctx.storage.setAlarm(this.alarmTime(ports, now));
@@ -443,6 +476,7 @@ export class EngineHost extends DurableObject<Env> {
 
   /** Reads the engine report: refreshes the stats copy and the visitors' show times, or counts a failure. */
   private async readReport(ports: EnginePorts, wake: WakeRow): Promise<EngineReport | null> {
+    const askedAt = Date.now();
     let report: EngineReport;
     try {
       const response = await ports.management("/actuator/engine");
@@ -469,7 +503,7 @@ export class EngineHost extends DurableObject<Env> {
     };
     this.store.setJson(KEY.stats, copy);
     if (report.showRanSinceStart) this.store.markShowRan(wake.id);
-    const ended = this.store.applyRunningShows(report.shows, now);
+    const ended = this.store.applyReportedShows(report.shows, report.endedShows, now, askedAt);
     for (let i = 0; i < ended; i++) console.log(`engine host: a show ended (${report.runningShows} running)`);
     if (report.apiVersion !== Number(ENGINE_API_VERSION)) this.beginDrain(wake, "api_version", now);
     return report;

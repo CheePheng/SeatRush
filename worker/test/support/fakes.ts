@@ -54,6 +54,10 @@ export class FakeEngine {
   showMs: number | null = null;
   /** A show that never ends, whatever showMs says (an engine that wrongly reports one running). */
   stuck = false;
+  /** Whether its report lists the shows ended in the last 10 minutes (false: an engine from before M6's review). */
+  listsEndedShows = true;
+  /** Whether POST /shows answers 503 server_full instead of creating a show (the show cap, D15). */
+  full = false;
   readonly shows = new Map<string, FakeShow>();
   lastEndedAt: number | null = null;
   readonly apiRequests: Request[] = [];
@@ -96,12 +100,17 @@ export class FakeEngine {
   report(now: number): unknown {
     const booted = this.bootedAt ?? now;
     const running = [...this.shows].filter(([, show]) => show.endedAt === null);
+    const ended = [...this.shows].flatMap(([showId, show]) =>
+      show.endedAt !== null && now - show.endedAt < 10 * MINUTE
+        ? [{ showId, visitor: show.visitor, ranForMs: show.endedAt - show.createdAt, endedForMs: now - show.endedAt }]
+        : []);
     return {
       apiVersion: this.apiVersion,
       runningShows: running.length,
       idleForMs: running.length > 0 ? 0 : now - (this.lastEndedAt ?? booted),
       showRanSinceStart: this.shows.size > 0,
       shows: running.map(([showId, show]) => ({ showId, visitor: show.visitor, runningForMs: now - show.createdAt })),
+      ...(this.listsEndedShows ? { endedShows: ended } : {}),
       stats: {
         uptimeMs: now - booted,
         showsStarted: this.shows.size,
@@ -148,6 +157,11 @@ export class FakeEngine {
     }
     const path = url.pathname;
     if (request.method === "POST" && path === "/api/v1/shows") {
+      if (this.full) {
+        return json(503, { type: "/api/v1/problems/server_full", title: "Server full", status: 503,
+          detail: "2 shows running, at most 2", code: "server_full", running: 2, max: 2, retryAfterSeconds: 10 },
+        { "Retry-After": "10" });
+      }
       const key = request.headers.get("idempotency-key") ?? "";
       const known = this.keys.get(key);
       const showId = known ?? this.createShow(request.headers.get("x-visitor"), now);
@@ -374,6 +388,59 @@ export async function hostHarness(options: { transport?: "container" | "http" } 
   };
   return harness;
 }
+
+/** A request to a container port, held by holdPort until the test lets it go. */
+export interface HeldRequest {
+  /** Settles once the matching request has reached the hold. */
+  readonly reached: Promise<void>;
+  release(): void;
+}
+
+/**
+ * Holds the first request to a container port that `matches`, so a test can run the alarm or another request
+ * while the Durable Object awaits it (its input gate is open during a fetch to the container). "answer-first":
+ * the engine answers at once, with its state at that moment, and the answer reaches the object on release (a
+ * report read before a show existed). "hold-first": the request reaches the engine only on release (an engine
+ * still creating a show). Written after M6's review, whose test file has its own copy (gatePort).
+ */
+export function holdPort(h: HostHarness, port: number, matches: (url: URL, method: string) => boolean,
+  mode: "answer-first" | "hold-first"): HeldRequest {
+  const original = h.container.getTcpPort.bind(h.container);
+  let release: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reach: () => void = () => undefined;
+  const reached = new Promise<void>((resolve) => {
+    reach = resolve;
+  });
+  let used = false;
+  h.container.getTcpPort = (p: number) => {
+    const inner = original(p);
+    if (p !== port) return inner;
+    return {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const request = new Request(input, init);
+        if (used || !matches(new URL(request.url), request.method)) return inner.fetch(request);
+        used = true;
+        if (mode === "answer-first") {
+          const answer = await inner.fetch(request);
+          reach();
+          await released;
+          return answer;
+        }
+        reach();
+        await released;
+        return inner.fetch(request);
+      },
+    };
+  };
+  return { reached, release: () => release() };
+}
+
+export const isEngineReport = (url: URL): boolean => url.pathname === "/actuator/engine";
+export const isReadiness = (url: URL): boolean => url.pathname === "/actuator/health/readiness";
+export const isJoin = (url: URL, method: string): boolean => method === "POST" && url.pathname === "/api/v1/shows";
 
 /** A namespace whose stub records what reaches it; no Durable Object behind it. */
 export class FakeNamespace {

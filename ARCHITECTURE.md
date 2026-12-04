@@ -514,7 +514,10 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
 - `GET /engine/stats` answers `{ engine, runningShows, stats, ageMs }`: the engine report's `stats`
   and running count, never its shows, whose visitor hashes stay in the Durable Object.
 - While stopping (the 10 s between `signal(15)` and `destroy()`), a new show gets `503
-  engine_restarting`, as during a drain.
+  engine_restarting`, as during a drain. A `POST /shows` checks for a stop or a drain again after
+  waiting for readiness, just before it is forwarded (added after M6's review: a request that waited
+  while the alarm stopped the wake was forwarded to a stopping engine, which made the show, so the
+  visitor got `201` and then `404`); a wake that ended meanwhile gets `503 engine_waking`.
 
 ## 6. Engine rules and how each guarantee is enforced
 
@@ -1548,9 +1551,16 @@ As built in M3 (`dev.seatrush.engine.web`):
   were refused while the API port accepted them.
 
 The engine report, `GET /actuator/engine` on 8081: `{ apiVersion, runningShows, idleForMs,
-showRanSinceStart, shows: [{ showId, visitor, runningForMs }], stats }`. `idleForMs` is the time
-since the last show ended, or since start if none has run, and 0 while one runs. It is a duration,
-so the Durable Object's clock and the container's never need to agree.
+showRanSinceStart, shows: [{ showId, visitor, runningForMs }], endedShows: [{ showId, visitor,
+ranForMs, endedForMs }], stats }`. `idleForMs` is the time since the last show ended, or since start
+if none has run, and 0 while one runs. It is a duration, so the Durable Object's clock and the
+container's never need to agree. `endedShows` (added after M6's review) lists the shows that ended in
+the last 10 minutes, how long each ran (creation to end) and how long ago it ended, so the Durable
+Object ends each visitor's show time when the show ended. Before it, the object knew only that a
+show was no longer listed, and ended it at that report, up to its alarm's minute late: in the review's
+dev run, 13.0 s more show time than the engine's end. Ten minutes is longer than the object goes
+without a report while the engine runs (its alarm reads one every minute, and three failures in a row
+stop the engine). A show that ends while a report is made can be in both lists; it has ended.
 
 As built in M5 (`dev.seatrush.engine.report.EngineReportEndpoint`, an actuator endpoint exposed with
 health and nothing else):
@@ -1597,14 +1607,31 @@ health and nothing else):
      idle 5 min (2 min if no show has run since the wake); no request for a show for 10 min,
      whatever the report says; three failed reports in a row; 3 h awake today; a drain that is
      over.
+  4. takes nothing about idleness (the first rule and a drain's end) from a report that a
+     `POST /shows` overlapped: one on its way to the engine when the report is asked for, or one
+     that starts or ends before the decision. Added after M6's review. The input gate is open while
+     the object waits for the container, so a Join and the alarm interleave; the engine lists a show
+     only once it has made it (its rows first, then its place in memory), and a report answered just
+     before that says no show runs. Acting on it stopped the engine under a show it had just made:
+     the visitor got `201`, then `404 show_not_found`, against "no show is cut short by a drain" and
+     D23. The object counts such requests in memory (no request outlives the instance), and a Join
+     counts itself, after checking for a stop and a drain once more, with nothing in between that
+     the alarm could run in. A report asked for later lists the show. The alarm then looks again
+     a second later. The stops that do not rest on the report's idleness (the budget, the 10-minute
+     rule, three failed reports, a drain's 30 minutes) are not put off.
 - Every request repeats the budget and uptime checks and, if the container is running and
   `getAlarm()` returns null, sets the alarm again. The guards therefore hold even if the alarm
   stops for good after 6 failed retries.
 - Draining: after 45 min of continuous uptime, after a deploy changes the image
   (`ctx.container.inspect()` shows an image other than `ctx.container.images.engine`), or when the
   engine answers another API version, the Durable Object takes no new shows on this container
-  (`503 engine_restarting`). It stops the container once no show runs, or 30 min later at the
-  latest, so no show is cut short by a drain. The next request starts a fresh container.
+  (`503 engine_restarting`). It stops the container once no show has run for a minute, or 30 min
+  later at the latest, so no show is cut short by a drain. The next request starts a fresh
+  container. The minute was added after M6's review: the drain stopped the container at the first
+  alarm whose report showed no show running, and an ended show's result lives only as long as the
+  container, so an alarm between a show's end and the page's next poll (once a second) lost the
+  result (`404`). A page still open has polled within a minute; the engine itself takes a page
+  silent for 60 s as gone (D21). The alarm runs at that minute's end.
 - Stopping: `ctx.container.signal(15)`, then `destroy()` if it is still running 10 s later.
 - The stats copy: `GET /engine/stats` is answered from the last engine report. It is refreshed at
   most every 5 s, and only while some show has had a request in the last minute. Stats requests
@@ -1620,6 +1647,16 @@ health and nothing else):
   `destroy()` at 10 s. In local development the HTTP transport keeps its belief that the engine runs
   in SQLite as well, because workerd evicts idle objects, and believes it only while the open wake
   was seen within the inactivity timeout (Section 13).
+- Each visitor's shows, as fixed after M6's review. A show runs from the `201`'s arrival to the
+  engine's end of it (`endedShows`); a show the object never counted is added from the report's own
+  times; an engine that lists no ended shows (an old container during a deploy) has a show ended at
+  the first report that no longer lists it, as before. A report does not end a show the object
+  counted at or after the moment it asked for that report, which may predate the show. A `201` read
+  after its container exited (a crash, or a stop the engine finished the request through: Spring
+  Boot 4.2 shuts down gracefully by default) counts as a show of that hour, ended with its container:
+  it was left running for good, and its visitor's show time grew with the clock until another wake's
+  first report. A readiness answer that arrives after the wake was stopped for its 90 s does not mark
+  it ready or count it as a measured wake.
 
 ### What the visitor sees meanwhile
 
@@ -1662,7 +1699,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Instance size | `basic`: 1/4 vCPU, 1 GiB, 4 GB disk (D4) | `ctx.container.start()` |
 | Sleep when idle | The engine reports running shows; stop 5 min after the last show ended, 2 min after a wake with no show, and after 10 min with no show request whatever the report says. Status and stats requests never count. Platform `setInactivityTimeout` 5 min as the last layer (D23) | Durable Object |
 | The alarm itself | `try`/`finally` always sets the next alarm; every request re-arms a missing one; the budget and uptime are worked out from stored intervals on every request; `monitor()` records exits | Durable Object |
-| Continuous uptime | After 45 min, drain: no new shows, stop when none runs, 30 min later at the latest | Durable Object |
+| Continuous uptime | After 45 min, drain: no new shows, stop a minute after the last show ended, 30 min later at the latest | Durable Object |
 | Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
 | Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
@@ -2163,7 +2200,13 @@ the wake cap, the stats copy, the HTTP transport across an eviction and after a 
 and the Worker and the object together), `engine-ports` (which transport, and the ports each
 reaches) and `cpu` (the measurement behind `limits.cpu_ms`, Section 13). They do not run workerd:
 `wrangler dev` against the dev engine covers that (`TASKS.md`, "Verified in M6"), and M9 the
-platform.
+platform. Added in M6's review: `ReviewShowCreationRace` (the reviewer's four tests) and, in
+`engine-host`, tests that hold one request to a container port (`holdPort` in the fakes: the engine
+answers at once and the answer waits, or the request waits before the engine sees it) while the
+alarm or a Join runs, so the interleavings the input gate allows run in order: a Join on its way
+while the alarm decides an idle stop or a drain's, a report answered before a show was made, a
+readiness answer after the wake's 90 s, a `201` after the container's exit; and the drain's minute
+and the exact end of a show.
 
 ### Load test (D33, D34)
 

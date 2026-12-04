@@ -5,7 +5,7 @@
 // Object's clock.
 
 import { dayStartMs, overlapToday } from "./days";
-import type { Interval } from "./host-rules";
+import type { EndedShowFacts, Interval, RunningShowFacts } from "./host-rules";
 
 export type WakeKind = "prewake" | "show" | "found";
 
@@ -65,6 +65,11 @@ export class HostStore {
     return row ? wakeOf(row) : null;
   }
 
+  wake(id: number): WakeRow | null {
+    const row = this.rows("SELECT * FROM wakes WHERE id = ?", id)[0];
+    return row ? wakeOf(row) : null;
+  }
+
   insertWake(kind: WakeKind, now: number): WakeRow {
     const row = this.rows("INSERT INTO wakes (started_ms, seen_ms, kind) VALUES (?, ?, ?) RETURNING *", now, now, kind)[0];
     if (!row) throw new Error("the wake was not stored");
@@ -114,36 +119,62 @@ export class HostStore {
 
   // Shows counted for visitors (D25).
 
-  /** Counts a show the engine created for a visitor (its `201`, not a replay). */
-  countShow(showId: string, visitor: string, now: number): void {
+  /**
+   * Counts a show the engine created for a visitor (its `201`, not a replay). `wakeEndedMs` is the end of its
+   * container's awake interval when the `201` is read after the container exited (M6's review): the show ended
+   * by then, so it is counted with no show time rather than as running for good.
+   */
+  countShow(showId: string, visitor: string, now: number, wakeEndedMs: number | null = null): void {
     this.sql.exec(
-      "INSERT INTO visitor_shows (show_id, visitor, started_ms, seen_ms) VALUES (?, ?, ?, ?) ON CONFLICT (show_id) DO NOTHING",
-      showId, visitor, now, now);
+      `INSERT INTO visitor_shows (show_id, visitor, started_ms, ended_ms, seen_ms) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (show_id) DO NOTHING`,
+      showId, visitor, now, wakeEndedMs === null ? null : Math.max(wakeEndedMs, now), now);
   }
 
   /**
-   * The engine report's running shows: each is marked running and seen now (a show the Durable Object
-   * did not count, say after an eviction, is added from its running time); a show that was running and is
-   * no longer reported has ended now. Returns how many ended.
+   * The engine report's shows, read at `now` from a request sent at `askedAt`. Each running show is marked
+   * running and seen now (a show the Durable Object did not count, say after an eviction, is added from its
+   * running time). Each show the report lists as ended ends when the engine says it did (added after M6's
+   * review; it ended at the report that no longer listed it, up to the alarm's minute later), and is added
+   * from its own times if the object never counted it. A show still open that the report does not list at all
+   * ends now (an engine that lists no ended shows, or one ended before the engine's 10 minutes of them),
+   * unless it was counted at or after `askedAt`: the report may have been answered before that show existed
+   * (M6's review). Returns how many shows ended.
    */
-  applyRunningShows(shows: readonly { showId: string; visitor: string | null; runningForMs: number }[], now: number): number {
-    const reported = new Set<string>();
-    for (const show of shows) {
+  applyReportedShows(running: readonly RunningShowFacts[], ended: readonly EndedShowFacts[] | null, now: number,
+    askedAt: number): number {
+    const open = new Map(this.rows("SELECT show_id, started_ms FROM visitor_shows WHERE ended_ms IS NULL")
+      .map((row) => [String(row.show_id), num(row.started_ms)]));
+    const listed = new Set<string>();
+    for (const show of running) {
       if (show.visitor === null) continue;
-      reported.add(show.showId);
+      listed.add(show.showId);
       this.sql.exec(
         `INSERT INTO visitor_shows (show_id, visitor, started_ms, seen_ms) VALUES (?, ?, ?, ?)
          ON CONFLICT (show_id) DO UPDATE SET seen_ms = excluded.seen_ms, ended_ms = NULL`,
         show.showId, show.visitor, now - show.runningForMs, now);
     }
-    let ended = 0;
-    for (const row of this.rows("SELECT show_id FROM visitor_shows WHERE ended_ms IS NULL")) {
-      const showId = String(row.show_id);
-      if (reported.has(showId)) continue;
-      this.sql.exec("UPDATE visitor_shows SET ended_ms = ? WHERE show_id = ?", now, showId);
-      ended++;
+    let endedCount = 0;
+    for (const show of ended ?? []) {
+      if (show.visitor === null) continue;
+      listed.add(show.showId);
+      const endedMs = now - show.endedForMs;
+      const known = this.rows("SELECT ended_ms FROM visitor_shows WHERE show_id = ?", show.showId)[0];
+      if (known === undefined) {
+        this.sql.exec("INSERT INTO visitor_shows (show_id, visitor, started_ms, ended_ms, seen_ms) VALUES (?, ?, ?, ?, ?)",
+          show.showId, show.visitor, endedMs - show.ranForMs, endedMs, now);
+        endedCount++;
+      } else if (known.ended_ms === null || num(known.ended_ms) > endedMs) {
+        if (known.ended_ms === null) endedCount++;
+        this.sql.exec("UPDATE visitor_shows SET ended_ms = MAX(started_ms, ?) WHERE show_id = ?", endedMs, show.showId);
+      }
     }
-    return ended;
+    for (const [showId, startedMs] of open) {
+      if (listed.has(showId) || startedMs >= askedAt) continue;
+      this.sql.exec("UPDATE visitor_shows SET ended_ms = ? WHERE show_id = ?", now, showId);
+      endedCount++;
+    }
+    return endedCount;
   }
 
   /** The container has stopped: every show still running ended then. */

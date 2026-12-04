@@ -112,5 +112,8 @@ describe("CPU per invocation (limits.cpu_ms)", () => {
       expect(limit, `${file} limits.cpu_ms`).toBeGreaterThanOrEqual(LIMIT_MARGIN * dearest);
     }
     expect(configuredCpuMs("wrangler.dev.jsonc")).toBe(configuredCpuMs("wrangler.jsonc"));
-  });
+    // Its own time limit (added in M6's review): with another program busy on the development machine, its 11,000
+    // runs, warm-ups included, took longer than Vitest's default of 5 s, and the test failed with nothing wrong in
+    // what it measures (TASKS.md, "Found in M6").
+  }, 30_000);
 });

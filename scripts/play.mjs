@@ -12,8 +12,11 @@
 //                       report before the show, once it runs, and after it has ended
 //   --example <file>    save the state polled just after the staged 202 there, pretty-printed (the
 //                       shared/state.example.json of Section 12)
-//   --secrets <file>    write the visitor hash, buyer token and idempotency keys used there, so a log
-//                       can be searched for them (keep the file out of git: .tools/ is ignored)
+//   --secrets <file>    write the X-Visitor it sent, the buyer token and the idempotency keys used
+//                       there, so a log can be searched for them (keep the file out of git: .tools/
+//                       is ignored). Through the Worker its X-Visitor is dropped, so the file's
+//                       "visitor" is not the hash the system used: put the Durable Object's (its
+//                       visitor_shows table) in its place before searching (M6's review)
 //
 // It talks to the engine directly as the Durable Object does, so it sends X-Engine-Api: 1 and its
 // own X-Visitor (a random, hash-like value); through the Worker (M6) those headers are dropped by
@@ -221,7 +224,8 @@ async function play(baseUrl) {
 
   if (secretsPath) {
     writeFileSync(secretsPath, `${JSON.stringify({ visitor, buyerToken: token, keys }, null, 2)}\n`);
-    log(`wrote the visitor hash, the buyer token and ${keys.length} keys to ${secretsPath}`);
+    log(`wrote its X-Visitor (the visitor hash only when it talks to the engine directly), the buyer token and ` +
+      `${keys.length} keys to ${secretsPath}`);
   }
   for (const { what, ok } of checks) log(`${ok ? "ok    " : "FAILED"} ${what}`);
   if (checks.some(({ ok }) => !ok)) process.exitCode = 1;

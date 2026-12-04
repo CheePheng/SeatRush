@@ -1,6 +1,7 @@
 package dev.seatrush.engine.show;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -39,7 +40,8 @@ import org.springframework.stereotype.Service;
  *
  * <p>Once a show has ended, the engine keeps an {@link EndedShow} of it until the container sleeps,
  * so its page can still read the result and its actions answer {@code show_ended}. The engine report
- * ({@link #report}) says which shows run and how long the engine has been idle (D23).
+ * ({@link #report}) says which shows run, which ended in the last 10 minutes and when, and how long the
+ * engine has been idle (D23).
  */
 @Service
 public class ShowService implements DisposableBean {
@@ -71,6 +73,13 @@ public class ShowService implements DisposableBean {
 	public record RunningShow(UUID showId, @Nullable String visitor, long runningForMs) {
 	}
 
+	/**
+	 * A show that has ended, as the engine report lists it for {@link #ENDED_SHOWS_LISTED_FOR} (Section 9;
+	 * added after M6's review): how long it ran, from its creation to its end, and how long ago it ended.
+	 */
+	public record ShowEnd(UUID showId, @Nullable String visitor, long ranForMs, long endedForMs) {
+	}
+
 	/** Counts since the engine started, for the engine report's {@code stats}. */
 	public record Stats(long uptimeMs, long showsStarted, long showsEnded, long buyers, long secondTicketsRefused,
 			long seatRequests, @Nullable Long seatRequestP95Ms) {
@@ -78,7 +87,20 @@ public class ShowService implements DisposableBean {
 
 	/** The engine report's show part (Section 9, D23). */
 	public record Report(int runningShows, long idleForMs, boolean showRanSinceStart, List<RunningShow> shows,
-			Stats stats) {
+			List<ShowEnd> endedShows, Stats stats) {
+	}
+
+	/**
+	 * How long the engine report lists a show after its end. The Durable Object counts each visitor's show time
+	 * from the report (D25), and without the end's time it could only end a show at the first report that no
+	 * longer listed it, up to its alarm's minute late (M6's review). Ten minutes is longer than it goes without
+	 * a report while the engine runs: its alarm reads one every minute, and three failures in a row stop the
+	 * engine.
+	 */
+	static final Duration ENDED_SHOWS_LISTED_FOR = Duration.ofMinutes(10);
+
+	/** A show's end, kept for the report: the end on the service's wall clock. */
+	private record EndedAt(UUID showId, @Nullable String visitor, long ranForMs, long endedWallNanos) {
 	}
 
 	private final SeatService seats;
@@ -98,6 +120,9 @@ public class ShowService implements DisposableBean {
 
 	/** The visitor (their salted hash, {@code X-Visitor}) of each running show the API created. */
 	private final ConcurrentMap<UUID, String> visitors = new ConcurrentHashMap<>();
+
+	/** The shows ended in the last {@link #ENDED_SHOWS_LISTED_FOR}, for the engine report. */
+	private final ConcurrentMap<UUID, EndedAt> recentEnds = new ConcurrentHashMap<>();
 
 	/** Creations one at a time: the cap and the one-show-per-visitor rule are checked with nothing in between. */
 	private final ReentrantLock creating = new ReentrantLock();
@@ -258,9 +283,18 @@ public class ShowService implements DisposableBean {
 		this.showsEnded.incrementAndGet();
 		this.endedBuyers.addAndGet(show.buyersPlaced());
 		this.endedSecondTickets.addAndGet(record.counters().secondTicketsRefused());
-		this.lastEndedWallNanos = this.wall.nanos();
+		long now = this.wall.nanos();
+		this.lastEndedWallNanos = now;
+		long ranForMs = TimeUnit.NANOSECONDS.toMillis(show.clock().wall().nanos() - show.createdWallNanos());
+		forgetOldEnds(now);
+		this.recentEnds.put(show.id(), new EndedAt(show.id(), this.visitors.get(show.id()), ranForMs, now));
 		this.visitors.remove(show.id());
 		this.shows.remove(show.id());
+	}
+
+	private void forgetOldEnds(long now) {
+		long listedFor = ENDED_SHOWS_LISTED_FOR.toNanos();
+		this.recentEnds.values().removeIf((end) -> now - end.endedWallNanos() >= listedFor);
 	}
 
 	private static long newSeed() {
@@ -284,8 +318,10 @@ public class ShowService implements DisposableBean {
 
 	/**
 	 * The engine report's show part (Section 9): the shows running (until their end-of-show check is
-	 * done, so idleness counts the end's work too), how long since the last one ended (or since the
-	 * start if none has run; 0 while one runs), and counts since the start.
+	 * done, so idleness counts the end's work too), the shows that ended in the last
+	 * {@link #ENDED_SHOWS_LISTED_FOR} with when (a show that ends while the report is made can be in both
+	 * lists: it has ended), how long since the last one ended (or since the start if none has run; 0 while
+	 * one runs), and counts since the start.
 	 */
 	public Report report() {
 		long now = this.wall.nanos();
@@ -299,13 +335,20 @@ public class ShowService implements DisposableBean {
 			buyers += show.buyersPlaced();
 			secondTickets += show.counters().secondTicketsRefused();
 		}
+		forgetOldEnds(now);
+		List<ShowEnd> ends = new ArrayList<>();
+		for (EndedAt end : this.recentEnds.values()) {
+			ends.add(new ShowEnd(end.showId(), end.visitor(), end.ranForMs(),
+					TimeUnit.NANOSECONDS.toMillis(Math.max(0, now - end.endedWallNanos()))));
+		}
 		long lastEnded = this.lastEndedWallNanos;
 		long idleSince = (lastEnded >= 0) ? lastEnded : this.startedWallNanos;
 		long idleForMs = running.isEmpty() ? TimeUnit.NANOSECONDS.toMillis(now - idleSince) : 0;
 		SeatRequestTimes times = this.services.seatRequestTimes();
 		Stats stats = new Stats(TimeUnit.NANOSECONDS.toMillis(now - this.startedWallNanos), this.showsStarted.get(),
 				this.showsEnded.get(), buyers, secondTickets, times.count(), times.p95Ms());
-		return new Report(running.size(), idleForMs, this.showsStarted.get() > 0, List.copyOf(running), stats);
+		return new Report(running.size(), idleForMs, this.showsStarted.get() > 0, List.copyOf(running),
+				List.copyOf(ends), stats);
 	}
 
 	/** The engine stops: every running show stops at once (its database goes with the container, D6). */

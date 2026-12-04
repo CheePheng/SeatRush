@@ -56,13 +56,20 @@ export interface StopInput {
   readonly report: ReportFacts | null;
   /** When a drain began (Section 9), or null. */
   readonly drainSinceMs: number | null;
+  /**
+   * Whether a `POST /shows` was on its way to the engine while the report was read, or still is: the engine may
+   * have made a show that the report, answered before it, does not list (M6's review). Its idleness then says
+   * nothing, and the next alarm reads a report again.
+   */
+  readonly showMayBeStarting: boolean;
 }
 
 /**
  * Whether to stop the container now, and why (D23, D24, Section 9). In order: the budget's 3 h, a wake
  * not ready after 90 s; then, once ready, three failed reports in a row, 10 minutes with no request for a
- * show whatever the report says, no show running and the engine idle 5 minutes (2 if no show has run
- * since the wake), a drain with no show running, and a drain 30 minutes old.
+ * show whatever the report says; then, from a report that no show request overlapped, a drain once no show
+ * has run for a minute, and no show running with the engine idle 5 minutes (2 if no show has run since the
+ * wake); and a drain 30 minutes old.
  */
 export function decideStop(input: StopInput): StopReason | null {
   if (input.awakeTodayMs >= HOST.budgetStopsAtMs) return "budget";
@@ -72,9 +79,9 @@ export function decideStop(input: StopInput): StopReason | null {
   if (input.failedReports >= HOST.failedReportsStop) return "reports_failed";
   const lastShowRequest = Math.max(input.lastShowRequestMs ?? input.wakeStartedMs, input.wakeStartedMs);
   if (input.now - lastShowRequest >= HOST.noShowRequestStopMs) return "no_show_requests";
-  const report = input.report;
+  const report = input.showMayBeStarting ? null : input.report;
   if (report !== null && report.runningShows === 0) {
-    if (input.drainSinceMs !== null) return "drained";
+    if (input.drainSinceMs !== null && report.idleForMs >= HOST.drainGraceMs) return "drained";
     if (report.showRanSinceStart && report.idleForMs >= HOST.idleStopMs) return "idle";
     if (!report.showRanSinceStart && report.idleForMs >= HOST.idleStopNoShowMs) return "idle_no_show";
   }
@@ -128,6 +135,7 @@ export function nextAlarmAt(input: DueInput): number {
     if (report !== null && report.runningShows === 0) {
       const limit = report.showRanSinceStart ? HOST.idleStopMs : HOST.idleStopNoShowMs;
       due.push(report.atMs + (limit - report.idleForMs));
+      if (input.drainSinceMs !== null) due.push(report.atMs + (HOST.drainGraceMs - report.idleForMs));
     }
   }
   return Math.max(now + 1_000, Math.min(...due));
@@ -142,10 +150,29 @@ export function median(values: readonly number[]): number | null {
   return Math.round(((sorted[middle - 1] ?? 0) + (sorted[middle] ?? 0)) / 2);
 }
 
+/** A running show as the engine report lists it. */
+export interface RunningShowFacts {
+  readonly showId: string;
+  readonly visitor: string | null;
+  readonly runningForMs: number;
+}
+
+/** A show that ended in the last 10 minutes, as the engine report lists it (added after M6's review). */
+export interface EndedShowFacts {
+  readonly showId: string;
+  readonly visitor: string | null;
+  /** From the show's creation to its end. */
+  readonly ranForMs: number;
+  /** How long ago it ended: a duration, so the two clocks never need to agree. */
+  readonly endedForMs: number;
+}
+
 /** The engine report (Section 9), checked field by field: anything else is a failed report. */
 export interface EngineReport extends ReportFacts {
   readonly apiVersion: number;
-  readonly shows: readonly { readonly showId: string; readonly visitor: string | null; readonly runningForMs: number }[];
+  readonly shows: readonly RunningShowFacts[];
+  /** Null from an engine that does not list ended shows (one from before M6's review, during a deploy). */
+  readonly endedShows: readonly EndedShowFacts[] | null;
   readonly stats: Readonly<Record<string, unknown>>;
 }
 
@@ -159,16 +186,27 @@ export function parseReport(value: unknown): EngineReport {
     const v = body[field];
     return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fail(field);
   };
+  const duration = (show: Record<string, unknown>, field: string): number => {
+    const v = show[field];
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fail(field);
+  };
+  const entries = (field: string): Record<string, unknown>[] => {
+    const list = body[field];
+    if (!Array.isArray(list)) return fail(field);
+    return list.map((entry: unknown) => {
+      if (typeof entry !== "object" || entry === null) return fail(`${field} entry`);
+      const show = entry as Record<string, unknown>;
+      if (typeof show.showId !== "string") fail("showId");
+      if (show.visitor !== null && typeof show.visitor !== "string") fail("visitor");
+      return show;
+    });
+  };
   if (typeof body.showRanSinceStart !== "boolean") fail("showRanSinceStart");
-  if (!Array.isArray(body.shows)) fail("shows");
-  const shows = (body.shows as unknown[]).map((entry) => {
-    if (typeof entry !== "object" || entry === null) return fail("shows entry");
-    const show = entry as Record<string, unknown>;
-    if (typeof show.showId !== "string") fail("showId");
-    if (show.visitor !== null && typeof show.visitor !== "string") fail("visitor");
-    if (typeof show.runningForMs !== "number" || show.runningForMs < 0) fail("runningForMs");
-    return { showId: show.showId as string, visitor: show.visitor as string | null, runningForMs: show.runningForMs as number };
-  });
+  const shows = entries("shows").map((show) => ({ showId: show.showId as string, visitor: show.visitor as string | null,
+    runningForMs: duration(show, "runningForMs") }));
+  const endedShows = body.endedShows === undefined ? null : entries("endedShows").map((show) => ({
+    showId: show.showId as string, visitor: show.visitor as string | null,
+    ranForMs: duration(show, "ranForMs"), endedForMs: duration(show, "endedForMs") }));
   if (typeof body.stats !== "object" || body.stats === null) fail("stats");
   return {
     apiVersion: count("apiVersion"),
@@ -176,6 +214,7 @@ export function parseReport(value: unknown): EngineReport {
     idleForMs: count("idleForMs"),
     showRanSinceStart: body.showRanSinceStart as boolean,
     shows,
+    endedShows,
     stats: body.stats as Record<string, unknown>,
   };
 }

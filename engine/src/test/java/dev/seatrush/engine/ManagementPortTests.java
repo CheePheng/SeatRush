@@ -68,7 +68,7 @@ class ManagementPortTests {
 		HttpResponse<String> report = get(this.managementPort, "/actuator/engine");
 		assertThat(report.statusCode()).isEqualTo(200);
 		assertThat(report.body()).contains("\"apiVersion\":1", "\"runningShows\":", "\"idleForMs\":",
-				"\"showRanSinceStart\":", "\"shows\":", "\"stats\":");
+				"\"showRanSinceStart\":", "\"shows\":", "\"endedShows\":", "\"stats\":");
 		// "/actuator" is the endpoint links page, turned off with discovery.
 		for (String path : List.of("/actuator", "/actuator/info", "/actuator/env", "/actuator/beans",
 				"/actuator/configprops", "/actuator/metrics", "/actuator/loggers", "/actuator/threaddump",

@@ -16,9 +16,12 @@ import org.springframework.stereotype.Component;
  * D23, D37), which the Durable Object's alarm reads to decide when to stop the container, and whose
  * {@code stats} it copies for {@code GET /api/v1/engine/stats}:
  * {@code { apiVersion, runningShows, idleForMs, showRanSinceStart, shows: [{ showId, visitor,
- * runningForMs }], stats }}. {@code idleForMs} is the time since the last show ended, or since the
- * start if none has run, and 0 while one runs; a duration, so the two clocks never need to agree.
- * {@code visitor} is the show's salted visitor hash, for the visitor's show time today (D25).
+ * runningForMs }], endedShows: [{ showId, visitor, ranForMs, endedForMs }], stats }}. {@code idleForMs}
+ * is the time since the last show ended, or since the start if none has run, and 0 while one runs; a
+ * duration, so the two clocks never need to agree. {@code visitor} is the show's salted visitor hash, for
+ * the visitor's show time today (D25). {@code endedShows} (added after M6's review) lists the shows that
+ * ended in the last 10 minutes, how long each ran and how long ago it ended, so the Durable Object ends
+ * each visitor's show when it ended, not at the next report.
  *
  * <p>{@code stats}, since the engine started (M5): shows started and ended, buyers who joined a queue,
  * second tickets refused, seat requests and their 95th percentile in ms ({@link
@@ -54,6 +57,16 @@ public class EngineReportEndpoint {
 			running.add(entry);
 		}
 		body.put("shows", running);
+		List<Map<String, Object>> ends = new ArrayList<>();
+		for (ShowService.ShowEnd end : report.endedShows()) {
+			Map<String, Object> entry = new LinkedHashMap<>();
+			entry.put("showId", end.showId().toString());
+			entry.put("visitor", end.visitor());
+			entry.put("ranForMs", end.ranForMs());
+			entry.put("endedForMs", end.endedForMs());
+			ends.add(entry);
+		}
+		body.put("endedShows", ends);
 		ShowService.Stats counts = report.stats();
 		RuntimeFacts runtime = RuntimeFacts.now();
 		Map<String, Object> stats = new LinkedHashMap<>();

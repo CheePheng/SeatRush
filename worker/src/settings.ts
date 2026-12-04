@@ -22,8 +22,14 @@ export const HOST = {
   failedReportsStop: 3,
   /** Section 9: after this much continuous uptime, drain (no new shows) and restart. */
   uptimeDrainMs: 45 * MINUTE,
-  /** Section 9: a drain stops the container once no show runs, or this long after it began. */
+  /** Section 9: a drain stops the container once no show has run for a minute, or this long after it began. */
   drainMaxMs: 30 * MINUTE,
+  /**
+   * Section 9: "no show runs" for a drain means no show has run for this long (added after M6's review). The page
+   * of a show that just ended polls once a second for its result, which lives only as long as the container; the
+   * engine itself takes a page silent for 60 s as gone (D21's quiet rule).
+   */
+  drainGraceMs: MINUTE,
   /** Section 4, Wake: a wake that is not ready after this long is stopped and logged as failed. */
   wakeTimeoutMs: 90 * SECOND,
   /** Section 9: the alarm's period while waking (readiness probes). */

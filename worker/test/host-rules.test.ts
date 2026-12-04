@@ -62,6 +62,7 @@ function input(overrides: Partial<StopInput>): StopInput {
     failedReports: 0,
     report: { runningShows: 1, idleForMs: 0, showRanSinceStart: true },
     drainSinceMs: null,
+    showMayBeStarting: false,
     ...overrides,
   };
 }
@@ -112,10 +113,28 @@ describe("each stop decision, from engine reports", () => {
     expect(decideStop(input({ ...waking, wakeStartedMs: T0 - 90 * SECOND }))).toBe("wake_timeout");
   });
 
-  it("stops a drain once no show runs, or 30 minutes after it began", () => {
-    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(10 * SECOND) }))).toBe("drained");
+  it("stops a drain once no show has run for a minute, or 30 minutes after it began", () => {
+    // A minute, not at once (changed after M6's review): the page of the show that just ended polls once a second.
+    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(10 * SECOND) }))).toBeNull();
+    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(MINUTE - 1) }))).toBeNull();
+    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(MINUTE) }))).toBe("drained");
+    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(10 * MINUTE, false) }))).toBe("drained");
     expect(decideStop(input({ drainSinceMs: T0 - 30 * MINUTE + 1 }))).toBeNull();
     expect(decideStop(input({ drainSinceMs: T0 - 30 * MINUTE }))).toBe("drained");
+  });
+
+  it("takes nothing about idleness from a report that a show request overlapped", () => {
+    // Added after M6's review: a POST /shows in flight while the report was read may have made a show it does not
+    // list, so neither the idle stops nor a drain's stop may act on it.
+    const starting = { showMayBeStarting: true };
+    expect(decideStop(input({ ...starting, report: idle(5 * MINUTE) }))).toBeNull();
+    expect(decideStop(input({ ...starting, report: idle(2 * MINUTE, false) }))).toBeNull();
+    expect(decideStop(input({ ...starting, drainSinceMs: T0 - MINUTE, report: idle(10 * MINUTE) }))).toBeNull();
+    // The rules that do not rest on the report's idleness still stop the engine.
+    expect(decideStop(input({ ...starting, awakeTodayMs: 3 * HOUR }))).toBe("budget");
+    expect(decideStop(input({ ...starting, report: null, failedReports: 3 }))).toBe("reports_failed");
+    expect(decideStop(input({ ...starting, lastShowRequestMs: T0 - 10 * MINUTE }))).toBe("no_show_requests");
+    expect(decideStop(input({ ...starting, drainSinceMs: T0 - 30 * MINUTE }))).toBe("drained");
   });
 });
 
@@ -144,6 +163,9 @@ describe("when the alarm runs next", () => {
     expect(nextAlarmAt({ ...due, wakeStartedMs: T0 - 44 * MINUTE - 30 * SECOND })).toBe(T0 + 30 * SECOND);
     expect(nextAlarmAt({ ...due, drainSinceMs: T0 - 29 * MINUTE - 45 * SECOND })).toBe(T0 + 15 * SECOND);
     expect(nextAlarmAt({ ...due, stoppingSinceMs: T0 - 9 * SECOND })).toBe(T0 + SECOND);
+    // During a drain, a minute after the last show ended (added after M6's review).
+    expect(nextAlarmAt({ ...due, drainSinceMs: T0 - 10 * MINUTE, lastReport: { ...idle(20 * SECOND), atMs: T0 } }))
+      .toBe(T0 + 40 * SECOND);
   });
 
   it("never runs sooner than 1 s from now", () => {
@@ -162,10 +184,21 @@ describe("the typical wake and the engine report", () => {
   it("refuses a report that is not the engine's", () => {
     const good = { apiVersion: 1, runningShows: 0, idleForMs: 5, showRanSinceStart: false, shows: [], stats: {} };
     expect(parseReport(good).runningShows).toBe(0);
+    const ended = { showId: "s", visitor: "v", ranForMs: 50_000, endedForMs: 3_000 };
     for (const bad of [null, "text", { ...good, runningShows: -1 }, { ...good, showRanSinceStart: "no" },
       { ...good, shows: [{ showId: 1, visitor: null, runningForMs: 1 }] }, { ...good, stats: null },
-      { ...good, idleForMs: Number.NaN }]) {
+      { ...good, idleForMs: Number.NaN }, { ...good, endedShows: "none" }, { ...good, endedShows: [null] },
+      { ...good, endedShows: [{ ...ended, endedForMs: -1 }] }, { ...good, endedShows: [{ ...ended, ranForMs: "50" }] },
+      { ...good, endedShows: [{ ...ended, visitor: 7 }] }]) {
       expect(() => parseReport(bad)).toThrow();
     }
+  });
+
+  it("reads the shows that ended, and takes a report without them for an engine from before M6's review", () => {
+    const good = { apiVersion: 1, runningShows: 0, idleForMs: 5, showRanSinceStart: true, shows: [], stats: {} };
+    const ended = [{ showId: "s", visitor: "v", ranForMs: 50_000, endedForMs: 3_000 },
+      { showId: "c", visitor: null, ranForMs: 10, endedForMs: 0 }];
+    expect(parseReport({ ...good, endedShows: ended }).endedShows).toEqual(ended);
+    expect(parseReport(good).endedShows).toBeNull();
   });
 });
