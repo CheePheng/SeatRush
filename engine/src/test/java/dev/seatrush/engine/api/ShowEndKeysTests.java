@@ -15,6 +15,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
+import static dev.seatrush.engine.api.ApiClient.assertCode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -96,17 +97,14 @@ class ShowEndKeysTests {
 		assertThat(leaveAgain.status()).isEqualTo(200);
 		assertThat(leaveAgain.header("Idempotency-Replayed")).isEqualTo("true");
 		assertThat(leaveAgain.body()).isEqualTo(leave.body());
-		assertThat(otherSeat.status()).isEqualTo(422);
-		assertThat(otherSeat.code()).isEqualTo("idempotency_key_reused");
-		assertThat(away.status()).isEqualTo(410);
-		assertThat(away.code()).isEqualTo("show_ended");
+		assertCode(otherSeat, 422, "idempotency_key_reused");
+		assertCode(away, 410, "show_ended");
 		assertThat(away.json().path("endReason").asString()).isEqualTo("visitor_left");
 		assertThat(away.header("Idempotency-Replayed")).isNull();
 		assertThat(awayAgain.status()).isEqualTo(410);
 		assertThat(awayAgain.header("Idempotency-Replayed")).isEqualTo("true");
 		assertThat(awayAgain.body()).isEqualTo(away.body());
-		assertThat(pay.status()).isEqualTo(410);
-		assertThat(pay.code()).isEqualTo("show_ended");
+		assertCode(pay, 410, "show_ended");
 		assertThat(pay.json().path("endReason").asString()).isEqualTo("visitor_left");
 		assertThat(payments(holdId)).as("payments for the hold").isZero();
 	}
@@ -146,8 +144,7 @@ class ShowEndKeysTests {
 				+ "; the result " + result);
 
 		assertThat(stillEnding).as("the show was still ending when Try again came").isTrue();
-		assertThat(newKey.status()).isEqualTo(410);
-		assertThat(newKey.code()).isEqualTo("show_ended");
+		assertCode(newKey, 410, "show_ended");
 		assertThat(tryAgain.status()).as(tryAgain.body()).isEqualTo(201);
 		assertThat(tryAgain.json().path("paymentId").asString()).isEqualTo(paymentId);
 		assertThat(tryAgain.json().path("settledBy").asString()).isEqualTo("retry");

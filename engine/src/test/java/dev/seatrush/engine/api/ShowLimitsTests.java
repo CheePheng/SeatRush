@@ -16,6 +16,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
+import static dev.seatrush.engine.api.ApiClient.assertCode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -71,14 +72,13 @@ class ShowLimitsTests {
 		ApiClient.Answer full = this.api.createAnswer("limits-visitor-c", key);
 		System.out.println("limits: a third visitor's show: " + full.status() + " " + full.body() + " Retry-After "
 				+ full.header("Retry-After"));
-		assertThat(full.status()).isEqualTo(503);
-		assertThat(full.code()).isEqualTo("server_full");
+		assertCode(full, 503, "server_full");
 		assertThat(full.json().path("running").asInt()).isEqualTo(2);
 		assertThat(full.json().path("max").asInt()).isEqualTo(2);
 		assertThat(full.json().path("retryAfterSeconds").asInt()).isEqualTo(10);
 		assertThat(full.header("Retry-After")).isEqualTo("10");
 		// A 5xx leaves the key free: the same request, retried, is refused again rather than replayed.
-		assertThat(this.api.createAnswer("limits-visitor-c", key).code()).isEqualTo("server_full");
+		assertCode(this.api.createAnswer("limits-visitor-c", key), 503, "server_full");
 
 		// The first visitor again: their running show ends, and this one takes its slot.
 		ApiClient.Show second = this.api.create("limits-visitor-a");
@@ -87,7 +87,7 @@ class ShowLimitsTests {
 		System.out.println("limits: the first show's result " + replaced.path("result"));
 		assertThat(replaced.path("phase").asString()).isEqualTo("ended");
 		assertThat(replaced.path("result").path("endReason").asString()).isEqualTo("replaced");
-		assertThat(this.api.post(first, "skip", null).code()).isEqualTo("show_ended");
+		assertCode(this.api.post(first, "skip", null), 410, "show_ended");
 		assertThat(this.api.state(second, 0).json().path("phase").asString()).isEqualTo("doors");
 
 		assertThat(this.api.post(second, "leave", null).status()).isEqualTo(200);

@@ -1,7 +1,7 @@
 # TASKS
 
-Last updated: 2026-12-04 (M5 reviewed and fixed; its play run, like M1's and M3's checks, ran on
-another port than 8080, which another program still holds; M6 next).
+Last updated: 2026-12-04 (M5 reviewed a second time and fixed; its play run, like M1's and M3's
+checks, ran on another port than 8080, which another program still holds; M6 next).
 
 ## Status
 
@@ -192,18 +192,110 @@ another port than 8080, which another program still holds; M6 next).
   also found five minor ones: the 2 KB test passed for the wrong reason, two sentences of the entry
   above were wrong, the quiet test could fail by timing, a hold extension could race with `away`,
   and the log checker missed compressed IPv6 addresses (details under "Review of M5"). Each was
-  reproduced here first, then fixed with a test that fails on the code before the fix:
+  reproduced here first (the quiet test's timing with a scratch test under `.tools/`, not kept),
+  then fixed; each fix of the engine or a script came with a test that fails on the code before it:
   `PackagedJarIT` starts the jar in `verify`; the key decides before the show's step, and a pay
   request to a show that is over takes no new payment and makes no new charge; the visitor's hold
   extension takes the lock of the pause's shifts; the checker uses Node's own IPv6 parser and has
-  tests of its own. Also closed: the third review of M3, never recorded until now, whose four tests
-  M4 and M5 ran and counted but never committed. Each was shown to fail on a copy of the code
-  without what it guards, and all four are committed ("Third review of M3"); the counts above that
-  included them now say so. All of M5's "Done when" checks were run again on the fixed code
-  (Verified in M5): 240 tests and 1 integration test, 0 failures; `play.mjs` again on 18080, since
-  another program still holds `127.0.0.1:8080`. Next: M6.
+  tests of its own. The two wrong sentences were corrected, with no test, and the quiet test's fix
+  changed the test itself. (Until M5's second review, item 3, this entry said that each was fixed
+  "with a test that fails on the code before the fix".) Also closed: the third review of M3, never
+  recorded until now, whose four tests M4 and M5 ran and counted but never committed. Each was shown
+  to fail on a copy of the code without what it guards, and all four are committed ("Third review of
+  M3"); the counts above that included them now say so. All of M5's "Done when" checks were run
+  again on the fixed code (Verified in M5): 240 tests and 1 integration test, 0 failures; `play.mjs`
+  again on 18080, since another program still holds `127.0.0.1:8080`. Next: M6.
+- 2026-12-04: M5 reviewed a second time and fixed. The review re-ran every check on a clean build
+  (all passed again) and found the first review's seven findings fixed, but failed M5 on one
+  must-fix problem: `away` pushed the visitor's hold with no busy mark, so the conductor could find
+  the hold's time up from its old end and send the visitor back to choosing while the database kept
+  the seat held for them for 3 more minutes (D19). It also found three minor ones: three codes were
+  checked without their `type` and media type, though M5's record said otherwise; the entry above
+  overstated its tests; and `play.mjs` could exit 0 with no ticket (details under "Second review of
+  M5"). Each was reproduced here first. The must-fix is fixed at its root: every statement that
+  moves the visitor's hold's end runs with the visitor marked busy until its end is in memory, and a
+  pay request's `hold_expired` sends the visitor back to choosing only when nothing else of theirs
+  is running. Checking the other paths that push or end a hold found the same end state three more
+  ways (the push of a hold made while away, and a pay request racing the away's push or the
+  visitor's extension); `HoldShiftRaceTests` shows each and fails on the code before the fix, as
+  does the review's test, kept as written. The three codes are now checked in full, the entry above
+  is corrected, and `play.mjs` fails a run with no ticket (`scripts/tests/play.test.mjs`, which
+  fails on the script before the fix). All of M5's "Done when" checks were run again on the fixed
+  code (Verified in M5): 245 tests and 1 integration test, 0 failures; `play.mjs` again on 18080,
+  since another program still holds `127.0.0.1:8080`. Next: M6.
 
 ### Verified in M5
+
+After M5's second review, on the code as fixed and committed with it: runs of 2026-12-04 from 14:24
+to 14:44, on the same machine and in the same conditions as M5's record below. Every "Done when"
+item was run again.
+
+- `.\mvnw.cmd -B -o clean verify`, started 14:24:58: BUILD SUCCESS, 245 tests (Surefire) and 1
+  (Failsafe), 0 failures. Maven's "Total time: 06:31 min", 394.16 s wall clock (`Measure-Command`),
+  finished 14:31:32. No "terminating connection" line, and no `postgres` process left (looked at
+  14:32:05). The 245: the 240 of the block below and 5 new: `HoldShiftRaceTests` 3 (3.797 s) and the
+  review's `ReviewAwayPushAtHoldEndTests` 2 (2.218 s); `ApiContractTests` (6, 27.29 s),
+  `ShowLimitsTests` (4, 0.945 s), `ShowEndKeysTests` (2, 4.317 s) and `CrowdRoutesTests` (1, 1.861
+  s) changed. The 1: `PackagedJarIT` (14.93 s): `Start-Class`
+  `dev.seatrush.engine.EngineApplication`, health `UP`, "Started EngineApplication in 4.049 seconds
+  (process running for 4.554)". M4's seeded in-process show in the same build: `sold_out`, sold 432,
+  every check 0, `outOfOrderAdmissions` 0, `checkComplete` true; the visitor's place 178, skip at
+  4,000 ms, turn at 18,663 ms; 36,304 ms from creating the show to the checked result. PostgreSQL
+  logged 2,689 `ERROR:` lines, all from tests at work: 2,620 `seats_one_hold_per_buyer`, 61
+  `tickets_one_per_payment`, 4 `tickets_one_per_buyer`, 1 `tickets_one_per_seat`, 1
+  `payments_one_live_per_hold`, the planted deadlock and `BuyerRowLockTests`' `NOWAIT` refusal.
+  `ReviewReconcilerRetryTests`: 3 tries, gaps [284, 244] ms.
+- `node --test "scripts/tests/*.test.mjs"` (14:32:25 to 14:32:30): 25 tests, 25 pass: the 23 before
+  and the 2 of `play.test.mjs`.
+- Contract tests (the first item): in that build, `ApiContractTests`, `ShowLimitsTests`,
+  `CrowdRoutesTests`, `ShowEndKeysTests` and `ReviewReplayAfterEndTests`, as below; every code they
+  check now with its status, `type` and `application/problem+json` ("Second review of M5", item 2).
+- Ports (the second): `ManagementPortTests` (4) and `PortTests` (3) in that build, as below.
+- `node scripts/play.mjs http://localhost:18080 --report http://localhost:8081 --example
+  .tools/m5r2-state.example.json --secrets .tools/m5r2-play-secrets.json` against `.\mvnw.cmd -B -o
+  spring-boot:test-run "-Dspring-boot.run.arguments=--server.port=18080"` (8080 was still held by
+  another program at 14:34:57 and at 14:43:58). The dev engine: "Started EngineApplication in 4.845
+  seconds (process running for 13.653)" at 14:39:23. The run, 14:39:45 to 14:40:22: show seed
+  546781; the visitor's place 205 (202 ahead, estimate 16,833 ms, `gate_rate`; first estimate 17,000
+  ms); skip `200 {"speed":8}`; the turn at 21,990 ms of show time; the suggested seat 64 held (`201`
+  in 28 ms, until 142,016 ms); pay `202` after 4,022 ms (`bank_timeout`, `staged: true`); the same
+  key `201` after 19 ms: ticket `Y7J-C16` (row C seat 16, Front centre), `chargeCount` 1,
+  `recoveredFromTimeout` true, `settledBy` retry, `retryFoundCharge` true; ended at 48,885 ms; 31
+  polls, which saw 863 seat changes and 437 admissions. The result: `sold_out`, sold 432,
+  `secondTicketsRefused` 0, `seatLedgerMismatches` 0, `chargedTwice` 0,
+  `chargesWithoutTicketOrRefund` 0, `ticketsWithoutOneCharge` 0, `outOfOrderAdmissions` 0,
+  `checkComplete` true. Its ten checks (one more since item 4 of the second review: "a ticket was
+  bought") printed `ok`, exit code 0. `shared/state.example.json` was not rewritten: the state's
+  shape did not change (the same 57 paths of keys and value types).
+- The limits in real time on that dev engine, 14:40:38 to 14:43:01 (the second review's script,
+  copied under `.tools/` with only its first comment changed, not kept; the JUnit tests are the kept
+  checks), 18 checks ok: `POST /shows` without `X-Engine-Api` `503 engine_restarting` (`Retry-After:
+  10`), and one over 2 KB `400`; visitors A and B `201`, the report then `runningShows` 2 and
+  `idleForMs` 0; a third visitor `503 server_full` (`running` 2, `max` 2, `retryAfterSeconds` 10,
+  `Retry-After: 10`, problem details); A again `201`, and A's first show's state `ended` with
+  `replaced`, read 4 ms later; B's `leave` `200`. A show never polled left the engine report 60,346
+  ms after its create answered (the report read every second), `quiet`. A's second show: seat 14
+  held with 119,986 ms left, `away` (`pauseLeftWallMs` 180,000), then still running 120,383 ms after
+  the away answered, with no request to it; the first poll: phase `held`, `paused` false, 119,979 ms
+  left (7 ms less: the time between that state and the `away`, as before); a second `away` offered
+  59,614 ms; then `leave`: `visitor_left`, sold 431, every check 0, `checkComplete` true.
+- The engine report: `play.mjs` read `runningShows` 0 and `idleForMs` 23,127 before its show, 1 and
+  0 with it, 0 and 2,793 after; the limits run read 0 and 19,865 at its start, 2 and 0 with two
+  shows, then 0 with `idleForMs` 1,143, 6,175, 11,203 and 16,236, 5 s apart (`showsStarted` 5,
+  `showsEnded` 5).
+- The log: `node scripts/check-log.mjs .tools/m5r2-dev-engine.log .tools/m5r2-play-secrets.json
+  --from "The first API request"` (14:43:23): 11 lines from the first request to the end of the
+  limits run, 10 of them log lines (the designed first-request address, and the shows' ending and
+  end lines); none of the 8 values searched for, no other IP address, no line per request. The same
+  with the limits run's values, one file per visitor (16 values each: a visitor hash, a token, its
+  mac and the run's 13 keys; its 5 visitor hashes and 4 tokens all searched): nothing found. The
+  whole log (134 lines) adds only the embedded PostgreSQL's own listen addresses, as before.
+- The dev engine was stopped by the process id of its JVM (14:43:43; Maven's JVM and its `cmd` then
+  ended by themselves), and its PostgreSQL with `pg_ctl stop -m fast` on its own data directory
+  (14:43:50); no `postgres` process was left (looked at 14:43:58).
+- `.\mvnw.cmd -B -o -pl engine -Pnative package -DskipTests` (14:44:14 to 14:44:37, after the dev
+  engine had stopped): BUILD SUCCESS, `process-aot` generating
+  `EngineApplication__ApplicationContextInitializer`, as in "Review of M5", item 1.
 
 After M5's review, on the code as fixed and committed with it: runs of 2026-12-04 from 09:46 to
 09:57, on the same machine and in the same conditions as M5's record below. Every "Done when" item
@@ -298,7 +390,9 @@ of 4 seats, no bots) on a wall clock moved by hand, with the shipped limits (`AR
 
 - Every engine route and every engine code of Section 5's table, over HTTP on random ports
   (`ApiContractTests`, `ShowLimitsTests`, `CrowdRoutesTests`; each code checked with its status,
-  `type` and `application/problem+json`). Routes: `POST /shows` (`201`, and its replay with
+  `type` and `application/problem+json`, except `payment_in_progress`, `show_ended` and
+  `server_full`, checked for their status and code only until M5's second review, item 2, which
+  made this true). Routes: `POST /shows` (`201`, and its replay with
   `Idempotency-Replayed: true` and the same token made again), `GET /state` (the cursor: `0` at
   create, `1` after the visitor's admission with `admitted: [[3000,1]]`, `2` after their hold with
   `changes: [[3000,2,"held"]]`, nothing again from `2`), `skip` (`200 {speed: 8}`, the visitor kept in
@@ -492,6 +586,68 @@ fixes stopped at 08:57, leaving uncommitted changes for item 2 (`ShowsController
    and 09:30, and again at 09:57); without the hex-digit rule 22 pass and the banner fails. M5's dev log with `--from "The first API
    request"` still holds only the designed line; the whole log, only the embedded PostgreSQL's two
    listen-address lines, as M5 found.
+
+### Second review of M5 (2026-12-04): each problem reproduced, then fixed
+
+An independent review re-ran every "Done when" check of M5 on a clean build (all passed again) and
+found the seven findings of the first review fixed, but failed M5 on one must-fix problem; it also
+found three minor ones. Each was reproduced here first, on HEAD (e9af8b5) or on a copy of it under
+`.tools/` (`git archive HEAD`), then fixed. All times +08:00, on this machine, PowerShell after `.
+.\scripts\env.ps1`.
+
+1. Must-fix: the away's push raced with the conductor (D19, `ARCHITECTURE.md` 6.1, "As built in M5":
+   memory keeps the end the database has). `away()` decided the push under the show's lock, then ran
+   it (the database's `PUSH_HOLD` first, memory second) with no busy mark on the visitor. In
+   between, the conductor found the hold's time up from the old end in memory, found the hold
+   standing (`HOLD_STANDING` does not read the end) and sent the visitor back to choosing: memory
+   then had no hold, while the database kept the seat held for them until the pushed end, 3 minutes
+   on, so every new hold of theirs answered `already_holding` and nobody else could buy the seat.
+   Reproduced on HEAD (14:05:53 to 14:06:26) with the review's `ReviewAwayPushAtHoldEndTests`: 2
+   tests, 1 failure, with the review's numbers (held until 20,500; away at 20,499 ms; the database's
+   end 200,500; after the away, phase `turn` with no hold; seat 1 `HELD` until 200,500; a hold on
+   seat 2 `AlreadyHolding`); its control passed. Checking the other paths that move or end a hold
+   found the same end state three more ways, each shown by a new test in `HoldShiftRaceTests`: the
+   push of a hold made while away (`pushIfAway`) had no busy mark either (its push held up after its
+   statement while show time passes the hold's own end); and a pay request answered `hold_expired`
+   sent the visitor back to choosing at once, while the away's push, or the visitor's extension (a
+   race there since M4), having read show time 1 ms before the hold's end, waited for the seat's row
+   and then moved the end on in the database (the test's transaction keeps the row locked `FOR
+   UPDATE`; in the engine a statement can wait so for a connection or another transaction's lock).
+   Fixed in `LiveShow`: every statement that moves the visitor's hold's end runs with the visitor
+   marked busy, from the lock section that decides it (so before it reads show time) until its end
+   is in memory (`shiftVisitorHold`: the away's push, the push of a hold made while away and the
+   pull at the first poll; the extension had its mark already); and a pay request's `hold_expired`
+   sends an HTTP buyer back to choosing only when nothing else of theirs is running and the hold's
+   end in memory has passed, otherwise the conductor decides at its next look. On HEAD's copy
+   (14:18:41 to 14:19:09) the review's test and `HoldShiftRaceTests`: 5 tests, 4 failures, the four
+   races, each `expected: "held"` but was `"turn"` (the control passed); on a copy with the busy
+   marks only (14:19:09 to 14:19:37): 2 failures, the two pay-request races; on the fix (14:17:36 to
+   14:18:16, with `ExtendWhileAwayTests`): 6 tests, 0 failures, and after each race the visitor
+   holds the seat with the database's end in memory (200,500 after the away's push and after the
+   push of a hold made while away, 40,500 after the extension). The pull is marked busy by the same
+   rule, though while it runs memory has the later end, so no test fails without that mark.
+   `ARCHITECTURE.md` 6.1 ("As built in M5") and Section 12 say so. The review's test is kept as
+   written.
+2. Minor: M5's record below said each code was checked "with its status, `type` and
+   `application/problem+json`", but `payment_in_progress`, `show_ended` and `server_full` were
+   checked for their status and code only (the engine's answers were right). Fixed in the tests: the
+   check (`assertCode`) moved to `ApiClient`, and `ApiContractTests`, `ShowLimitsTests`,
+   `ShowEndKeysTests` and `CrowdRoutesTests` use it for every code they check. The five API classes
+   (14:21:35 to 14:22:46): 15 tests, 0 failures. `ARCHITECTURE.md` Section 12 had the same sentence;
+   both now say what changed.
+3. Minor: the Status entry "M5 reviewed and fixed" said each problem was "fixed with a test that
+   fails on the code before the fix"; item 4 of "Review of M5" (two sentences) has no test, and item
+   5 was reproduced with a scratch test that was not kept, its fix changing the test itself.
+   Corrected in place, with a note.
+4. Minor: `scripts/play.mjs` could exit 0 with no ticket. If the show ended before the visitor paid
+   (a sell-out while waiting with `--no-skip`), its four payment checks were never added, and "the
+   state's ticket is the one bought" compared two missing tickets. Reproduced at 14:23:00 with the
+   review's stand-in engine (a scratch script): no ticket, four `ok` lines, exit code 0. Fixed: a
+   check "a ticket was bought", and the comparison needs a ticket. New:
+   `scripts/tests/play.test.mjs` (2 tests, each with a stand-in engine served by the test;
+   `PLAY_SCRIPT` runs them on another copy): on HEAD's script (14:24:23 to 14:24:28) 1 pass (a whole
+   show, the control) and 1 fail (exit code 0, expected 1); on the fix (14:24:08) 2 pass; the
+   review's stand-in again (14:24:33): "FAILED a ticket was bought", exit code 1.
 
 ### Found in M5, for later sessions
 
@@ -2326,10 +2482,10 @@ Done when:
 
 ### M5. HTTP API v1, the management port and a full show over HTTP
 
-Built and checked 2026-12-04 (Status, "Verified in M5", "Found in M5"), then reviewed and fixed the
-same day ("Review of M5"). One check could not run as written: `node scripts/play.mjs
-http://localhost:8080` ran against the dev engine on 18080, because another program still holds
-`127.0.0.1:8080`; rerun it on 8080 when the port is free.
+Built and checked 2026-12-04 (Status, "Verified in M5", "Found in M5"), then reviewed twice and
+fixed the same day ("Review of M5", "Second review of M5"). One check could not run as written:
+`node scripts/play.mjs http://localhost:8080` ran against the dev engine on 18080, because another
+program still holds `127.0.0.1:8080`; rerun it on 8080 when the port is free.
 
 Do: the endpoints, payloads and error codes of `ARCHITECTURE.md` Section 5 (problem details,
 idempotency on every `POST` under `/shows`, HMAC buyer tokens with nothing stored, `/state` with

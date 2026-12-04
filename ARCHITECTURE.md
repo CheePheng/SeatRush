@@ -637,7 +637,22 @@ with the shipped limits, and a live run on the dev engine repeated them in real 
   the end the database has. (Added after M5's review: an away whose push ran between an extension's
   statement and its write to memory lost the push in memory, and at the extension's end, within the
   pause, the conductor sent the visitor back to choosing while the database held the seat for them;
-  `ExtendWhileAwayTests`.)
+  `ExtendWhileAwayTests`.) Each of these statements also runs with the visitor marked busy, from
+  before it reads show time until its end is in memory, and nothing ends the hold in memory from an
+  end that one of them is moving: the conductor leaves a busy buyer's hold alone, and a pay request
+  answered `hold_expired` sends an HTTP buyer back to choosing only when nothing else of theirs is
+  running and the hold's end in memory has passed (otherwise the conductor decides at its next look,
+  from the end then in memory). (Added after M5's second review: the away's push ran with no busy
+  mark, so in the hold's last moment the conductor sent the visitor back to choosing from the old
+  end while the database kept the seat held for them until the pushed end, 3 minutes on, and every
+  new hold of theirs answered `already_holding`; `ReviewAwayPushAtHoldEndTests`. Checking the other
+  paths that move or end a hold found the same end state three more ways: the push of a hold made
+  while away, which had no busy mark either; and a pay request that found the hold run out while the
+  away's push, or the visitor's extension (so since M4), had read show time just before the hold's
+  end and then waited for the seat's row, a connection or another transaction's lock, before moving
+  the end on; `HoldShiftRaceTests`. The pull at the first poll is marked busy as well, by the same
+  rule; while it runs memory has the later end, so it could only make the conductor late, and no
+  test fails without its mark.)
 - HTTP buyers. The conductor follows every HTTP buyer's hold as it followed the visitor's (6.1 above):
   the visitor, or a crowd's buyers (Section 12). A crowd's buyer joins through `joinCrowd`: their row
   is written first, then they wait in the waiting room, or, once the doors are open, the conductor
@@ -2037,6 +2052,14 @@ carrier threads, as the engine does (Surefire's `argLine`; `ShippedSettingsTests
   statement while the page goes away: the hold's end in memory is the pushed end the database has,
   the visitor still holds the seat past the extension's end within the pause, and the first poll
   gives the hold what it had left at the away), the same way.
+- From M5's second review: the review's `ReviewAwayPushAtHoldEndTests`, kept as written (the away's
+  push held up after its statement with 1 ms of the hold left, while show time passes the old end
+  and the conductor looks; and a control without the look), and `HoldShiftRaceTests`: a hold made
+  while away, its push held up the same way while show time passes the hold's own end; and a pay
+  request answered `hold_expired` while the away's push, or the visitor's extension, read show time
+  1 ms before the hold's end and waits for the seat's row, which a transaction of the test's keeps
+  locked (`FOR UPDATE`). In each, the visitor still holds the seat the database holds for them, with
+  the database's end in memory.
 
 ### The API tests as built (M5)
 
@@ -2051,10 +2074,11 @@ minutes of pause.
   refused while the payment is open, the retry's `201` and its replay, the payment's status, the ticket
   in the state, `leave`, an action after the end, the result), with a search of the test log during
   it; and every engine code of Section 5's table, each with its status, `type` and
-  `application/problem+json`. Other buyers' holds are planted in the seat rows; `internal_error` comes
-  from a route of the test context that throws (`ApiTestConfiguration.FailingRoute`). Also the crowd
-  routes' `404` without their profile, and the shape of `shared/state.example.json` against a real
-  answer.
+  `application/problem+json` (`ApiClient.assertCode`; until M5's second review,
+  `payment_in_progress`, `show_ended` and `server_full` were checked for their status and code
+  only). Other buyers' holds are planted in the seat rows; `internal_error` comes from a route of
+  the test context that throws (`ApiTestConfiguration.FailingRoute`). Also the crowd routes' `404`
+  without their profile, and the shape of `shared/state.example.json` against a real answer.
 - `ShowLimitsTests`: a third show (`server_full`), a second show of one visitor (`replaced`), quiet
   after 60 s without a poll (not at 59.9 s; the end is awaited on the show's result, not by polling,
   since a poll handled before the show's next look would start the 60 s again: M5's review), away for

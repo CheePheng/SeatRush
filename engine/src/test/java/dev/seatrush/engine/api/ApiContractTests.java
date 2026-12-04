@@ -29,6 +29,7 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
+import static dev.seatrush.engine.api.ApiClient.assertCode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -140,8 +141,7 @@ class ApiContractTests {
 		assertThat(paying.path("you").path("payment").path("staged").asBoolean()).isTrue();
 
 		ApiClient.Answer release = this.api.post(show, "holds/" + holdId + "/release", null);
-		assertThat(release.status()).isEqualTo(409);
-		assertThat(release.code()).isEqualTo("payment_in_progress");
+		assertCode(release, 409, "payment_in_progress");
 
 		ApiClient.Answer captured = this.api.post(show, "payments", payBody, payKey);
 		assertThat(captured.status()).as(captured.body()).isEqualTo(201);
@@ -179,8 +179,7 @@ class ApiContractTests {
 		assertThat(leave.status()).isEqualTo(200);
 		assertThat(leave.json().path("endReason").asString()).isEqualTo("visitor_left");
 		ApiClient.Answer afterEnd = this.api.post(show, "away", null);
-		assertThat(afterEnd.status()).isEqualTo(410);
-		assertThat(afterEnd.code()).isEqualTo("show_ended");
+		assertCode(afterEnd, 410, "show_ended");
 		assertThat(afterEnd.json().path("endReason").asString()).isEqualTo("visitor_left");
 
 		JsonNode ended = this.api.awaitState(show, (state) -> !state.path("result").isNull());
@@ -498,13 +497,6 @@ class ApiContractTests {
 		if (!sameKind) {
 			differences.add(path + ": " + expected.getNodeType() + " against " + actual.getNodeType());
 		}
-	}
-
-	private static void assertCode(ApiClient.Answer answer, int status, String code) {
-		assertThat(answer.status()).as(answer.body()).isEqualTo(status);
-		assertThat(answer.code()).as(answer.body()).isEqualTo(code);
-		assertThat(answer.header("Content-Type")).startsWith("application/problem+json");
-		assertThat(answer.json().path("type").asString()).isEqualTo("/api/v1/problems/" + code);
 	}
 
 	/** Waits until the pay request has recorded its payment, so it holds its key. */

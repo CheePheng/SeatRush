@@ -208,7 +208,11 @@ public final class LiveShow implements Bot.Stage {
 		/** When the conductor last asked how this crowd buyer's paying hold stands, in show time. */
 		long paymentCheckAtMs = NEVER;
 
-		/** Actions in progress: the conductor leaves a busy buyer's turn and hold alone. */
+		/**
+		 * Actions in progress, and since M5's second review the statements that move the visitor's hold's
+		 * end for a pause ({@link #shiftVisitorHold}): the conductor leaves a busy buyer's turn and hold
+		 * alone, and a pay request's {@code hold_expired} does not end the hold while another is running.
+		 */
 		int busy;
 
 		@Nullable BuyerOutcome outcome;
@@ -292,7 +296,7 @@ public final class LiveShow implements Bot.Stage {
 	/**
 	 * Serializes the pushes and pulls of the visitor's hold for a pause (M5), and the visitor's hold
 	 * extensions (after M5's review), each a statement run outside the show's lock; nothing takes the
-	 * show's lock and then waits for this one.
+	 * show's lock and then waits for this one. Each also runs with the visitor marked busy.
 	 */
 	private final ReentrantLock pauseShifts = new ReentrantLock();
 
@@ -888,7 +892,8 @@ public final class LiveShow implements Bot.Stage {
 	 * ahead by the pause left, so neither the sweeper nor another buyer can take the seat meanwhile; the
 	 * turn, which lives in memory, stops counting. The first poll after this ({@link #polled}) restores
 	 * what was left of both and counts the pause used. A page hidden again while already away changes
-	 * nothing. A crowd show's buyers have no page: for them this does nothing.
+	 * nothing. A crowd show's buyers have no page: for them this does nothing. The push runs with the
+	 * visitor marked busy, decided under the lock ({@link #shiftVisitorHold}).
 	 * @return the pause left, ms of wall time, counted from now
 	 */
 	public long away(UUID buyerId) {
@@ -925,13 +930,14 @@ public final class LiveShow implements Bot.Stage {
 						&& !buyer.holdPushed && left > 0) {
 					push = buyer.holdId;
 					pushMs = left;
+					buyer.busy++;
 				}
 			}
 			finally {
 				this.lock.unlock();
 			}
 			if (push != null) {
-				pushVisitorHold(push, pushMs);
+				shiftVisitorHold(push, pushMs, true);
 			}
 		}
 		finally {
@@ -979,28 +985,20 @@ public final class LiveShow implements Bot.Stage {
 					buyer.paused = false;
 					buyer.turnEndsAtMs = now + Math.max(0, buyer.turnLeftMs - over);
 				}
-				if (buyer.holdPushed && buyer.holdId != null) {
+				if (buyer.holdPushed && buyer.holdId != null && this.pauseLeftAtAwayMs - used > 0) {
 					// Pushed by the pause left (at the away, or less for a hold that came later): what the
 					// pause did not use goes back, so the hold has what it had left when it was paused.
 					pull = buyer.holdId;
 					pullMs = this.pauseLeftAtAwayMs - used;
+					buyer.busy++;
 				}
 				buyer.holdPushed = false;
 			}
 			finally {
 				this.lock.unlock();
 			}
-			if (pull != null && pullMs > 0) {
-				OptionalLong until = this.services.seats().pullHold(this.seats, buyer.id, pull, pullMs);
-				this.lock.lock();
-				try {
-					if (until.isPresent() && pull.equals(buyer.holdId)) {
-						buyer.heldUntilMs = until.getAsLong();
-					}
-				}
-				finally {
-					this.lock.unlock();
-				}
+			if (pull != null) {
+				shiftVisitorHold(pull, pullMs, false);
 			}
 		}
 		finally {
@@ -1299,7 +1297,16 @@ public final class LiveShow implements Bot.Stage {
 		}
 	}
 
-	/** The buyer's step after a pay request's answer. Called with the lock held. */
+	/**
+	 * The buyer's step after a pay request's answer (this request's busy mark already ended). Called with
+	 * the lock held. A {@code hold_expired} sends an HTTP buyer back to choosing only when nothing else of
+	 * theirs is running and the hold's end in memory has passed; otherwise the conductor decides at its
+	 * next look, once nothing of theirs is running, from the end then in memory, which is the database's.
+	 * Added after M5's second review: an extension or a pause's push whose show time was read before this
+	 * request found the hold run out, but whose statement ran after (waiting for a connection or a row
+	 * lock), moved the hold's end on in the database, while this answer had already sent the buyer back to
+	 * choosing ({@code HoldShiftRaceTests}).
+	 */
 	private void afterPayment(Buyer buyer, UUID holdId, int status, @Nullable JsonNode body) {
 		String paymentId = text(body, "paymentId");
 		if (paymentId != null) {
@@ -1325,12 +1332,14 @@ public final class LiveShow implements Bot.Stage {
 		}
 		else if (status == 409 && "hold_expired".equals(text(body, "code")) && ownHold) {
 			// Back to choosing with a new turn (6.3); a bot leaves instead.
-			this.holding.remove(buyer);
-			if (buyer.http()) {
-				backToChoosing(buyer, this.clock.nowMs());
-			}
-			else {
+			long now = this.clock.nowMs();
+			if (!buyer.http()) {
+				this.holding.remove(buyer);
 				done(buyer, BuyerOutcome.HOLD_LOST);
+			}
+			else if (buyer.busy == 0 && now >= buyer.heldUntilMs) {
+				this.holding.remove(buyer);
+				backToChoosing(buyer, now);
 			}
 		}
 	}
@@ -1416,32 +1425,56 @@ public final class LiveShow implements Bot.Stage {
 					return;
 				}
 				pushMs = pauseLeftLocked(this.wall.nanos());
+				if (pushMs <= 0) {
+					return;
+				}
+				theVisitor.busy++;
 			}
 			finally {
 				this.lock.unlock();
 			}
-			if (pushMs > 0) {
-				pushVisitorHold(holdId, pushMs);
-			}
+			shiftVisitorHold(holdId, pushMs, true);
 		}
 		finally {
 			this.pauseShifts.unlock();
 		}
 	}
 
-	/** Pushes the visitor's hold's end ahead. Called with {@link #pauseShifts} held, not the show's lock. */
-	private void pushVisitorHold(UUID holdId, long pushMs) {
+	/**
+	 * Pushes the visitor's hold's end ahead ({@code push}) or pulls it back, then writes the new end to
+	 * memory and ends the busy mark in one step under the lock. Called with {@link #pauseShifts} held, not
+	 * the show's lock, and with the visitor marked busy by the caller, under the lock that decided the
+	 * shift, so before the statement reads show time. Until the new end is in memory, the conductor
+	 * leaves the hold alone, and a pay request's {@code hold_expired} leaves it to the conductor
+	 * ({@link #afterPayment}): neither ends the hold from the end that memory has while the statement
+	 * moves the database's. Added after M5's second review: the away's push ran with no busy mark, so in
+	 * the hold's last moment the conductor sent the visitor back to choosing from the old end while the
+	 * database kept the seat held for them until the pushed end, 3 minutes on
+	 * ({@code ReviewAwayPushAtHoldEndTests}, {@code HoldShiftRaceTests}).
+	 */
+	private void shiftVisitorHold(UUID holdId, long shiftMs, boolean push) {
 		Buyer theVisitor = Objects.requireNonNull(this.visitor);
-		OptionalLong until = this.services.seats().pushHold(this.seats, theVisitor.id, holdId, pushMs);
-		this.lock.lock();
+		OptionalLong until = OptionalLong.empty();
 		try {
-			if (until.isPresent() && holdId.equals(theVisitor.holdId)) {
-				theVisitor.heldUntilMs = until.getAsLong();
-				theVisitor.holdPushed = true;
-			}
+			until = push ? this.services.seats().pushHold(this.seats, theVisitor.id, holdId, shiftMs)
+					: this.services.seats().pullHold(this.seats, theVisitor.id, holdId, shiftMs);
 		}
 		finally {
-			this.lock.unlock();
+			this.lock.lock();
+			try {
+				theVisitor.busy--;
+				if (until.isPresent() && holdId.equals(theVisitor.holdId)) {
+					theVisitor.heldUntilMs = until.getAsLong();
+					if (push) {
+						theVisitor.holdPushed = true;
+					}
+				}
+				// A stop that passed the visitor over while this ran (a request of theirs ended meanwhile).
+				applyStop(theVisitor);
+			}
+			finally {
+				this.lock.unlock();
+			}
 		}
 	}
 

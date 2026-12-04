@@ -15,6 +15,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.test.context.ActiveProfiles;
 
+import static dev.seatrush.engine.api.ApiClient.assertCode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -43,8 +44,7 @@ class CrowdRoutesTests {
 	void aCrowdShowsBuyersJoinWaitAndBuy() throws Exception {
 		ApiClient api = new ApiClient(this.apiPort, this.json);
 		ApiClient.Answer bad = api.post("/api/v1/test/crowds", null, null, "{\"seats\":6}");
-		assertThat(bad.status()).as(bad.body()).isEqualTo(400);
-		assertThat(bad.code()).isEqualTo("invalid_request");
+		assertCode(bad, 400, "invalid_request");
 
 		ApiClient.Answer created = api.post("/api/v1/test/crowds", null, null, "{\"seats\":8}");
 		System.out.println("crowd: created " + created.status() + " " + created.body());
@@ -102,8 +102,8 @@ class CrowdRoutesTests {
 		assertThat(paid.json().path("chargeCount").asInt()).isEqualTo(1);
 		assertThat(api.state(buyer, 0).json().path("you").path("outcome").asString()).isEqualTo("ticket");
 		// A crowd's buyer cannot end its show; nor can they skip.
-		assertThat(api.post(buyer, "leave", null).code()).isEqualTo("not_your_turn");
-		assertThat(api.post(buyers.get(1), "skip", null).code()).isEqualTo("not_in_queue");
+		assertCode(api.post(buyer, "leave", null), 409, "not_your_turn");
+		assertCode(api.post(buyers.get(1), "skip", null), 409, "not_in_queue");
 
 		show.endEarly(LiveShow.REPLACED);
 		JsonNode ended = api.awaitState(buyer, (state) -> !state.path("result").isNull());

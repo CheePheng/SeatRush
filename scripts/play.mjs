@@ -20,7 +20,8 @@
 // its allowlist and set there. POSTs carry the base URL's own Origin, as the game's would.
 // The exit code is 1 if the show did not end with a ticket, chargeCount 1, recoveredFromTimeout
 // true, settledBy "retry" and a result with secondTicketsRefused 0, chargedTwice 0 and
-// checkComplete true.
+// checkComplete true; so also if the show ended before the visitor paid (a sell-out while waiting
+// with --no-skip), which until M5's second review passed with no ticket.
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -210,7 +211,8 @@ async function play(baseUrl) {
   log(`${polls} polls; ${seen.changes} seat changes and ${seen.admitted} admissions seen in the stream`);
   if (!result) throw new Error("the show did not end in time");
   log(`result ${JSON.stringify(result)}`);
-  check("the state's ticket is the one bought", state.you.ticket?.ticketId === ticket?.ticketId);
+  check("a ticket was bought", Boolean(ticket?.ticketId));
+  check("the state's ticket is the one bought", Boolean(ticket?.ticketId) && state.you.ticket?.ticketId === ticket.ticketId);
   check("secondTicketsRefused 0", result.secondTicketsRefused === 0);
   check("chargedTwice 0", result.chargedTwice === 0);
   check("checkComplete true", result.checkComplete === true);

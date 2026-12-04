@@ -13,6 +13,8 @@ import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 /**
  * An HTTP client for the API tests: talks to the engine directly, as the Durable Object does, so it
  * sends {@code X-Engine-Api: 1} itself, and {@code X-Visitor} on {@code POST /shows}.
@@ -30,6 +32,18 @@ final class ApiClient {
 			return this.headers.firstValue(name).orElse(null);
 		}
 
+	}
+
+	/**
+	 * Checks a problem answer (Section 5, "Errors"): its status and {@code code}, its content type
+	 * {@code application/problem+json}, and the problem's {@code type}. Shared by the API tests since
+	 * M5's second review, which found three codes checked for their status and code only.
+	 */
+	static void assertCode(Answer answer, int status, String code) {
+		assertThat(answer.status()).as(answer.body()).isEqualTo(status);
+		assertThat(answer.code()).as(answer.body()).isEqualTo(code);
+		assertThat(answer.header("Content-Type")).startsWith("application/problem+json");
+		assertThat(answer.json().path("type").asString()).isEqualTo("/api/v1/problems/" + code);
 	}
 
 	/** A show the client created: its id, the visitor's buyer id and token. */
