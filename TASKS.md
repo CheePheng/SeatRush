@@ -1,7 +1,8 @@
 # TASKS
 
-Last updated: 2026-12-06 (the five problems of M6's fourth review are fixed, under "Fourth review of
-M6"; M7 next, and the earlier reviews' minors are to be closed before its first public push).
+Last updated: 2026-12-06 (M6's fifth review passed it, with two should-fix and two minor left open
+under "Fifth review of M6"; M7 next, and those and the earlier reviews' minors are to be closed
+before its first public push).
 
 ## Status
 
@@ -337,8 +338,9 @@ M6"; M7 next, and the earlier reviews' minors are to be closed before its first 
   nothing depends on it (the engine's code did not change). The stats refresh's three untested
   behaviours have tests. A limit's `Retry-After` is the earliest the refusal may end: a minute at
   most when Joins not counted yet tip the count (the day's refusal had the same flaw, found while
-  fixing the hour's). `ARCHITECTURE.md` describes the second review's counted-twice corner. The
-  review's three tests are committed with 12 new ones; on 16087e8's `worker/src` 11 of the 156
+  fixing the hour's). (Added after M6's fifth review: neither this nor the minute apart above holds
+  in every case; see "Fifth review of M6", items 1 and 2, both open.) `ARCHITECTURE.md` describes
+  the second review's counted-twice corner. The review's three tests are committed with 12 new ones; on 16087e8's `worker/src` 11 of the 156
   Vitest tests fail, and each of 10 removals (the fix's parts, and the three behaviours) fails at
   least the test written for it. `ARCHITECTURE.md` Sections 5, 6.4, 9, 10 and 12 say what changed
   and why (details under "Fourth review of M6"). All of M6's "Done when" checks were run again: 156
@@ -346,6 +348,18 @@ M6"; M7 next, and the earlier reviews' minors are to be closed before its first 
   `wrangler dev`, `play.mjs` played a whole show (the dev engine again on 18080), the idle stop came
   5 minutes after the show's end, and the log check with the object's own hash found none of the 8
   values. Next: M7.
+- 2026-12-06: M6 reviewed a fifth time (on 763f98d): passed. The review re-ran every check on a
+  clean build (all matched: the engine's 248 tests and 1 integration test, 156 Vitest tests, 0
+  failures; a whole show through `wrangler dev`, the dev engine again on 18080) and found the fourth
+  round's fixes and its change to the model test sound. It reported two should-fix and two minor
+  problems, left open, since this session's two fix rounds were used (details under "Fifth review of
+  M6"): the alarm's three failed reports can still come less than a minute apart when a planned stop
+  is put off before its alarm runs; the day's refusal can say 00:00 UTC for a refusal that ends at
+  the next report; two branches of the `Retry-After` rule have no test; and the docs describe the
+  limits' inexact cases for the hour only. The first two make sentences of the entry above, and of
+  the fourth review's fixes 1 and 4, untrue in a corner; those are marked. The review's tests stay
+  untracked until they are fixed (run here: 2 of 2 fail on 763f98d). Next: M7; close these four,
+  with the earlier reviews' minors, before its first public push.
 
 ### Verified in M6
 
@@ -1091,8 +1105,10 @@ Fixed:
    well (a test has a Join meet the drain while reports fail). Only a stop that needs no report (3
    h, the 10-minute rule, a drain's 30 minutes) comes sooner, and `decideStop` now checks those
    before the three failed reports, so that alarm records the stop under its own rule and a
-   `reports_failed` stop always rests on reads a minute apart. The behaviour changed, not the
-   wording: Section 9 says "a minute apart", which is now what the alarm does. Its cost: while
+   `reports_failed` stop always rests on reads a minute apart (not when a stop the alarm was
+   planned for is put off before it runs: "Fifth review of M6", item 1, open). The behaviour
+   changed, not the wording: Section 9 says "a minute apart", which is now what the alarm does. Its
+   cost: while
    reports fail, an idle stop or a drain's end waits for the alarm's next good report. The comment
    of `HOST.failedReportsStop` (`settings.ts`) says so.
 2. In the model test, not in the engine. The sales of one reconciler run are independent: a hold has
@@ -1123,7 +1139,8 @@ Fixed:
    Found while fixing it: the day's refusal had the same flaw (a lost Join counted as running since
    it was forwarded can tip 29 min 30 s over the 30 minutes, and the answer said 00:00 UTC). It
    follows the same rule now, its `reopensAt` too: 00:00 UTC once the counted shows alone use up the
-   day, else a minute at most.
+   day, else a minute at most. (Not while a counted show that the engine has already ended still
+   counts as running: "Fifth review of M6", item 2, open.)
 5. `ARCHITECTURE.md` Section 9 ("Joins whose answer was lost") describes the counted-twice corner, and
    Section 10's row names each accepted case, stricter or looser. A test now asserts the corner.
 
@@ -1243,6 +1260,54 @@ Vitest suite was run again then:
   stopped"). At 02:19:22 none of those ids was alive and no process named the run's folders; at
   02:19:26 nothing answered on 8787, 18080, 8081, 8090 or 8080 (Node `fetch`). The two folders this
   run's `wrangler dev` made under `.wrangler/tmp`, and its PostgreSQL's data folder, were removed.
+
+### Fifth review of M6 (2026-12-06): passed; two should-fix and two minor left open
+
+An independent review re-ran every "Done when" check of M6 on a clean build of 763f98d and passed
+M6. Its numbers: the engine's 248 tests and 1 integration test, 0 failures (02:29:06 to 02:34:33);
+156 Vitest tests, the typecheck and the 25 node tests passed; through `wrangler dev`, with the dev
+engine on 18080, `play.mjs` played a whole show (10 checks `ok`, 432 of 432 sold); the dry run
+without the `containers` block gave 66.83 KiB, as recorded; the idle stop came 300.004 s after the
+show's end; the log check found none of the 8 values. The fourth round's claims reproduced exactly
+(11 of the 156 failing on 16087e8's `worker/src`; each of the 10 removals failing its tests). It
+found the change to `SeatModelTests` sound: the sales of one reconciler run are of different seats,
+and the test still catches a missing, extra or wrong sale and any change in one seat's own order.
+It reported four problems, left open: this session allowed two fix rounds, and both were used. The
+first two make sentences of this file untrue in a corner; those are marked (the fourth review's
+Status entry and its fixes 1 and 4), and `ARCHITECTURE.md` Sections 5, 9 and 10 now say what is
+open. The review rated them should-fix, as the earlier reviews rated the same rule and the same
+`Retry-After` flaw; it noted that, read literally, a false claim in this file would make them
+must-fix. Its tests are in `worker/test/ReviewPlannedStopAndDayRefusal.test.ts`, untracked, so not
+among the 156, and failing until problems 1 and 2 are fixed. Run here from PowerShell: that file
+alone, started 03:01:38, 2 tests, 2 failed; the committed tests with that file excluded, started
+03:01:39, 12 files, 156 passed. Logs: `.tools/m6g-review-tests.log`, `.tools/m6g-suite-committed.log`,
+and the review's `.tools/vm6e-*`.
+
+1. Should-fix, open: the alarm's three failed reports are not always a minute apart. After a failed
+   report the alarm is planned for the sooner of a minute later and the stops that need no report
+   (3 h, the 10-minute rule, a drain's 30 minutes), at their times when the alarm is set. If that
+   stop is put off before the alarm runs (a Join puts off the 10-minute rule; by reading the code,
+   00:00 UTC can cancel a planned 3 h stop), the alarm still reads a report, which counts, a second
+   after the failed one. The review's test 1 reads at T0 + 604, 605 and 665 s, and the third read
+   stops the engine as `reports_failed` under a show made at T0 + 604.5 s (`201`, then `404`).
+   Rare: the 10-minute rule falls due while the engine runs only if the engine wrongly reports a
+   show (D23). The review's suggestion: at an alarm less than a minute after a failed read, decide
+   the stops that need no report without reading a report, and set the alarm for the minute.
+2. Should-fix, open: the day's refusal can say 00:00 UTC when it ends at the next report. Until the
+   alarm's next report gives a show's end, the object counts a show the engine has already ended as
+   running. A visitor near their 30 minutes who ends a show and taps Play again before that report
+   is told 00:00 UTC (the review's test 2: `Retry-After` 57560 at 29 min 46 s of true time, 30 min
+   6 s counted), and a Join after the report gets `201`. Normal play, at the end of a visitor's
+   daily allowance. The review's suggestion: while one of the visitor's counted shows is still
+   open, answer as when uncounted Joins tip the count, the sooner of 00:00 UTC and a minute.
+3. Minor, open: two branches of the fourth round's `Retry-After` rule have no test that fails
+   without them: the hour's "or sooner if a counted show leaves the hour first", and the day's cap at
+   00:00 UTC when uncounted Joins tip the count (with each removed alone, all 156 tests passed).
+   Both are correct by reading.
+4. Minor, open: `ARCHITECTURE.md` Sections 9 and 10 describe the limits' inexact cases for the hour
+   only. The day's count is also stricter in two short-lived cases: in the counted-twice corner the
+   show's time counts twice until the Join's `201` is read, and a show the engine has ended counts
+   as running until the next report (the cause of item 2).
 
 ### Found in M6, for later sessions
 
@@ -3662,8 +3727,9 @@ Done when:
 Built and checked 2026-12-04, then reviewed twice, fixed and checked again 2026-12-05; a third
 review passed it, and the one should-fix and three minor it left open were fixed and checked again
 the same day; a fourth review passed it too, and its two should-fix and three minor were fixed and
-checked again on 2026-12-06 (Status, "Verified in M6", "Review of M6", "Second review of M6", "Third
-review of M6", "Fourth review of M6", "Found in M6"). One check could not run as written: the play
+checked again on 2026-12-06; a fifth review passed it, with two should-fix and two minor left open
+(Status, "Verified in M6", "Review of M6", "Second review of M6", "Third review of M6", "Fourth
+review of M6", "Fifth review of M6", "Found in M6"). One check could not run as written: the play
 runs through `wrangler dev` used the dev engine's API on 18080 (management on 8081), because another
 program holds `127.0.0.1:8080`; rerun it with the engine on 8080 when the port is free (the dev
 config's `ENGINE_URL` already points there). In the three re-runs of 2026-12-05 and the one of

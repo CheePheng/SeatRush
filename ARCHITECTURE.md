@@ -543,7 +543,7 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   show was made (Section 9, Joins whose answer was lost). Since M6's fourth review a refusal's
   `Retry-After`, and the day's `reopensAt`, is the earliest the refusal may end: a minute at most
   when such requests tip the count, so a retry then may meet a second `429` that gives the counted
-  shows' time (Section 9).
+  shows' time (Section 9, which also names a corner of the day's answer that is still open).
 
 ## 6. Engine rules and how each guarantee is enforced
 
@@ -1643,7 +1643,10 @@ health and nothing else):
      time it projected had passed, every alarm after a failed read ran a second after the one
      before, and three failed reads a second apart stopped the engine under a show made since the
      copy's report (`201`, then `404`; the review's tests read at T0 + 120, 121 and 122 s, and at
-     310, 311 and 312 s).
+     310, 311 and 312 s). Open since M6's fifth review: if the stop that needs no report, which the
+     alarm was planned for, is put off before that alarm runs (a Join puts off the 10-minute rule;
+     00:00 UTC can cancel the 3 h stop), the alarm still reads a report a second after the failed
+     one, so the three are not always a minute apart (`TASKS.md`, "Fifth review of M6").
   4. takes nothing about idleness (the first rule and a drain's end) from a report that a
      `POST /shows` overlapped: one on its way to the engine when the report is asked for, or one
      that starts or ends before the decision. Added after M6's review. The input gate is open while
@@ -1748,7 +1751,9 @@ health and nothing else):
   sooner if a counted show leaves it first), and the day's `reopensAt` is that same time. A retry
   then is let through, or told the counted shows' time. It gave that time even then: up to an
   hour, or until 00:00 UTC, for a refusal that a lost Join that made no show kept for about a
-  minute.
+  minute. Open since M6's fifth review: the day's refusal still says 00:00 UTC while it counts a
+  show the engine has already ended as running, until the next report gives the show's end
+  (`TASKS.md`, "Fifth review of M6").
 
 ### What the visitor sees meanwhile
 
@@ -1795,7 +1800,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
 | Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
-| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show); burst limits below (approximate) | Durable Object, Worker |
+| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and, not yet described in Section 9, the day's count is stricter for seconds to about a minute in two cases, `TASKS.md` "Fifth review of M6"); burst limits below (approximate) | Durable Object, Worker |
 | No outbound internet | `enableInternet: false` | `start()` |
 | Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.jsonc` |
 | Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |
