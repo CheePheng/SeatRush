@@ -1,9 +1,8 @@
 # TASKS
 
-Last updated: 2026-12-05 (M6 reviewed a second time and fixed: what the Durable Object does after an
-await is decided on the state after it, so the alarm no longer stops a wake a Join found ready, and
-a drain gives a hidden page its 3 minutes; its checks ran again, the dev engine still on 18080; M7
-next).
+Last updated: 2026-12-05 (M6's third review passed it, with one should-fix and three minor left open
+under "Third review of M6"; M7 next, and those four and the earlier reviews' minors are to be closed
+before its first public push).
 
 ## Status
 
@@ -299,6 +298,17 @@ next).
   change); through `wrangler dev`, `play.mjs` played a whole show (the dev engine again on 18080),
   the idle stop came 5 minutes after the show's end, and the log check with the object's own hash
   found none of the 8 values. Next: M7.
+- 2026-12-05: M6 reviewed a third time: passed. The review re-ran every check on a clean build (all
+  matched: the engine's 247 tests and 1 integration test, 121 Vitest tests, 0 failures; a whole show
+  through `wrangler dev`, the dev engine again on 18080), found the findings of both earlier reviews
+  fixed, and found no await in the Durable Object still deciding on what it read before it. It
+  reported one should-fix and three minor problems (details under "Third review of M6"), left open
+  because the build run's two fix rounds were used: failed refreshes of the stats copy count towards
+  the alarm's three failed reports, so a short report outage with the engineer view open can stop the
+  engine under running shows; the refresh is not single-flight; a show whose `201` was lost is not
+  counted against the visitor's hour; five guards have no test that fails without them. The review's
+  tests stay untracked until they are fixed (run here: 3 of 4 fail on 177143e). Next: M7; close these
+  four, with the earlier reviews' minors, before its first public push.
 
 ### Verified in M6
 
@@ -776,6 +786,48 @@ All of M6's "Done when" checks again, on the fixed code:
   folder> -m fast stop` at 14:07:45 ("server stopped"). At 14:07:50 none of those ids was alive, no
   process named the run's folders, and nothing answered on 8787, 18080, 8081, 8090 or 8080 (Node
   `fetch`). The two folders this run's `wrangler dev` made under `.wrangler/tmp` were removed.
+
+### Third review of M6 (2026-12-05): passed; one should-fix and three minor left open
+
+An independent review re-ran every "Done when" check of M6 on a clean build of 177143e and passed
+M6. Its numbers: the engine's 247 tests and 1 integration test, 0 failures (14:13:05 to 14:18:13);
+121 Vitest tests, the typecheck and the 25 node tests passed; through `wrangler dev`, with the dev
+engine on 18080, `play.mjs` played a whole show (10 checks `ok`), the object ended the visitor's show
+3 ms after the engine's end, and the idle stop came 5 min 0.016 s after it; the three dry runs gave
+what "Second review of M6" records; the log check found none of the 8 values. The 12 guard removals
+recorded under "Second review of M6" gave the same results again. It read every await in
+`worker/src/engine-host.ts` and found each one deciding on the state after it. It reported four
+problems, all left open: the build run allowed two fix rounds, and both were used. Its tests are in
+`worker/test/ReviewStatsReportFailures.test.ts`, untracked, so not among the 121, and failing until
+problems 1 to 3 are fixed. Run here from PowerShell: that file alone, started 14:45:43, 4 tests, 3
+failed and 1 passed (the control, test 2); the committed tests with that file excluded (`npx vitest
+run --exclude worker/test/ReviewStatsReportFailures.test.ts`), started 14:45:44, 10 files, 121
+passed. Logs: `.tools/m6f-review-tests.log`, `.tools/m6f-suite-committed.log`, and the review's
+`.tools/vm6c-*`.
+
+1. Should-fix, open: a failed refresh of the stats copy (`GET /engine/stats`, which reads the report
+   through `readReport()`) adds to the same count of failed reports as the alarm's rule of three
+   failed reports in a row. While reports fail the copy never gets newer, so each engineer-view poll
+   (every 5 s while a show runs) reads and fails again: two failed polls and one failed alarm report
+   stop the engine as `reports_failed` and cut every running show short (`201`, then `404`). Section
+   9 gives that rule to the alarm's reports, a minute apart. The review's test 1 shows it with a 13 s
+   report outage; its test 2, the same outage with no engineer view open, passes.
+2. Minor, open: the refresh of the stats copy is not single-flight. Five `/engine/stats` requests
+   that arrive while a refresh is on its way read five reports (test 3), against Section 9's
+   "refreshed at most every 5 s"; while reports fail, each read adds to item 1's count.
+3. Minor, open: a show whose `201` never reaches the object (the engine made it, then `forward()`
+   answers `500`) is not counted against the visitor's hour, nor is its replayed `201` on a retry
+   with the same key. Until the next report lists the show, a new Join can make an 11th show in the
+   hour (test 4). The corner accepted under "Second review of M6" is the opposite one: one stricter,
+   never looser.
+4. Minor, open: five guards that the second review's fix added have no test that fails without them
+   (with each removed alone in a scratch copy, all 121 tests passed): `createShow`'s wake check after
+   its wait, the key de-duplication of Joins on their way, `probe`'s same-wake check, `stats`'s check
+   for a stop in progress, and `/status`'s skip of the readiness probe during a stop. This file did
+   not claim them tested.
+
+The review's scratch sketches of fixes for items 1 to 3 made its four tests pass together with the
+121 (125 of 125, `.tools/vm6c-fix-sketch.log`); they were not applied.
 
 ### Found in M6, for later sessions
 
@@ -3185,8 +3237,9 @@ Done when:
 
 ### M6. Worker and Durable Object, run locally
 
-Built and checked 2026-12-04, then reviewed twice, fixed and checked again 2026-12-05 (Status,
-"Verified in M6", "Review of M6", "Second review of M6", "Found in M6"). One check could not run as
+Built and checked 2026-12-04, then reviewed twice, fixed and checked again 2026-12-05; a third
+review passed it, with one should-fix and three minor left open (Status, "Verified in M6", "Review
+of M6", "Second review of M6", "Third review of M6", "Found in M6"). One check could not run as
 written: the play runs through `wrangler dev` used the dev engine's API on 18080 (management on
 8081), because another program holds `127.0.0.1:8080`; rerun it with the engine on 8080 when the
 port is free (the dev config's `ENGINE_URL` already points there). In both re-runs of 2026-12-05
