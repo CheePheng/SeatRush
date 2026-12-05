@@ -165,8 +165,12 @@ saying why.
    each second and re-sends the same request (same key) when ready.
 4. When ready, the Durable Object adds `X-Engine-Api: 1`, notes the time (the 10-minute rule of
    D23 counts only show requests) and proxies with `getTcpPort(8080).fetch(request)`. It counts
-   the show against the visitor only when the engine answers `201` without
-   `Idempotency-Replayed`, reading the show id from the answer.
+   the show against the visitor when the engine answers `201`, reading the show id from the
+   answer, once per show: a replay (`Idempotency-Replayed`) counts a show whose first answer was
+   lost, and a show counted already is not counted again. Changed after M6's third review: a replay
+   was never counted, so a show whose `201` was lost was missing from the visitor's hour. Until the
+   object knows whether a request whose answer was lost made a show, that request counts as one
+   (Section 9, Joins whose answer was lost).
 5. Engine: ends the visitor's running show, if there is one (`replaced`, D15), checks the show
    cap, creates the show (seats rows, bots, seed), and answers with the show id, a buyer token and
    the first state.
@@ -516,17 +520,27 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   prewake: true }` for a stopping engine); a wake whose container exited meanwhile answers `200 {
   engine: "asleep", prewake: false }`.
 - `GET /engine/stats` answers `{ engine, runningShows, stats, ageMs }`: the engine report's `stats`
-  and running count, never its shows, whose visitor hashes stay in the Durable Object.
-- While stopping (the 10 s between `signal(15)` and `destroy()`), a new show gets `503
-  engine_restarting`, as during a drain. A `POST /shows` checks for a stop or a drain again after
-  waiting for readiness, just before it is forwarded (added after M6's review: a request that waited
-  while the alarm stopped the wake was forwarded to a stopping engine, which made the show, so the
-  visitor got `201` and then `404`); a wake that ended meanwhile gets `503 engine_waking`. Since M6's
-  second review it checks the day's budget and the visitor's limits again there too: a request whose
-  wait for readiness crossed 2 h 50 min was forwarded, and one that waited while the same visitor's
-  other Join made their 10th show of the hour made an 11th. From then until its show is counted, the
-  request counts as a show of the visitor's hour (in memory, by idempotency key, so a retry with its
-  own key is not refused for it): two Joins of one visitor at once each passed the limit at 9 shows.
+  and running count, never its shows, whose visitor hashes stay in the Durable Object. While
+  stopping it answers `503 engine_asleep`, as after the exit, and asks the engine, which is shutting
+  down, for no report; it decides on the wake as it is after a refresh it waited for (added after
+  M6's third review: a refresh that came back after the stop signal answered `200` with the stopping
+  engine's numbers). How the copy is refreshed: Section 9.
+- While stopping (the 10 s between `signal(15)` and `destroy()`), `GET /status` answers `restarting`
+  at once, with no readiness probe: the probe would mark nothing, and the page's request would wait
+  for a stopping engine's answer, often one stopped for not answering readiness in 90 s (a test since
+  M6's third review). A new show gets `503 engine_restarting`, as during a drain. A `POST /shows`
+  checks for a stop or a drain again after waiting for readiness, just before it is forwarded (added
+  after M6's review: a request that waited while the alarm stopped the wake was forwarded to a
+  stopping engine, which made the show, so the visitor got `201` and then `404`); a wake that ended
+  meanwhile gets `503 engine_waking`. Since M6's second review it checks the day's budget and the
+  visitor's limits again there too: a request whose wait for readiness crossed 2 h 50 min was
+  forwarded, and one that waited while the same visitor's other Join made their 10th show of the hour
+  made an 11th. From then until its show is counted, the request counts as a show of the visitor's
+  hour (in memory, by idempotency key, so a retry with its own key is not refused for it): two Joins
+  of one visitor at once each passed the limit at 9 shows. Since M6's third review such a request
+  also counts against the visitor's day, as a show running since it was forwarded, and one whose
+  answer was lost goes on counting after it has been answered, until the object knows whether its
+  show was made (Section 9, Joins whose answer was lost).
 
 ## 6. Engine rules and how each guarantee is enforced
 
@@ -1614,8 +1628,9 @@ health and nothing else):
      whether any show has run since the wake;
   3. stops the container when any of these holds: no show is running and the engine has been
      idle 5 min (2 min if no show has run since the wake); no request for a show for 10 min,
-     whatever the report says; three failed reports in a row; 3 h awake today; a drain that is
-     over.
+     whatever the report says; three failed reports in a row (the alarm's own reads, a minute
+     apart: a failed refresh of the stats copy is not one of them, see the stats copy below); 3 h
+     awake today; a drain that is over.
   4. takes nothing about idleness (the first rule and a drain's end) from a report that a
      `POST /shows` overlapped: one on its way to the engine when the report is asked for, or one
      that starts or ends before the decision. Added after M6's review. The input gate is open while
@@ -1662,7 +1677,14 @@ health and nothing else):
 - Stopping: `ctx.container.signal(15)`, then `destroy()` if it is still running 10 s later.
 - The stats copy: `GET /engine/stats` is answered from the last engine report. It is refreshed at
   most every 5 s, and only while some show has had a request in the last minute. Stats requests
-  never count as show traffic.
+  never count as show traffic. As built after M6's third review: one refresh at a time, which a
+  stats request that comes meanwhile waits for (five engineer views polling at once read five
+  reports); no refresh begins within 5 s of one that failed (while reports fail the copy does not
+  get newer, so every poll read again); and a failed refresh changes nothing and logs nothing. It
+  had counted as one of the alarm's three failed reports in a row, so with the engineer view open (a
+  poll every 5 s while a show runs) two failed polls and one failed alarm report stopped the engine
+  under running shows (`201`, then `404`), where the rule allows about three minutes without a
+  report. A good report, whoever read it, still starts that count again: the engine did report.
 - As built in M6 (`worker/src/engine-host.ts`, `host-rules.ts`, `host-store.ts`): the rules above
   are pure functions over what the object's SQLite holds (each wake's start, ready, end and
   last-seen times, the visitors' shows, the day's salt, and a few values about the current wake), so
@@ -1684,6 +1706,22 @@ health and nothing else):
   it was left running for good, and its visitor's show time grew with the clock until another wake's
   first report. A readiness answer that arrives after the wake was stopped for its 90 s does not mark
   it ready or count it as a measured wake.
+- Joins whose answer was lost, as fixed after M6's third review. A `POST /shows` that got no answer
+  (the connection broke, or the 30 s ran out) or a `201` whose show id could not be read may have
+  made a show the object never counted, and until a report listed it the visitor's next Join could
+  make an 11th show in the hour. Such a request now goes on counting as a show of the visitor's hour
+  and day, running since it was forwarded (in memory, by key, as a Join on its way), until the
+  object knows: a report asked after the loss, which lists the show (running, or among the ended
+  shows of the last 10 minutes) if the engine made it, and the show is then counted from the report;
+  a `201` for its key (the replay to a retry, counted now, Section 4); or its container's exit (a
+  show it made ended with the container, and its visitor never got it; a `201` that did arrive
+  counts, as above). Accepted: a lost request that made no show keeps the limit stricter by one until
+  the next report, about a minute while awake; a restarted object forgets lost requests, and a show
+  that the engine was still making when the object stopped waiting for its answer (the 30 s ran out,
+  or the connection broke first) may be missing from the first report asked after the loss, so in
+  those two rare cases the hour misses that show until a later report lists it; and
+  a retry with the lost request's own key after a report has counted its show is refused by the
+  limit, since the object cannot tell which counted show is that key's (`TASKS.md`, "Found in M6").
 
 ### What the visitor sees meanwhile
 
@@ -1730,7 +1768,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
 | Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
-| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object); burst limits below (approximate) | Durable Object, Worker |
+| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost"); burst limits below (approximate) | Durable Object, Worker |
 | No outbound internet | `enableInternet: false` | `start()` |
 | Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.jsonc` |
 | Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |
@@ -2239,7 +2277,15 @@ tests: the alarm's decisions after its probe or its report, and `POST /wake`'s a
 the container exited, a drain from a forwarded request's answer or from `inspect()` after the exit,
 `/engine/stats` read after it, a Join whose wait for readiness crossed 2 h 50 min or the visitor's
 10th show of the hour, and a visitor's Joins on their way counted against the hour until their shows
-are counted.
+are counted. Added in M6's third review: `ReviewStatsReportFailures` (the reviewer's four tests: a
+13 s report outage with the engineer view open, and the same with it closed; five stats requests
+while a refresh is on its way; a lost `201`, its retry and a reload) and, in `engine-host`, tests of
+the alarm's three failed reports with the view open, one refresh at a time and the pause after a
+failed one, Joins whose answer was lost (counted against the hour and the day until a report asked
+after the loss, a `201` for their key, or their container's exit), and a test for each guard that
+had none, each failing with its guard alone undone: a Join's check of its wake after the wait, the
+key de-duplication of Joins on their way, the probe's check that its wake is still the open one, and
+`/engine/stats` and `/status` while the engine is being stopped.
 
 ### Load test (D33, D34)
 

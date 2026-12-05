@@ -1,8 +1,8 @@
 # TASKS
 
-Last updated: 2026-12-05 (M6's third review passed it, with one should-fix and three minor left open
-under "Third review of M6"; M7 next, and those four and the earlier reviews' minors are to be closed
-before its first public push).
+Last updated: 2026-12-05 (the four problems that M6's third review left open are fixed, under "Third
+review of M6"; M7 next, and the earlier reviews' minors are to be closed before its first public
+push).
 
 ## Status
 
@@ -308,7 +308,26 @@ before its first public push).
   engine under running shows; the refresh is not single-flight; a show whose `201` was lost is not
   counted against the visitor's hour; five guards have no test that fails without them. The review's
   tests stay untracked until they are fixed (run here: 3 of 4 fail on 177143e). Next: M7; close these
-  four, with the earlier reviews' minors, before its first public push.
+  four, with the earlier reviews' minors, before its first public push. (Added when they were fixed:
+  the next entry closes all four.)
+- 2026-12-05: the four problems of M6's third review fixed. Each was reproduced on cc52850 first: of
+  the review's four tests 3 failed with its values (the control passed), and with each of the five
+  guards undone alone in a scratch copy all 121 committed tests still passed. Fixed in
+  `worker/src/engine-host.ts`: the rule of three failed reports in a row counts the alarm's own
+  reads, so a failed refresh of the stats copy counts and logs nothing (a good report, whoever read
+  it, still starts the count again); the refresh is one read at a time, which requests that come
+  meanwhile wait for, and none begins within 5 s of one that failed; a Join whose answer was lost
+  goes on counting against the visitor's hour and day until a report asked after the loss, a `201`
+  for its key (a replay is now counted, once per show) or its container's exit; and each of the five
+  guards stays, with a test that fails with it alone undone (`/status`'s skip of the probe during a
+  stop is not harmless: without it the page's `/status` waits for a stopping engine's readiness
+  answer). The review's four tests are committed as written, with 17 new ones; on cc52850's
+  `worker/src` 14 of the 142 fail, and each of 18 guards of the fix undone alone fails at least the
+  test written for it. `ARCHITECTURE.md` Sections 4, 5, 9, 10 and 12 say what changed and why
+  (details under "Third review of M6"). All of M6's "Done when" checks were run again: 142 Vitest
+  tests passed (the engine did not change); through `wrangler dev`, `play.mjs` played a whole show
+  (the dev engine again on 18080), the idle stop came 5 minutes after the show's end, and the log
+  check with the object's own hash found none of the 8 values. Next: M7.
 
 ### Verified in M6
 
@@ -787,7 +806,7 @@ All of M6's "Done when" checks again, on the fixed code:
   process named the run's folders, and nothing answered on 8787, 18080, 8081, 8090 or 8080 (Node
   `fetch`). The two folders this run's `wrangler dev` made under `.wrangler/tmp` were removed.
 
-### Third review of M6 (2026-12-05): passed; one should-fix and three minor left open
+### Third review of M6 (2026-12-05): passed; its four problems reproduced, then fixed
 
 An independent review re-ran every "Done when" check of M6 on a clean build of 177143e and passed
 M6. Its numbers: the engine's 247 tests and 1 integration test, 0 failures (14:13:05 to 14:18:13);
@@ -797,37 +816,199 @@ engine on 18080, `play.mjs` played a whole show (10 checks `ok`), the object end
 what "Second review of M6" records; the log check found none of the 8 values. The 12 guard removals
 recorded under "Second review of M6" gave the same results again. It read every await in
 `worker/src/engine-host.ts` and found each one deciding on the state after it. It reported four
-problems, all left open: the build run allowed two fix rounds, and both were used. Its tests are in
-`worker/test/ReviewStatsReportFailures.test.ts`, untracked, so not among the 121, and failing until
-problems 1 to 3 are fixed. Run here from PowerShell: that file alone, started 14:45:43, 4 tests, 3
-failed and 1 passed (the control, test 2); the committed tests with that file excluded (`npx vitest
-run --exclude worker/test/ReviewStatsReportFailures.test.ts`), started 14:45:44, 10 files, 121
-passed. Logs: `.tools/m6f-review-tests.log`, `.tools/m6f-suite-committed.log`, and the review's
-`.tools/vm6c-*`.
+problems, left open at first because the build run's two fix rounds were used, then fixed in a third
+round the same day (below). Its tests, `worker/test/ReviewStatsReportFailures.test.ts`, stayed
+untracked until then, so not among the 121. Run here from PowerShell: that file alone, started
+14:45:43, 4 tests, 3 failed and 1 passed (the control, test 2); the committed tests with that file
+excluded (`npx vitest run --exclude worker/test/ReviewStatsReportFailures.test.ts`), started
+14:45:44, 10 files, 121 passed. Logs: `.tools/m6f-review-tests.log`, `.tools/m6f-suite-committed.log`,
+and the review's `.tools/vm6c-*`.
 
-1. Should-fix, open: a failed refresh of the stats copy (`GET /engine/stats`, which reads the report
+1. Should-fix: a failed refresh of the stats copy (`GET /engine/stats`, which reads the report
    through `readReport()`) adds to the same count of failed reports as the alarm's rule of three
    failed reports in a row. While reports fail the copy never gets newer, so each engineer-view poll
    (every 5 s while a show runs) reads and fails again: two failed polls and one failed alarm report
    stop the engine as `reports_failed` and cut every running show short (`201`, then `404`). Section
    9 gives that rule to the alarm's reports, a minute apart. The review's test 1 shows it with a 13 s
    report outage; its test 2, the same outage with no engineer view open, passes.
-2. Minor, open: the refresh of the stats copy is not single-flight. Five `/engine/stats` requests
-   that arrive while a refresh is on its way read five reports (test 3), against Section 9's
-   "refreshed at most every 5 s"; while reports fail, each read adds to item 1's count.
-3. Minor, open: a show whose `201` never reaches the object (the engine made it, then `forward()`
-   answers `500`) is not counted against the visitor's hour, nor is its replayed `201` on a retry
-   with the same key. Until the next report lists the show, a new Join can make an 11th show in the
-   hour (test 4). The corner accepted under "Second review of M6" is the opposite one: one stricter,
+2. Minor: the refresh of the stats copy is not single-flight. Five `/engine/stats` requests that
+   arrive while a refresh is on its way read five reports (test 3), against Section 9's "refreshed
+   at most every 5 s"; while reports fail, each read adds to item 1's count.
+3. Minor: a show whose `201` never reaches the object (the engine made it, then `forward()` answers
+   `500`) is not counted against the visitor's hour, nor is its replayed `201` on a retry with the
+   same key. Until the next report lists the show, a new Join can make an 11th show in the hour
+   (test 4). The corner accepted under "Second review of M6" is the opposite one: one stricter,
    never looser.
-4. Minor, open: five guards that the second review's fix added have no test that fails without them
-   (with each removed alone in a scratch copy, all 121 tests passed): `createShow`'s wake check after
-   its wait, the key de-duplication of Joins on their way, `probe`'s same-wake check, `stats`'s check
-   for a stop in progress, and `/status`'s skip of the readiness probe during a stop. This file did
-   not claim them tested.
+4. Minor: five guards have no test that fails without them (with each removed alone in a scratch
+   copy, all 121 tests passed): `createShow`'s wake check after its wait, the key de-duplication of
+   Joins on their way, `probe`'s same-wake check, `stats`'s check for a stop in progress, and
+   `/status`'s skip of the readiness probe during a stop. This file did not claim them tested.
+   (Corrected when fixed: this item said that the second review's fix added all five. By `git log
+   -S`, the probe's check, the stats check and the `/status` skip came with M6's build (6803030), the
+   wake check after the wait with the first review's fix (d905e29), and only the key de-duplication
+   with the second's (177143e).)
 
 The review's scratch sketches of fixes for items 1 to 3 made its four tests pass together with the
 121 (125 of 125, `.tools/vm6c-fix-sketch.log`); they were not applied.
+
+Reproduced on HEAD (cc52850) before any change, from PowerShell (all times +08:00, on this machine;
+logs `.tools/m6r3-*`): at 14:58:43 the review's file, 4 tests, 3 failed with the review's values
+(test 1 `{ poll: 404, signals: [ 15 ], stopReason: "reports_failed" }`; test 3 `reads` 5 and
+`reachedEngine` 5; test 4 `{ lost: 500, eleventh: 201, visitorShows: 11 }`) and the control passed;
+at 14:58:52 the committed tests, 10 files, 121 passed; and from 14:59:18, each of item 4's five
+guards undone alone in a scratch copy under `.tools/` (never the tree): 121 passed each time.
+
+Fixed in `worker/src/engine-host.ts`:
+
+1. The rule of three failed reports in a row counts the alarm's own reads, a minute apart, as
+   Section 9 says. `readReport()` is told who reads: a failed refresh of the stats copy changes
+   nothing and logs nothing, and a good report, whoever read it, still starts the count again (the
+   engine did report). The comment of `HOST.failedReportsStop` in `settings.ts` says so.
+2. `GET /engine/stats` refreshes the copy one read at a time: a request that comes while a refresh
+   is on its way waits for that read and reads no report of its own; and no read begins within 5 s
+   of one that failed (while reports fail the copy does not get newer, and every poll read again).
+   After a good read the copy's own age decides, as before: a first version that paused 5 s after
+   any read failed `cpu.test.ts`, which measures 1,000 report reads with the fake clock standing
+   still ("unexpected 503", 15:09). In memory: no read outlives the instance. Found while fixing it: `/engine/stats`
+   checked for a stop only before its refresh, so a refresh that came back after a stop began
+   answered `200` with the stopping engine's numbers. It now decides on the wake as it is after the
+   refresh (`503 engine_asleep`).
+3. A Join whose answer was lost goes on counting against the visitor after its request is answered:
+   one that got no answer (the connection broke, or the 30 s ran out; `forward()` now says which) or
+   a `201` whose show id could not be read (a body that broke off now gets `500 internal_error` and
+   a log line). It counts as a show of the visitor's hour, and against the day as a show running since
+   it was forwarded, until the object knows whether its show was made: a report asked after the
+   loss, which lists the show (running, or among the ended shows of the last 10 minutes) if the
+   engine made it, and then counts it; a `201` for its key, which now counts when it is a replay too
+   (once per show: `ON CONFLICT (show_id) DO NOTHING` keeps a show counted already as it is); or its
+   container's exit (a show it made ended with the container, and the visitor never got it; a Join
+   whose container exited while it was on its way does not start counting). Whether a report was
+   asked after the loss is decided by the object's count of Join starts and ends
+   (`creationEvents`), not by the clock. Joins on their way now count against the day too, from when
+   they are forwarded (a few milliseconds, usually).
+4. The five guards stay, each with a test that fails with it alone undone. `/status`'s skip of the
+   readiness probe during a stop is not harmless, as the review thought: `probe()` would mark nothing
+   then, but the probe itself goes to the stopping engine (often one stopped for not answering
+   readiness in 90 s), and the page's `/status` waits for its answer, up to the management port's 5 s.
+   With the skip undone alone (20:34:32), its test got `{ atOnce: false, probes: 1, engine:
+   "restarting" }` where `{ atOnce: true, probes: 0 }` is expected. A comment at the check says why
+   it stays.
+
+`ARCHITECTURE.md` says what changed and why: Section 4, A show, step 4 (a replay counts a show not
+counted yet); Section 5, As built in M6 (`/engine/stats` and `/status` while stopping, Joins against
+the day, lost ones going on); Section 9 (the alarm's item 3, the stats copy, and "Joins whose answer
+was lost", with what is accepted); Section 10's visitor limits; Section 12's Worker tests.
+
+The tests: the review's four, kept as written and now committed, and 17 new ones in
+`engine-host.test.ts`, 11 under "the engine report's failures, the stats copy and lost answers (M6's
+third review)" and 6 under "guards that M6's third review found with no test". On cc52850's
+`worker/src`, in a scratch copy with the working tree's tests (`.tools/m6r3-head-src.mjs`, 20:23:26;
+the tree was not touched), 14 of the 142 failed: the review's 3, and 11 new ones with the old code's
+values (with the view open the alarm stopped the engine at T0 + 124 s, not at its third failed read
+at T0 + 244 s; 7 report reads for 7 polls, where 4; 2 reads with a refresh on its way, where 1; after
+a lost answer the visitor's next Join made a `201` where `429`, whether the connection broke before
+the engine read the Join, after it answered, or in the `201`'s body, after a report asked before the
+loss, and against the day; a replay not counted, 8 shows where 9; and `200` from `/engine/stats`
+whose report came back after a stop began, where `503 engine_asleep`). The 6 that pass there test what cc52850 already does: item 4's five
+guards, and that a Join whose container exited on its way does not go on counting (cc52850 counts no
+lost Join at all).
+
+Then each guard of the fix, and each of item 4's, was undone alone in a scratch copy of the fixed
+code (`.tools/m6r3-mutate.mjs`, 18 removals, 20:19:42 to 20:20:31, and again on the final code from
+20:27:51 to 20:28:39 with the same failures): with none undone, 142 passed; each removal failed the
+tests written for it. Item 4's guards: the wake check after the wait, the key de-duplication, the
+probe's check and the `/status` skip one test each, the stats check two (before and after the
+refresh). Item 1: the review's test 1 and the new outage test. Item 2: no single read, the review's
+test 3 and the waiting test; no pause after a failed read, the 5 s test; answering on the wake read
+before the refresh, the after-a-stop test. Item 3: a replay not counted, or a lost Join still counted
+beside the counted replay, the replay test; no answer not taken as lost, 5 tests; an unreadable `201`
+not taken as lost, the body test; a lost Join kept though its container exited on its way, kept after
+the exit, kept after a report, or settled by a report asked before the loss, one test each; lost and
+on-their-way Joins left out of the day, the day test. The review's test 4 fails on no single
+removal: after its retry with the same key, its Join with a new key is refused either way, by the
+lost Join or by the replay's count, and the new tests check each alone.
+
+Accepted, not fixed:
+
+- A lost Join that made no show keeps the visitor's limit stricter by one until the next report,
+  about a minute while awake (its test: "counts a lost Join that made no show only until the next
+  report"). Like the corner accepted under "Second review of M6", stricter, never looser.
+- Two rare cases still let the hour miss a show until a later report lists it: a show the engine
+  was still making when the object stopped waiting for its answer (the 30 s ran out, or the
+  connection broke first) may be missing from the first report asked after the loss; and a
+  restarted object (a deploy, an eviction) forgets its lost Joins, whose shows its next report
+  counts. Neither has a test.
+- A retry with the lost Join's own key after a report has counted its show gets `429`, since the
+  object cannot tell which counted show is that key's; a test asserts it ("Found in M6", for M10 and
+  M11).
+
+All of M6's "Done when" checks again, on the fixed code:
+
+- `npm test -- --reporter=default` from PowerShell, started 20:29:55.960: 11 test files, 142 tests
+  passed, Vitest's duration 2.21 s; then `npm run typecheck`: exit 0. The CPU lines (Node v26.3.1,
+  win32 x64): the dearest mean `POST /shows`, 0.359 ms CPU and 0.308 ms wall; `GET /engine/stats`
+  with a report read 0.313 ms CPU; the slowest single run 14.1 ms of wall time (an alarm), and the
+  first request of the process 21.7 ms. The files as committed differ from that run's only in this
+  file and `ARCHITECTURE.md`; on them, started 20:39:04: 142 tests passed, 2.22 s, and `npm run
+  typecheck` exit 0 (the dearest mean `POST /shows`, 0.390 ms CPU; the slowest single run 13.1 ms,
+  an alarm; the first request 22.4 ms).
+- The engine (`engine/`), `shared/` and `scripts/` are unchanged since d905e29 (`git diff --stat
+  d905e29` on them, the working tree included, prints nothing), so `.\mvnw.cmd -B clean verify` was
+  not run again. Its last run on this machine was the third review's own, on 177143e (14:13:05 to
+  14:18:13, 247 tests and 1 integration test, 0 failures), and the dev engine below ran from those
+  unchanged sources.
+- `node --test "scripts/tests/*.test.mjs"` (20:30:06): 25 tests, 25 passed.
+- `npx wrangler dev --help` (20:30:10): no option mentions containers or Docker (the same text as in
+  the second review's re-run).
+- 8787, 18080, 8081, 8090 and 8080 did not answer (20:30:22, Node `fetch`). The dev engine on 18080,
+  from a `.cmd` file under `.tools/` (started 20:30:24): "Tomcat started on ports 18080 (http), 8090
+  (http)", "Tomcat started on port 8081 (http)", "Started EngineApplication in 1.849 seconds";
+  readiness `UP` at 20:30:33.759.
+- `node scripts/make-headers.mjs --dev --out worker/dev-assets/_headers` (20:30:44), then
+  `WRANGLER_SEND_METRICS=false npx wrangler dev -c wrangler.dev.jsonc --var
+  ENGINE_URL:http://localhost:18080 --persist-to <a new folder under .tools/>`: "Ready on
+  http://127.0.0.1:8787" at 20:30:52, with the same bindings as in M6.
+- The reach script (20:31:03): `GET /api/v1/status` `200` with `engine: "asleep"`; `POST
+  /api/v1/wake` `200 {"engine":"ready","prewake":true}`; `GET /api/v1/engine/stats` `200` with the
+  engine report's stats; a foreign `Origin` `403 forbidden_origin` on `/wake` and on `/shows`; `GET
+  /api/v1/test/crowds` `404`; `OPTIONS /api/v1/shows` `405` with `Allow: POST`.
+- `node scripts/play.mjs http://localhost:8787 --report http://localhost:8081 --secrets <file>`,
+  20:31:07.750 to 20:31:56.488: exit 0; `POST /shows -> 201 in 82 ms`; the first payment staged
+  (`202`), the retry `201` with the ticket, `chargeCount 1`, `recoveredFromTimeout true`, `settledBy
+  "retry"`; result `sold_out`, 432 of 432 sold, `secondTicketsRefused 0`, `chargedTwice 0`,
+  `checkComplete true`, `durationWallMs` 43187; all 10 checks "ok".
+- `node scripts/headers.mjs http://localhost:8787/` (20:32:01): `200` with the dev build's CSP, the
+  same as M6's, exit 0. On `/api/v1/status`: `cache-control: no-store`, `x-content-type-options:
+  nosniff` and `cross-origin-resource-policy: same-origin`, and no CSP (exit 1, as written).
+- `WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run` (20:32:07 to 20:32:12): as it is, exit
+  1, `game/dist` does not exist; with a temporary stand-in `game/dist` (the dev page and the
+  production `_headers`), exit 1, "The Docker CLI is needed to build the configured image before
+  deploying (even in dry-run mode)"; a temporary copy of the config without its `containers` block,
+  exit 0: "Total Upload: 65.41 KiB / gzip: 18.12 KiB" (60.86 KiB in the second review's re-run;
+  this round's code), the bindings listed, "--dry-run: exiting now." The stand-in and the copy were
+  then deleted.
+- The object's own lines in `wrangler dev`'s output: "waking the engine (early wake)", "the engine
+  is ready, 11 ms after the start call", "a show ended (0 running)", then "stopping the engine: no
+  show for 5 minutes" and "the engine has stopped (exited, stopped: no show for 5 minutes), awake 350
+  s", with no request after the headers check. Its SQLite, read read-only at 20:32:21 and again after
+  the stop (20:37:02): one wake, an early wake from 20:31:03.980 (ready 11 ms later, `show_ran` 1) to
+  20:36:54.149, `idle`, "exited", last seen by the alarm that stopped it at 20:36:54.145, 5 min 0.005
+  s after the visitor's show ended by its row; and the one visitor show, from 20:31:07.912 (the
+  `201`'s arrival) to 20:31:54.140, 3 ms after the engine logged its end (20:31:54.137).
+- `node scripts/check-log.mjs` with the object's own visitor hash (read as in the earlier re-runs)
+  and with `play.mjs`'s secrets, on the complete logs (20:37:32): `wrangler dev`'s output (95 lines)
+  and the dev engine's log (147 lines, ending with Maven's lines about the stop), none of the 8
+  values. A scratch copy of the engine log with the hash appended gave "FOUND the visitor hash" (the
+  copy was then deleted). As before, `wrangler dev`'s output had its own lines per request (58) and
+  banner lines with `127.0.0.1:8787` (13), and the engine's log the designed once-per-start line and
+  the embedded PostgreSQL's two loopback listen lines.
+- Stopped by the process ids started (each recorded when it started): at 20:37:07.848 the wrangler
+  process of `wrangler dev` (the rest of its tree had exited by 20:37:16); at 20:37:10.867 the dev
+  engine's JVM, after which its Maven JVM and `cmd` exited (Maven: "Process terminated with exit
+  code: -1"); then its PostgreSQL, `pg_ctl -D <its data folder> -m fast stop` at 20:37:13 ("server
+  stopped"). At 20:37:16 none of those ids was alive and no process named the run's folders; at
+  20:37:20 nothing answered on 8787, 18080, 8081, 8090 or 8080 (Node `fetch`). The two folders this
+  run's `wrangler dev` made under `.wrangler/tmp`, and its PostgreSQL's data folder, were removed.
 
 ### Found in M6, for later sessions
 
@@ -868,7 +1049,9 @@ The review's scratch sketches of fixes for items 1 to 3 made its four tests pass
 - For M10 and M11: a visitor whose 10th show in an hour was created but whose `201` was lost gets
   `429 visitor_hourly_limit` on the retry with the same key, since the object checks the limit
   before the engine can replay the answer. That show then runs until it is quiet. Rare; the game
-  shows the limit screen.
+  shows the limit screen. (Since M6's third review this holds once a report has counted that show,
+  as a test asserts: the object cannot tell which counted show is the key's. A retry before that
+  report gets the replayed `201`, which is counted then, as a test shows for a visitor's 9th show.)
 - For M9: `hostColo` in `/status` is always `null` in M6; Section 14's `cdn-cgi/trace` fetch is
   M9's. `start()` passes no `env`: Section 4's sketch has one, but nothing is configured (Section
   11: the engine makes its token key at each start).
@@ -3238,13 +3421,14 @@ Done when:
 ### M6. Worker and Durable Object, run locally
 
 Built and checked 2026-12-04, then reviewed twice, fixed and checked again 2026-12-05; a third
-review passed it, with one should-fix and three minor left open (Status, "Verified in M6", "Review
-of M6", "Second review of M6", "Third review of M6", "Found in M6"). One check could not run as
-written: the play runs through `wrangler dev` used the dev engine's API on 18080 (management on
-8081), because another program holds `127.0.0.1:8080`; rerun it with the engine on 8080 when the
-port is free (the dev config's `ENGINE_URL` already points there). In both re-runs of 2026-12-05
-port 8080 did not answer, but they kept 18080, since that program may take its port again. The dry
-run needs Docker: M9's deploy from CI first validates the `containers` block.
+review passed it, and the one should-fix and three minor it left open were fixed and checked again
+the same day (Status, "Verified in M6", "Review of M6", "Second review of M6", "Third review of M6",
+"Found in M6"). One check could not run as written: the play runs through `wrangler dev` used the
+dev engine's API on 18080 (management on 8081), because another program holds `127.0.0.1:8080`;
+rerun it with the engine on 8080 when the port is free (the dev config's `ENGINE_URL` already
+points there). In the three re-runs of 2026-12-05 port 8080 did not answer, but they kept 18080,
+since that program may take its port again. The dry run needs Docker: M9's deploy from CI first
+validates the `containers` block.
 
 First run `npx wrangler dev --help` and record whether a switch turns containers off, then check
 that `wrangler dev` can reach `localhost:8080` and `localhost:8081`.

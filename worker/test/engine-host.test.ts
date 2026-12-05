@@ -1,8 +1,10 @@
 // EngineHost, the one Durable Object (Section 9; D22 to D25), on a fake container over a fake engine and on
 // real SQLite: waking for a show, each stop rule as the alarm meets it, the alarm's own guarantees, the
 // daily budget with no alarm running, the rollover at 00:00 UTC, the uptime and deploy drains, the visitor
-// limits, the show-less wake cap, the stats copy, what reaches the engine, and (since M6's review) a show
-// created while the alarm decides a stop.
+// limits, the show-less wake cap, the stats copy, what reaches the engine, (since M6's review) a show
+// created while the alarm decides a stop, what is decided after an await (its second review), and (its third)
+// failed engine reports, the stats copy's refreshes, Joins whose answer was lost, and a test for each guard
+// that had none.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -610,7 +612,7 @@ describe("the HTTP transport of local development", () => {
 });
 
 describe("the visitor limits (D25)", () => {
-  it("allows 10 shows an hour per visitor; a replay is not counted; the 11th waits for the hour", async () => {
+  it("allows 10 shows an hour per visitor; a replay of a counted show is not counted again; the 11th waits for the hour", async () => {
     const h = await hostHarness();
     h.engine.showMs = 20 * SECOND;
     const first = T0 + 4 * SECOND;
@@ -621,7 +623,7 @@ describe("the visitor limits (D25)", () => {
       keys.push(crypto.randomUUID());
       await startShow(h, VISITOR_A, keys[i]);
     }
-    // The same request again (a retry after a lost answer): the engine replays it, and it is not counted.
+    // The same request again (a retry): the engine replays it, and its show, counted already, is not counted again.
     await h.advanceTo(first + 8 * MINUTE + 30 * SECOND);
     const replay = await h.request("POST", "/api/v1/shows", { key: keys[8] });
     expect(replay.status).toBe(201);
@@ -1079,5 +1081,393 @@ describe("what is done after an await is decided on the state after it (M6's sec
     body.release();
     expect((await first).status).toBe(201);
     expect(visitorShows(h, VISITOR_A)).toBe(10);
+  });
+});
+
+const reportReads = (h: HostHarness): number =>
+  h.engine.managementPaths.filter((path) => path === "/actuator/engine").length;
+
+const readinessProbes = (h: HostHarness): number =>
+  h.engine.managementPaths.filter((path) => path === "/actuator/health/readiness").length;
+
+const engineStats = (h: HostHarness): Promise<Response> => h.request("GET", "/api/v1/engine/stats");
+
+const engineShowsOf = (h: HostHarness, visitor: string): number =>
+  [...h.engine.shows.values()].filter((show) => show.visitor === visitor).length;
+
+/**
+ * Breaks the connection of the Join with `key`, once: "before-engine", before the engine reads it (no show is made);
+ * "after-engine", after the engine made the show and answered; "body", in the answer's body, after its status and
+ * headers reached the object. In each case the object reads no show id.
+ */
+function breakJoin(h: HostHarness, key: string, how: "before-engine" | "after-engine" | "body"): void {
+  const original = h.container.getTcpPort.bind(h.container);
+  let used = false;
+  h.container.getTcpPort = (port: number) => {
+    const inner = original(port);
+    if (port !== 8080) return inner;
+    return {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const request = new Request(input, init);
+        if (used || request.method !== "POST" || request.headers.get("idempotency-key") !== key) return inner.fetch(request);
+        used = true;
+        if (how === "before-engine") throw new TypeError("connection reset before the engine read the request (test)");
+        const answer = await inner.fetch(request);
+        await answer.body?.cancel();
+        if (how === "after-engine") throw new TypeError("connection reset after the engine answered (test)");
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.error(new TypeError("connection reset in the answer's body (test)"));
+          },
+        });
+        return new Response(body, { status: answer.status, headers: answer.headers });
+      },
+    };
+  };
+}
+
+/** Holds every Join with `key` before the engine reads it, until the test lets them go; counts those held. */
+function holdJoins(h: HostHarness, key: string): { held(): number; release(): void } {
+  const original = h.container.getTcpPort.bind(h.container);
+  let release: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held = 0;
+  h.container.getTcpPort = (port: number) => {
+    const inner = original(port);
+    if (port !== 8080) return inner;
+    return {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const request = new Request(input, init);
+        if (request.method !== "POST" || request.headers.get("idempotency-key") !== key) return inner.fetch(request);
+        held++;
+        await released;
+        return inner.fetch(request);
+      },
+    };
+  };
+  return { held: () => held, release: () => release() };
+}
+
+/** Nine shows of the visitor in the last hour (or `count`), counted by earlier wakes. */
+function earlierShows(h: HostHarness, visitor: string, count = 9): void {
+  for (let i = 0; i < count; i++) countedShow(h, `earlier-${i}`, visitor, T0 - 50 * MINUTE + i * MINUTE);
+}
+
+describe("the engine report's failures, the stats copy and lost answers (M6's third review)", () => {
+  // The review's own tests are in ReviewStatsReportFailures.test.ts (a 13 s outage with the view open, its control,
+  // five stats requests at once, and a lost 201 then a retry); these cover the rest of the fix.
+
+  it("with the engineer view open, a report outage stops the engine at the alarm's third failed report, as with it closed", async () => {
+    const h = await hostHarness();
+    const showId = await startShow(h);
+    // Ready, and the show made, at T0 + 4 s: the alarm reads a report at T0 + 4 s + n minutes, a good one at T0 + 64 s.
+    // From T0 + 65 s every report fails; the page polls the show, and the engineer view the stats, every 5 s.
+    await h.advanceTo(T0 + 65 * SECOND);
+    h.engine.reportMode = "throw";
+    for (let at = T0 + 65 * SECOND; at <= T0 + 5 * MINUTE; at += 5 * SECOND) {
+      await h.advanceTo(at);
+      if (!h.container.running) break;
+      expect((await state(h, showId)).status).toBe(200);
+      expect((await engineStats(h)).status).toBe(200);
+    }
+    // The alarm's reads at T0 + 124, 184 and 244 s failed, and the third stopped the engine (Section 9), though the
+    // view's refreshes failed every 5 s meanwhile. On 177143e they counted too, and the alarm stopped it at T0 + 124 s.
+    expect(lastWake(h)).toMatchObject({ stopReason: "reports_failed", endedMs: T0 + 244 * SECOND });
+  });
+
+  it("while reports fail, the engineer views read at most one report every 5 s", async () => {
+    const h = await hostHarness();
+    const showId = await startShow(h);
+    await h.advanceTo(T0 + 65 * SECOND);
+    h.engine.reportMode = "throw";
+    const before = reportReads(h);
+    // Two views, each polling every 5 s, 2.5 s apart, with no alarm between (the next is at T0 + 124 s).
+    for (let at = T0 + 70 * SECOND; at <= T0 + 85 * SECOND; at += 2_500) {
+      setNow(at);
+      expect((await state(h, showId)).status).toBe(200);
+      expect((await engineStats(h)).status).toBe(200);
+    }
+    // Reads at T0 + 70, 75, 80 and 85 s; on 177143e one for each of the 7 polls.
+    expect(reportReads(h) - before).toBe(4);
+  });
+
+  it("an engineer view that asks while a refresh is on its way waits for it, and reads no report of its own", async () => {
+    const h = await hostHarness();
+    await startShow(h);
+    // Ready at T0 + 4 s; the alarm reads its first report at T0 + 64 s, so until then there is no copy.
+    setNow(T0 + 10 * SECOND);
+    const report = holdPort(h, 8081, isEngineReport, "answer-first");
+    const first = engineStats(h);
+    await report.reached;
+    const second = engineStats(h);
+    for (let i = 0; i < 10; i++) await flush();
+    report.release();
+    const answers = await Promise.all([first, second]);
+    // On 177143e the second view read a report of its own; had it not waited for the first's, it would have got
+    // engine_asleep (no copy yet).
+    expect({ statuses: answers.map((answer) => answer.status), reads: reportReads(h) })
+      .toEqual({ statuses: [200, 200], reads: 1 });
+  });
+
+  it("counts a Join whose answer was lost against the visitor's hour, so their next Join is refused at 10", async () => {
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    earlierShows(h, VISITOR_A);
+    // The engine makes the visitor's 10th show, and the connection breaks before its 201 reaches the object.
+    setNow(T0 + 10 * SECOND);
+    breakJoin(h, "lost", "after-engine");
+    expect((await h.request("POST", "/api/v1/shows", { key: "lost" })).status).toBe(500);
+    // A reload (a new page, a new key) before any report lists that show: on 177143e an 11th show.
+    const reload = await h.request("POST", "/api/v1/shows", { key: "reload-1" });
+    expect({ status: reload.status, code: (await bodyOf(reload)).code })
+      .toEqual({ status: 429, code: "visitor_hourly_limit" });
+    // The alarm's next report, asked after the loss, lists the show: it is counted, and the limit holds on it alone.
+    await h.advanceTo(T0 + 65 * SECOND);
+    expect((await h.request("POST", "/api/v1/shows", { key: "reload-2" })).status).toBe(429);
+    // So does a retry with the lost Join's own key now: the object cannot tell which counted show is that key's, and
+    // checks the limit before the engine could replay the answer (TASKS.md, "Found in M6", for M10 and M11).
+    expect((await h.request("POST", "/api/v1/shows", { key: "lost" })).status).toBe(429);
+    expect({ counted: visitorShows(h, VISITOR_A), made: engineShowsOf(h, VISITOR_A) }).toEqual({ counted: 10, made: 1 });
+  });
+
+  it("counts a lost Join that made no show only until the next report", async () => {
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    earlierShows(h, VISITOR_A);
+    // The connection breaks before the engine reads the request: no show is made, which the object cannot know.
+    setNow(T0 + 10 * SECOND);
+    breakJoin(h, "lost", "before-engine");
+    expect((await h.request("POST", "/api/v1/shows", { key: "lost" })).status).toBe(500);
+    expect((await h.request("POST", "/api/v1/shows", { key: "reload-1" })).status).toBe(429);
+    // The alarm's next report, asked after the loss, lists no new show of the visitor: the Join no longer counts.
+    await h.advanceTo(T0 + 65 * SECOND);
+    expect((await h.request("POST", "/api/v1/shows", { key: "reload-2" })).status).toBe(201);
+    expect({ counted: visitorShows(h, VISITOR_A), made: engineShowsOf(h, VISITOR_A) }).toEqual({ counted: 10, made: 1 });
+  });
+
+  it("does not take a report asked before a Join's answer was lost as settling that Join", async () => {
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    earlierShows(h, VISITOR_A);
+    // The alarm asks for its report at T0 + 64 s, and the answer, made then, reaches the object late.
+    const report = holdPort(h, 8081, isEngineReport, "answer-first");
+    setNow(T0 + 64 * SECOND);
+    h.storage.alarmAt = null;
+    const alarm = h.host.alarm();
+    await report.reached;
+    // Meanwhile the engine makes the visitor's 10th show, and the connection breaks before its 201 reaches the object.
+    breakJoin(h, "lost", "after-engine");
+    expect((await h.request("POST", "/api/v1/shows", { key: "lost" })).status).toBe(500);
+    report.release();
+    await alarm;
+    // That report could not list the show: the Join still counts, until a report asked after it.
+    expect((await h.request("POST", "/api/v1/shows", { key: "reload-1" })).status).toBe(429);
+    await h.advanceTo(T0 + 2 * MINUTE + 5 * SECOND);
+    expect((await h.request("POST", "/api/v1/shows", { key: "reload-2" })).status).toBe(429);
+    expect({ counted: visitorShows(h, VISITOR_A), made: engineShowsOf(h, VISITOR_A) }).toEqual({ counted: 10, made: 1 });
+  });
+
+  it("counts the show that a retry with the same key gets replayed after a lost answer", async () => {
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    earlierShows(h, VISITOR_A, 8);
+    setNow(T0 + 10 * SECOND);
+    breakJoin(h, "ninth", "after-engine");
+    expect((await h.request("POST", "/api/v1/shows", { key: "ninth" })).status).toBe(500);
+    // Try again sends the same key: the engine replays the 201 of the show it made, which is counted now (on 177143e
+    // a replay was never counted).
+    setNow(T0 + 12 * SECOND);
+    const retry = await h.request("POST", "/api/v1/shows", { key: "ninth" });
+    expect({ status: retry.status, replayed: retry.headers.get("idempotency-replayed"), counted: visitorShows(h, VISITOR_A) })
+      .toEqual({ status: 201, replayed: "true", counted: 9 });
+    // The lost Join no longer counts beside it: the 10th show is let through, and the 11th refused.
+    expect((await h.request("POST", "/api/v1/shows", { key: "tenth" })).status).toBe(201);
+    expect((await h.request("POST", "/api/v1/shows", { key: "eleventh" })).status).toBe(429);
+    expect({ counted: visitorShows(h, VISITOR_A), made: engineShowsOf(h, VISITOR_A) }).toEqual({ counted: 10, made: 2 });
+  });
+
+  it("no longer counts a lost Join once its container exits", async () => {
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    earlierShows(h, VISITOR_A);
+    setNow(T0 + 10 * SECOND);
+    breakJoin(h, "lost", "before-engine");
+    expect((await h.request("POST", "/api/v1/shows", { key: "lost" })).status).toBe(500);
+    expect((await h.request("POST", "/api/v1/shows", { key: "reload-1" })).status).toBe(429);
+    // The container exits: a show the Join may have made ended with it, and the visitor never got it.
+    h.container.stopNow(137);
+    await flush();
+    expect((await bodyOf(await h.request("POST", "/api/v1/shows", { key: "reload-2" }))).code).toBe("engine_waking");
+  });
+
+  it("does not go on counting a Join whose container exited while it was on its way", async () => {
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    earlierShows(h, VISITOR_A);
+    const join = holdPort(h, 8080, isJoin, "hold-first");
+    const pending = h.request("POST", "/api/v1/shows", { key: "lost" });
+    await join.reached;
+    h.container.stopNow(137);
+    await flush();
+    join.release();
+    expect((await pending).status).toBe(500);
+    // Its wake was closed before its answer was lost: nothing would settle it, and the exit ended any show of it.
+    expect((await bodyOf(await h.request("POST", "/api/v1/shows", { key: "reload" }))).code).toBe("engine_waking");
+  });
+
+  it("counts a Join whose 201 broke off while its body was read as lost", async () => {
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    earlierShows(h, VISITOR_A);
+    setNow(T0 + 10 * SECOND);
+    breakJoin(h, "lost", "body");
+    const lost = await h.request("POST", "/api/v1/shows", { key: "lost" });
+    expect({ status: lost.status, code: (await bodyOf(lost)).code }).toEqual({ status: 500, code: "internal_error" });
+    expect((await h.request("POST", "/api/v1/shows", { key: "reload" })).status).toBe(429);
+  });
+
+  it("counts a lost Join as a show running since it was forwarded against the day's 30 minutes", async () => {
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    // 29 min 30 s of the visitor's shows today, from an earlier wake.
+    h.storage.sql.rows("INSERT INTO visitor_shows (show_id, visitor, started_ms, ended_ms, seen_ms) VALUES (?, ?, ?, ?, ?)",
+      "earlier", VISITOR_A, T0 - 40 * MINUTE, T0 - 10 * MINUTE - 30 * SECOND, T0 - 10 * MINUTE - 30 * SECOND);
+    setNow(T0 + 10 * SECOND);
+    breakJoin(h, "lost", "after-engine");
+    expect((await h.request("POST", "/api/v1/shows", { key: "lost" })).status).toBe(500);
+    // 35 s later, before any report: the show the engine made has run that long, so the day's 30 minutes are used.
+    setNow(T0 + 45 * SECOND);
+    const reload = await h.request("POST", "/api/v1/shows", { key: "reload" });
+    expect({ status: reload.status, code: (await bodyOf(reload)).code })
+      .toEqual({ status: 429, code: "visitor_daily_limit" });
+  });
+});
+
+/** A show that plays while the day's 3 hours run out, at T0 + 11 min; the stop signal does not end the container. */
+async function budgetRunsOutWhilePlaying(h: HostHarness): Promise<void> {
+  h.container.exitsOnSignal = false;
+  // Earlier wakes today: 2 h 49 min of awake time.
+  storeInterval(h, T0 - 4 * HOUR, T0 - 4 * HOUR + 2 * HOUR + 49 * MINUTE);
+  const showId = await startShow(h);
+  await keepPlaying(h, showId, T0 + 10 * MINUTE + 50 * SECOND, MINUTE);
+  expect((await state(h, showId)).status).toBe(200);
+}
+
+describe("guards that M6's third review found with no test", () => {
+  // Each test fails with its guard alone undone (TASKS.md, "Third review of M6", item 4).
+
+  it("a Join whose wake ended while it waited for readiness is not forwarded to the next wake's engine", async () => {
+    // createShow's check of its wake after the wait (added in M6's review).
+    const h = await hostHarness();
+    expect((await h.request("POST", "/api/v1/shows", { key: "a" })).status).toBe(503);
+    setNow(T0 + 3 * SECOND);
+    // The visitor's retry asks for readiness; the engine answers ready, and the answer reaches the object only after
+    // the container has exited and another visitor's Join has started the next wake.
+    const probe = holdPort(h, 8081, isReadiness, "answer-first");
+    const pending = h.request("POST", "/api/v1/shows", { key: "a" });
+    await probe.reached;
+    h.container.stopNow(137);
+    await flush();
+    expect((await bodyOf(await h.request("POST", "/api/v1/shows", { visitor: VISITOR_B, key: "b" }))).code)
+      .toBe("engine_waking");
+    expect(wakes(h).map((wake) => wake.endedMs === null)).toEqual([false, true]);
+    probe.release();
+    const answer = await pending;
+    expect({ status: answer.status, code: (await bodyOf(answer)).code,
+      forwarded: h.engine.apiRequests.filter((request) => request.headers.get("idempotency-key") === "a").length })
+      .toEqual({ status: 503, code: "engine_waking", forwarded: 0 });
+  });
+
+  it("counts two Joins with one key on their way as one show of the visitor's hour", async () => {
+    // The key de-duplication of Joins on their way (added in M6's second review).
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    earlierShows(h, VISITOR_A, 8);
+    // A tab's Join and its retry with the same key are both on their way: the engine makes one show for them.
+    const hold = holdJoins(h, "first");
+    const first = h.request("POST", "/api/v1/shows", { key: "first" });
+    const retry = h.request("POST", "/api/v1/shows", { key: "first" });
+    for (let i = 0; i < 20 && hold.held() < 2; i++) await flush();
+    expect(hold.held()).toBe(2);
+    // Another tab's Join makes the visitor's 10th show of the hour, not an 11th.
+    const second = await h.request("POST", "/api/v1/shows", { key: "second" });
+    hold.release();
+    const answers = await Promise.all([first, retry]);
+    expect({ second: second.status, first: answers.map((answer) => answer.status), counted: visitorShows(h, VISITOR_A) })
+      .toEqual({ second: 201, first: [201, 201], counted: 10 });
+  });
+
+  it("a readiness answer read after its container exited marks neither that wake nor the next one ready", async () => {
+    // probe()'s check that its wake is still the open one (from M6's build).
+    const h = await hostHarness();
+    expect((await h.request("POST", "/api/v1/wake")).status).toBe(202);
+    setNow(T0 + 3 * SECOND);
+    const probe = holdPort(h, 8081, isReadiness, "answer-first");
+    const pending = h.request("GET", "/api/v1/status");
+    await probe.reached;
+    h.container.stopNow(137);
+    await flush();
+    expect((await h.request("POST", "/api/v1/wake")).status).toBe(202);
+    probe.release();
+    expect((await bodyOf(await pending)).engine).toBe("waking");
+    expect({ ready: wakes(h).map((wake) => wake.readyMs), measured: (await status(h)).wakesMeasured,
+      logged: logs.filter((line) => line.includes("the engine is ready")) })
+      .toEqual({ ready: [null, null], measured: 0, logged: [] });
+  });
+
+  it("/engine/stats answers asleep while the engine is being stopped, and asks it for no report", async () => {
+    // stats()'s check for a stop in progress (from M6's build).
+    const h = await hostHarness();
+    await budgetRunsOutWhilePlaying(h);
+    await h.advanceTo(T0 + 11 * MINUTE);
+    expect({ signals: h.container.signals, running: h.container.running, reason: lastWake(h).stopReason })
+      .toEqual({ signals: [15], running: true, reason: "budget" });
+    // The copy is 56 s old and a show request came 10 s ago, so a refresh would be due.
+    const reads = reportReads(h);
+    const answer = await engineStats(h);
+    expect({ status: answer.status, code: (await bodyOf(answer)).code, reads: reportReads(h) - reads })
+      .toEqual({ status: 503, code: "engine_asleep", reads: 0 });
+  });
+
+  it("/engine/stats whose report comes back after a stop began answers asleep", async () => {
+    // The same check after the refresh's await (M6's third review).
+    const h = await hostHarness();
+    await budgetRunsOutWhilePlaying(h);
+    const report = holdPort(h, 8081, isEngineReport, "answer-first");
+    setNow(T0 + 11 * MINUTE - SECOND);
+    const pending = engineStats(h);
+    await report.reached;
+    await h.advanceTo(T0 + 11 * MINUTE);
+    expect(h.container.signals).toEqual([15]);
+    report.release();
+    const answer = await pending;
+    expect({ status: answer.status, code: (await bodyOf(answer)).code }).toEqual({ status: 503, code: "engine_asleep" });
+  });
+
+  it("/status answers at once while the engine is being stopped, without asking it for readiness", async () => {
+    // status()'s skip of the readiness probe during a stop (from M6's build). probe() would mark nothing then, but the
+    // probe itself went to the stopping engine, and /status waited for its answer.
+    const h = await hostHarness();
+    h.container.exitsOnSignal = false;
+    h.engine.neverReady = true;
+    expect((await h.request("POST", "/api/v1/wake")).status).toBe(202);
+    await h.advanceTo(T0 + 90 * SECOND);
+    expect({ signals: h.container.signals, running: h.container.running, reason: lastWake(h).stopReason })
+      .toEqual({ signals: [15], running: true, reason: "wake_timeout" });
+    const probes = readinessProbes(h);
+    const probe = holdPort(h, 8081, isReadiness, "hold-first");
+    let answered = false;
+    const pending = h.request("GET", "/api/v1/status").then((answer) => {
+      answered = true;
+      return answer;
+    });
+    for (let i = 0; i < 10 && !answered; i++) await flush();
+    const atOnce = answered;
+    probe.release();
+    const answer = await pending;
+    expect({ atOnce, probes: readinessProbes(h) - probes, engine: (await bodyOf(answer)).engine })
+      .toEqual({ atOnce: true, probes: 0, engine: "restarting" });
   });
 });

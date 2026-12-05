@@ -14,7 +14,7 @@
 // the budget and the visitor's limits.
 
 import { DurableObject } from "cloudflare:workers";
-import { nextDayStartMs, utcDay } from "./days";
+import { nextDayStartMs, overlapToday, utcDay } from "./days";
 import { enginePorts, type EnginePorts } from "./engine-ports";
 import type { Env } from "./env";
 import { allowlistedRequest, apiResponse, ENGINE_API_HEADER, IDEMPOTENCY_KEY_HEADER, VISITOR_HEADER } from "./forward";
@@ -50,6 +50,39 @@ interface StatsCopy extends ReportFacts {
   readonly wakeId: number;
   readonly atMs: number;
   readonly stats: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * A `POST /shows` that may have made a show the object has not counted (M6's second and third reviews): one on its way
+ * to the engine, or one whose answer was lost (none came, or a `201` whose show id could not be read).
+ */
+interface Join {
+  readonly visitor: string;
+  readonly key: string;
+  /** The wake it was forwarded to, and when. */
+  readonly wakeId: number;
+  readonly sinceMs: number;
+  /** `creationEvents` once its answer was lost (the end of its forward), or null while it is on its way. */
+  lostAtEvent: number | null;
+}
+
+/** A refresh of the stats copy that `GET /engine/stats` began (M6's third review). */
+interface StatsRefresh {
+  readonly wakeId: number;
+  readonly startedMs: number;
+  /** The read while it is on its way; null once it is done. */
+  running: Promise<void> | null;
+  /** Whether it failed, once it is done. */
+  failed: boolean;
+}
+
+/** Who reads the engine report: the alarm's reads alone count towards its three failed reports in a row. */
+type ReportReader = "alarm" | "stats";
+
+/** A forwarded request's answer. `answered` is false when none came, and `response` is then the object's 500. */
+interface Forwarded {
+  readonly response: Response;
+  readonly answered: boolean;
 }
 
 const KEY = {
@@ -94,10 +127,17 @@ export class EngineHost extends DurableObject<Env> {
 
   /**
    * The same requests by visitor and idempotency key, from when they are forwarded until their show is counted (M6's
-   * second review): each may make a show of the visitor's hour at any moment, so the hourly limit counts them, or
-   * two Joins of one visitor at once both passed it. In memory too.
+   * second review): each may make a show of the visitor's hour at any moment, so the visitor's limits count them, or
+   * two Joins of one visitor at once both passed the hourly one. A Join whose answer was lost stays here after its
+   * request (M6's third review: the engine may have made its show, and the next Join of the visitor made an 11th)
+   * until the object knows: a report asked after it, which lists the show if the engine made it; a `201` for its key;
+   * or its container's exit. In memory too: a restarted object forgets them, and its next report counts the show, as
+   * it counts any show the object missed.
    */
-  private readonly joins: { readonly visitor: string; readonly key: string }[] = [];
+  private joins: Join[] = [];
+
+  /** The last refresh of the stats copy that `/engine/stats` began, for one at a time and at most every 5 s. */
+  private statsRefresh: StatsRefresh | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -200,6 +240,9 @@ export class EngineHost extends DurableObject<Env> {
 
   private async status(ports: EnginePorts): Promise<Response> {
     const wake = this.store.openWake();
+    // Probed while waking (Section 4, Wake), never while stopping. probe() would mark nothing then, but the probe
+    // itself goes to an engine that is shutting down, often one stopped for not answering readiness in 90 s, and the
+    // page's /status would wait for it, up to 5 s (M6's third review; tested).
     if (wake !== null && wake.readyMs === null && ports.running() && this.stopping() === null) {
       await this.probe(ports, wake);
     }
@@ -253,22 +296,61 @@ export class EngineHost extends DurableObject<Env> {
   // GET /api/v1/engine/stats: from the stats copy; never a wake, never show traffic (Section 9, D23).
 
   private async stats(ports: EnginePorts, now: number): Promise<Response> {
-    const wake = this.store.openWake();
-    if (!ports.running() || wake === null || wake.readyMs === null || this.stopping() !== null) return engineAsleep();
-    let copy = this.statsCopy(wake);
+    const wake = this.statsWake(ports);
+    if (wake === null) return engineAsleep();
+    const copy = this.statsCopy(wake);
     const lastShowRequest = this.lastShowRequest(wake);
     const showActive = lastShowRequest !== null && now - lastShowRequest <= HOST.statsShowWindowMs;
-    if (copy === null || (showActive && now - copy.atMs >= HOST.statsRefreshMs)) {
-      await this.readReport(ports, wake);
-      copy = this.statsCopy(wake);
-    }
-    if (copy === null) return engineAsleep();
+    if (copy === null || (showActive && now - copy.atMs >= HOST.statsRefreshMs)) await this.refreshStats(ports, wake);
+    // The await let other events in (M6's reviews): answer on the wake as it is now.
+    const current = this.statsWake(ports);
+    const fresh = current !== null && current.id === wake.id ? this.statsCopy(current) : null;
+    if (current === null || fresh === null) return engineAsleep();
     return json(200, {
-      engine: this.engineState(ports, wake),
-      runningShows: copy.runningShows,
-      stats: copy.stats,
-      ageMs: Math.max(0, Date.now() - copy.atMs),
+      engine: this.engineState(ports, current),
+      runningShows: fresh.runningShows,
+      stats: fresh.stats,
+      ageMs: Math.max(0, Date.now() - fresh.atMs),
     });
+  }
+
+  /**
+   * The wake `/engine/stats` answers for: open, ready, with its container running and no stop in progress. From the
+   * stop signal to the container's exit (up to 10 s) the view gets `engine_asleep`, as after the exit, and the
+   * engine, which is shutting down, is asked for no report (M6's third review; tested).
+   */
+  private statsWake(ports: EnginePorts): WakeRow | null {
+    const wake = this.store.openWake();
+    return ports.running() && wake !== null && wake.readyMs !== null && this.stopping() === null ? wake : null;
+  }
+
+  /**
+   * Refreshes the stats copy for `/engine/stats`: "at most every 5 s" (Section 9). A good read makes a copy that lasts
+   * 5 s; added after M6's third review, one read at a time, which every request that comes meanwhile waits for (five
+   * views polling at once read five reports), and no read within 5 s of one that failed began (the copy does not get
+   * newer then, and every poll read again). In memory: no read outlives this instance.
+   */
+  private refreshStats(ports: EnginePorts, wake: WakeRow): Promise<void> {
+    const now = Date.now();
+    const last = this.statsRefresh;
+    if (last !== null && last.wakeId === wake.id) {
+      if (last.running !== null) return last.running;
+      if (last.failed && now - last.startedMs < HOST.statsRefreshMs) return Promise.resolve();
+    }
+    const refresh: StatsRefresh = { wakeId: wake.id, startedMs: now, running: null, failed: false };
+    const running = this.readReport(ports, wake, "stats")
+      .then((report) => {
+        refresh.failed = report === null;
+      }, (error: unknown) => {
+        refresh.failed = true;
+        throw error;
+      })
+      .finally(() => {
+        refresh.running = null;
+      });
+    refresh.running = running;
+    this.statsRefresh = refresh;
+    return running;
   }
 
   // POST /api/v1/shows: the only show request that may wake the engine (D22).
@@ -295,35 +377,62 @@ export class EngineHost extends DurableObject<Env> {
     if (!ports.running() || this.store.openWake()?.id !== wake.id) return engineWaking();
     // D23: the 10-minute rule counts show requests only.
     this.store.set(KEY.lastShowRequest, String(at));
-    const join = { visitor, key };
+    const join: Join = { visitor, key, wakeId: wake.id, sinceMs: at, lostAtEvent: null };
     this.joins.push(join);
     try {
       this.creating++;
       this.creationEvents++;
-      let answer: Response;
+      let sent: Forwarded;
       try {
-        answer = await this.forward(ports, wake, request);
+        sent = await this.forward(ports, wake, request);
       } finally {
         this.creating--;
         this.creationEvents++;
       }
-      // Count the show against the visitor only for a new show: a 201 that is not a replay (Section 4).
-      if (answer.status === 201 && answer.headers.get("idempotency-replayed") !== "true") {
-        const text = await answer.text();
-        const showId = showIdOf(text);
-        if (showId !== null) {
-          // A 201 read after the container exited (a crash, or a stop the engine finished the request through):
-          // the show ended with its container (M6's review).
-          const ended = this.store.openWake()?.id === wake.id ? null : (this.store.wake(wake.id)?.endedMs ?? Date.now());
-          this.store.countShow(showId, visitor, Date.now(), ended);
-          this.store.markShowRan(wake.id);
-        }
-        return apiResponse(201, answer.headers, text);
+      // A Join whose answer is lost goes on counting against the visitor (M6's third review) while its container runs:
+      // a report asked from here on lists its show if the engine made it before it answered. If the container exited
+      // meanwhile, its wake is closed and nothing would settle it; as at that close, it no longer counts.
+      const forwardEnded = this.creationEvents;
+      const markLost = (): void => {
+        if (this.openNow(ports, wake) !== null) join.lostAtEvent = forwardEnded;
+      };
+      const answer = sent.response;
+      if (!sent.answered) {
+        // No answer came: the engine may have made the show (the connection broke after it, or the 30 s ran out).
+        markLost();
+        return answer;
       }
-      return answer;
+      if (answer.status !== 201) return answer;
+      let text: string | null = null;
+      let readError: unknown = null;
+      try {
+        text = await answer.text();
+      } catch (error) {
+        readError = error;
+      }
+      const showId = text === null ? null : showIdOf(text);
+      if (showId === null) {
+        // The engine made a show whose id the object cannot read: as lost.
+        markLost();
+        if (text !== null) return apiResponse(201, answer.headers, text);
+        const errorId = crypto.randomUUID();
+        console.error(`engine host: the answer to a new show broke off: error ${errorId}: ${describe(readError)}`);
+        return internalError(errorId);
+      }
+      // Count the show against the visitor (Section 4): a new show, or one whose earlier answer was lost, which a retry
+      // with the same key gets replayed (M6's third review; before it, a replay was never counted). A show counted
+      // already is not counted again. A 201 read after the container exited (a crash, or a stop the engine finished
+      // the request through): the show ended with its container (M6's review).
+      const ended = this.store.openWake()?.id === wake.id ? null : (this.store.wake(wake.id)?.endedMs ?? Date.now());
+      this.store.countShow(showId, visitor, Date.now(), ended);
+      this.store.markShowRan(wake.id);
+      // The visitor's Joins with this key whose answers were lost made this show, if any: it is counted now.
+      this.dropJoins((other) => other.lostAtEvent !== null && other.visitor === visitor && other.key === key);
+      return apiResponse(201, answer.headers, text ?? "");
     } finally {
-      // Only now that its show is counted (or none was made) does the request stop counting as on its way.
-      this.joins.splice(this.joins.indexOf(join), 1);
+      // Only now that its show is counted (or none was made) does the request stop counting as on its way; one whose
+      // answer was lost goes on counting until the object knows whether its show was made.
+      if (join.lostAtEvent === null) this.dropJoins((other) => other === join);
     }
   }
 
@@ -338,11 +447,14 @@ export class EngineHost extends DurableObject<Env> {
       return showNotFound();
     }
     this.store.set(KEY.lastShowRequest, String(Date.now()));
-    return this.forward(ports, wake, request);
+    return (await this.forward(ports, wake, request)).response;
   }
 
-  /** The request as the engine gets it: allowlisted headers plus `X-Engine-Api` (Section 5, Versioning). */
-  private async forward(ports: EnginePorts, wake: WakeRow, request: Request): Promise<Response> {
+  /**
+   * The request as the engine gets it: allowlisted headers plus `X-Engine-Api` (Section 5, Versioning). Not answered
+   * when the connection failed or the 30 s ran out.
+   */
+  private async forward(ports: EnginePorts, wake: WakeRow, request: Request): Promise<Forwarded> {
     const url = new URL(request.url);
     const body = request.method === "POST" ? await request.arrayBuffer() : null;
     const extra: Record<string, string> = { [ENGINE_API_HEADER]: ENGINE_API_VERSION };
@@ -354,16 +466,16 @@ export class EngineHost extends DurableObject<Env> {
     } catch (error) {
       const errorId = crypto.randomUUID();
       console.error(`engine host: the engine did not answer: error ${errorId}: ${describe(error)}`);
-      return internalError(errorId);
+      return { response: internalError(errorId), answered: false };
     }
     if (answer.status === 503) {
       // An engine that speaks another API version answers engine_restarting: drain and restart it (beginDrain drains
       // nothing if this wake's container exited while the request was on its way).
       const text = await answer.text();
       if (problemCode(text) === "engine_restarting") this.beginDrain(ports, wake, "api_version", Date.now());
-      return apiResponse(503, answer.headers, text);
+      return { response: apiResponse(503, answer.headers, text), answered: true };
     }
-    return apiResponse(answer.status, answer.headers, answer.body);
+    return { response: apiResponse(answer.status, answer.headers, answer.body), answered: true };
   }
 
   // The alarm (Section 9): its body in try/finally, and while a container runs the finally always sets the
@@ -416,7 +528,7 @@ export class EngineHost extends DurableObject<Env> {
     // A Join on its way to the engine when the report is asked for, or one that starts or ends while it is read,
     // may have made a show the report does not list (M6's review): one on its way now, or a start or an end since.
     const eventsBefore = this.creationEvents;
-    const report = await this.readReport(ports, wake);
+    const report = await this.readReport(ports, wake, "alarm");
     const showMayBeStarting = this.creating > 0 || this.creationEvents !== eventsBefore;
     // As above: nothing to decide for a wake whose container exited during the awaits. Closing it ended its shows
     // and cleared its values, the last show request among them, so the 10-minute rule counted from the wake's start.
@@ -513,11 +625,18 @@ export class EngineHost extends DurableObject<Env> {
   }
 
   /**
-   * Reads the engine report: refreshes the stats copy and the visitors' show times, or counts a failure. Null if it
-   * failed, or if the wake's container exited while it was read.
+   * Reads the engine report: refreshes the stats copy and the visitors' show times, and settles the Joins whose answers
+   * were lost before it was asked; or, read by the alarm, counts a failure. Null if it failed, or if the wake's
+   * container exited while it was read.
+   *
+   * The alarm's rule of three failed reports in a row counts the alarm's own reads, a minute apart (Section 9). A
+   * failed refresh of the stats copy is not one of them (M6's third review): the engineer view asks for one every 5 s
+   * while a show runs, and two failed polls and one failed alarm report stopped the engine under running shows. A good
+   * report, whoever read it, still starts the count again: the engine did report.
    */
-  private async readReport(ports: EnginePorts, wake: WakeRow): Promise<EngineReport | null> {
+  private async readReport(ports: EnginePorts, wake: WakeRow, reader: ReportReader): Promise<EngineReport | null> {
     const askedAt = Date.now();
+    const askedAtEvent = this.creationEvents;
     let report: EngineReport | null = null;
     let failure: unknown = null;
     try {
@@ -535,6 +654,8 @@ export class EngineHost extends DurableObject<Env> {
     // not write them again. Such a report re-opened the shows the exit had ended, so they counted as running for good.
     if (this.openNow(ports, wake) === null) return null;
     if (report === null) {
+      // A failed refresh of the stats copy changes nothing and logs nothing: the alarm's next read counts and logs.
+      if (reader !== "alarm") return null;
       const failed = this.failedReports() + 1;
       this.store.set(KEY.failedReports, String(failed));
       console.warn(`engine host: the engine report failed (${failed} in a row): ${describe(failure)}`);
@@ -553,6 +674,9 @@ export class EngineHost extends DurableObject<Env> {
     this.store.setJson(KEY.stats, copy);
     if (report.showRanSinceStart) this.store.markShowRan(wake.id);
     const ended = this.store.applyReportedShows(report.shows, report.endedShows, now, askedAt);
+    // A Join of this wake whose answer was lost before this report was asked is settled: if the engine made its show,
+    // the report lists it (running, or ended in the last 10 minutes), and it was counted just now.
+    this.dropJoins((join) => join.lostAtEvent !== null && join.wakeId === wake.id && join.lostAtEvent <= askedAtEvent);
     for (let i = 0; i < ended; i++) console.log(`engine host: a show ended (${report.runningShows} running)`);
     if (report.apiVersion !== Number(ENGINE_API_VERSION)) this.beginDrain(ports, wake, "api_version", now);
     return report;
@@ -638,6 +762,9 @@ export class EngineHost extends DurableObject<Env> {
     this.store.closeWake(wake.id, endedMs, outcome);
     this.store.endRunningShows(endedMs);
     this.clearWakeState();
+    // A Join of this wake whose answer was lost no longer counts: a show it may have made ended with the container,
+    // and its visitor never got it. (A 201 that did reach the object counts, ended then: M6's review.)
+    this.dropJoins((join) => join.lostAtEvent !== null && join.wakeId === wake.id);
     const awakeS = Math.round((endedMs - wake.startedMs) / 1000);
     const why = stopping !== null ? `, stopped: ${STOP_WORDS[stopping.reason]}` : "";
     console.log(`engine host: the engine has stopped (${outcome}${why}), awake ${awakeS} s`);
@@ -650,21 +777,27 @@ export class EngineHost extends DurableObject<Env> {
   // Limits and answers.
 
   /**
-   * D25: 10 shows in the last hour, and 30 minutes of shows today (UTC), per visitor. The visitor's other Joins on
-   * their way to the engine count as shows of this hour (M6's second review), a Join with the same key excepted: the
-   * engine makes at most one show per key.
+   * D25: 10 shows in the last hour, and 30 minutes of shows today (UTC), per visitor. The visitor's other Joins that
+   * may have made a show not counted yet (on their way, or with their answer lost) count as shows running since they
+   * were forwarded (M6's second and third reviews): one per key, since the engine makes at most one show per key, and
+   * none for this request's own key.
    */
   private visitorLimit(visitor: string, key: string, now: number): Response | null {
     const starts = this.store.visitorShowStarts(visitor, now - TIME.HOUR);
-    const onTheirWay = new Set(this.joins.filter((join) => join.visitor === visitor && join.key !== key)
-      .map((join) => join.key)).size;
-    const shows = starts.length + onTheirWay;
+    const pending = new Map<string, number>();
+    for (const join of this.joins) {
+      if (join.visitor !== visitor || join.key === key) continue;
+      pending.set(join.key, Math.min(pending.get(join.key) ?? join.sinceMs, join.sinceMs));
+    }
+    const shows = starts.length + pending.size;
     if (shows >= HOST.visitorShowsPerHour) {
-      // The show that must leave the hour first: a counted one, since those on their way are the newest.
+      // The show that must leave the hour first: a counted one, since those not counted yet are the newest.
       const freeAt = (starts[shows - HOST.visitorShowsPerHour] ?? now) + TIME.HOUR;
       return visitorHourlyLimit(HOST.visitorShowsPerHour, Math.max(1, Math.ceil((freeAt - now) / 1000)));
     }
-    if (this.store.visitorShowMsToday(visitor, now) >= HOST.visitorShowMsPerDay) {
+    let showMs = this.store.visitorShowMsToday(visitor, now);
+    for (const sinceMs of pending.values()) showMs += overlapToday(sinceMs, now, now);
+    if (showMs >= HOST.visitorShowMsPerDay) {
       const reopens = nextDayStartMs(now);
       return visitorDailyLimit(HOST.visitorShowMsPerDay / TIME.MINUTE, new Date(reopens).toISOString(),
         Math.max(1, Math.ceil((reopens - now) / 1000)));
@@ -710,6 +843,10 @@ export class EngineHost extends DurableObject<Env> {
   private statsCopy(wake: WakeRow): StatsCopy | null {
     const copy = this.store.getJson<StatsCopy>(KEY.stats);
     return copy !== null && copy.wakeId === wake.id ? copy : null;
+  }
+
+  private dropJoins(drop: (join: Join) => boolean): void {
+    this.joins = this.joins.filter((join) => !drop(join));
   }
 }
 
