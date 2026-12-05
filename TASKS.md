@@ -1,8 +1,9 @@
 # TASKS
 
-Last updated: 2026-12-05 (M6 reviewed and fixed: a show being created is no longer stopped under the
-visitor, each visitor's show time ends with the show, and a drain gives the page a minute for its
-result; its checks ran again, the dev engine still on 18080; M7 next).
+Last updated: 2026-12-05 (M6 reviewed a second time and fixed: what the Durable Object does after an
+await is decided on the state after it, so the alarm no longer stops a wake a Join found ready, and
+a drain gives a hidden page its 3 minutes; its checks ran again, the dev engine still on 18080; M7
+next).
 
 ## Status
 
@@ -265,6 +266,9 @@ result; its checks ran again, the dev engine still on 18080; M7 next).
   ran to the next engine report, not to the show's end; a drain stopped the container with no time
   for the page's last poll). Each was reproduced here first, then fixed, with tests that fail on the
   code before the fix (details under "Review of M6"); the review's four tests are kept as written.
+  (Added after M6's second review: the first must-fix was fixed only on the paths that review named.
+  The alarm's own readiness probe was another way to the same `201`, then `404`, fixed in the next
+  entry; and the drain's minute is now 3 minutes.)
   The engine report now also lists the shows that ended in the last 10 minutes (`endedShows`), and a
   drain stops a minute after the last show; `ARCHITECTURE.md` Sections 5, 9, 10 and 12 say so, with
   the reasons. All of M6's "Done when" checks were run again on the fixed code: 106 Vitest tests,
@@ -272,6 +276,29 @@ result; its checks ran again, the dev engine still on 18080; M7 next).
   dev`, `play.mjs` played a whole show (the dev engine again on 18080), the object ended the
   visitor's show 3 ms after the engine logged its end, and the log check, now with the object's own
   hash, found none of the 8 values. Next: M7.
+- 2026-12-05: M6 reviewed a second time and fixed. The review re-ran M6's checks (all matched) and
+  found each fix of the first review working for the path it named, but failed M6 on one must-fix
+  problem: while the alarm waited for its readiness probe, a Join's own probe could find the engine
+  ready and get `201`, and the alarm then stopped the ready engine as not ready, so the visitor's
+  next poll got `404`. That is the first review's must-fix by another path, which this file had
+  called fixed (the entry above and "Review of M6" now say what that fix covered). The same cause,
+  acting after an await on what was read before it, gave two should-fix problems (a report read
+  after the container's exit re-opened the visitor shows the exit had ended; a stop decided after the
+  exit left a stop with no wake, so every Join got `503 engine_restarting` while asleep) and a minor
+  one (`POST /wake` answered ready for a stopping engine); the other minor one was the drain's
+  minute, which left out D19's pause for a hidden page. Each was reproduced here first, with the
+  review's six tests (kept as written). The fix is at the root: what the Durable Object does after an
+  await it decides on the wake as it is after it, or not at all if the container exited. Looking at
+  every other await found four more cases, each fixed with a test that fails without its fix: a drain
+  begun after the exit, which refused every Join while asleep; `/engine/stats` answering from a gone
+  engine's report; a Join whose wait for readiness crossed 2 h 50 min, or the visitor's 10th show of
+  the hour, still forwarded; and two Joins of one visitor at once both passing the hourly limit at 9
+  shows. A drain now stops 3 minutes after the last show, tied by a test to the engine's pause.
+  `ARCHITECTURE.md` Sections 5, 9, 10 and 12 say so, with the reasons (details under "Second review
+  of M6"). All of M6's "Done when" checks were run again: 121 Vitest tests passed (the engine did not
+  change); through `wrangler dev`, `play.mjs` played a whole show (the dev engine again on 18080),
+  the idle stop came 5 minutes after the show's end, and the log check with the object's own hash
+  found none of the 8 values. Next: M7.
 
 ### Verified in M6
 
@@ -327,7 +354,7 @@ and the check of 21:03 after both.
     engine stops (`drained`) at the first alarm after it ends, or 30 min after the drain began with
     a show still running; also a drain on a new image (the next wake starts it) and on another API
     version (since M6's review, item 5, a drain stops a minute after the last show ended, not at
-    the first alarm after);
+    the first alarm after; since its second review, 3 minutes after);
   - the visitor limits: the 11th show in an hour gets `429 visitor_hourly_limit` with `Retry-After`
     3030 (the first of the 10 plus an hour), a replayed `201` is not counted, another visitor is not
     refused, and an hour after the first show the visitor may start again; 30 min of show time today
@@ -479,7 +506,10 @@ after `. .\scripts\env.ps1`.
    test failed; without putting the stop off, review tests 1 to 3 and the refused-Join test; without
    the count of starts and ends, review test 2 and the refused-Join test; without the count in
    flight, review tests 1 and 3; without the report's asking time, the report-before-count test;
-   without the probe's guard, the refusal test.
+   without the probe's guard, the refusal test. (Added after M6's second review: this fixed the paths
+   named here only. The alarm's own readiness probe was another way to the same `201`, then `404`:
+   while it waited, a Join's probe found the wake ready and the Join got `201`, and the alarm then
+   stopped the wake as not ready. See "Second review of M6".)
 2. Must-fix: "Verified in M6" said its log check had searched for "the visitor hash". Reproduced in
    this run: `play.mjs` sends its own random `X-Visitor` (32 hex digits, `247551a7...`), which the
    Worker's allowlist drops, and `--secrets` wrote that value; the hash the system used, read from the
@@ -529,7 +559,9 @@ after `. .\scripts\env.ps1`.
    `host-rules.test.ts`, "stops a drain once no show has run for a minute, or 30 minutes after it
    began" (on HEAD `drained`) and a `nextAlarmAt` case (on HEAD the alarm a minute later instead of
    at 40 s). With the minute undone in `decideStop`, the drain test and that first `host-rules` test
-   failed.
+   failed. (Changed in M6's second review to 3 minutes: the minute left out a page that said it was
+   hidden, which polls again only when shown and which the engine waits for up to 3 minutes, D19 and
+   D21. See "Second review of M6".)
 
 All of M6's "Done when" checks again, on the fixed code:
 
@@ -591,6 +623,159 @@ All of M6's "Done when" checks again, on the fixed code:
   answered on 8787, 18080, 8081, 8090 or 8080 (Node `fetch`). `check-log` on the complete logs (78
   and 147 lines, the engine's ending with Maven's lines about the stop): none of the 8 values. The
   two folders this run's `wrangler dev` made under `.wrangler/tmp` were removed.
+
+### Second review of M6 (2026-12-05): each problem reproduced, then fixed
+
+A second independent review re-ran M6's checks (all matched the entries above) and found each fix of
+the first review working for the path it named, but reported five problems: one must-fix, two
+should-fix and two minor. The first four have one cause. While the Durable Object waits for the
+container (a readiness probe, the engine report, `inspect()`, a forwarded request), the input gate
+lets the alarm, other requests and `monitor()` run, and the object then acted on the wake row, the
+time or the limits it had read before the await. The review's six tests
+(`worker/test/ReviewAlarmAfterAwait.test.ts`) are kept as written. All times +08:00, on this
+machine; Vitest from PowerShell.
+
+Reproduced on HEAD (d905e29) at 02:29:06, `npx vitest run worker/test/ReviewAlarmAfterAwait.test.ts`:
+6 failed of 6, with the review's values.
+
+1. Must-fix: the alarm's waking branch awaited its readiness probe, then decided on the wake row and
+   the time it had read before it. A Join's probe that found the engine ready meanwhile gave the
+   visitor `201`, and the alarm then stopped the ready engine as `wake_timeout`: test 1, `{ poll:
+   404, signals: [ 15 ], stopReason: "wake_timeout" }`. It is the first review's must-fix 1 by
+   another path, which the Status entry and "Review of M6" item 1 called fixed; both now say what
+   that fix covered.
+2. Should-fix: the engine report's reader wrote after its await with no check that its wake was still
+   open. A report answered before an out-of-memory kill and read after it re-opened the visitor show
+   that the exit had ended, so it ran for good: test 2, `openAfterReport` 1, and the same visitor 31
+   minutes later `429 visitor_daily_limit`.
+3. Should-fix: a stop decided after the container exited during the alarm's awaits (`wake_timeout`
+   on the old row, or the 10-minute rule, which counted from the wake's start once the exit had
+   cleared the wake's last show request) left a stop with no wake, so every Join got `503
+   engine_restarting` while `/status` said asleep: tests 3 to 5, `{ status: "asleep", join: 503,
+   code: "engine_restarting", starts: 1 }`; test 5 also stored `no_show_requests` as the crashed
+   wake's stop reason.
+4. Minor: `POST /wake` answered from its probe's answer: `200 { engine: "ready", prewake: true }` for
+   a wake the alarm had stopped meanwhile (test 6).
+5. Minor: Section 9 and the setting's comment justified the drain's minute by D21's quiet minute
+   only. A page that said it was hidden polls again only when it is shown, and the engine waits for
+   it up to its pause left, at most 3 minutes (D19), so during a drain such a page, back after more
+   than a minute, lost its result (`404`). The review wrote no test for it; the tests below that
+   expect 3 minutes fail on HEAD's code.
+
+Fixed in `worker/src/engine-host.ts` at the root: what the object does after an await it decides on
+the wake as it is after it (`openNow`: the container still runs and the wake is still the open one),
+at the time it is then, or not at all. The alarm's waking branch decides on that row after the probe
+(a wake that is ready by then is left to the next alarm, which reads a report), and its ready branch
+after `inspect()` and the report; the report's reader writes nothing for a wake whose container
+exited while it was read; `POST /wake` answers with the engine's state after its probe. Looking at
+every other await after which the object acts found four more cases of the same cause, each fixed,
+with a test in `engine-host.test.ts` ("what is done after an await is decided on the state after it")
+that fails without its fix:
+
+- a drain begun after the container exited, from a forwarded request's `engine_restarting` or from
+  `inspect()`, outlived the wake and refused every Join while the engine slept; a drain is now begun
+  only on a wake that is open;
+- `/engine/stats` whose report was read after the exit answered with the gone engine's numbers; it
+  now answers `503 engine_asleep`;
+- a Join that waited for readiness was forwarded on the budget and the visitor's limits as read
+  before the wait: one whose wait crossed 2 h 50 min got `201`, not `503 closed_for_today`, and one
+  that waited while the same visitor's other Join made their 10th show of the hour made an 11th. Both
+  are now checked again after the wait;
+- two Joins of one visitor at once, with different idempotency keys, each passed the hourly limit at
+  9 shows, so the visitor had 11 (D25 and Section 10 call the limits exact). A Join now counts as a
+  show of the visitor's hour from when it is forwarded until its show is counted (in memory, by key,
+  so a retry with its own key is not refused for it).
+
+Problem 5: `HOST.drainGraceMs` is now 3 minutes, and a new test in `host-rules.test.ts` reads
+`shared/show-settings.json` and fails if the grace is shorter than the engine's pause
+(`timers.awayLimitMs`) or its quiet minute (`limits.quietAfterWallMs`), or not shorter than the idle
+stop. `ARCHITECTURE.md` Sections 5, 9 (the alarm's item 5 and Draining), 10 and 12 say what changed
+and why.
+
+The tests, on HEAD's `worker/src` in a scratch copy (`.tools/m6r2-check.mjs`, 13:55:51; the tree was
+not touched): 21 failed and 100 passed of 121, the review's 6, the 8 new tests, and the 7 drain tests
+that now expect 3 minutes (4 in `engine-host.test.ts`, 3 in `host-rules.test.ts`). Then each guard of
+the fix was undone alone in the fixed code (13:55:53 to 13:56:17), and the tests named caught each:
+the waking branch on the old row and time (review tests 1 and 3) or on a closed wake (test 3); the
+ready branch on a closed wake (tests 4 and 5); the report's reader without its check (test 2 and the
+stats test); a drain without its check (the two drain tests); `/wake` answering from the probe (test
+6 and the early-wake test); no budget check after the wait, and no limit check (one test each); Joins
+on their way not counted (the two tests of Joins on their way), counted with the same key (the retry
+test), or counted only until the answer, before its body was read and the show counted (the body
+test); and the grace back at a minute (7 tests). The engine did not change in this round.
+
+Accepted, not fixed: a report that the alarm reads while a Join is on its way may already list that
+Join's show, and the object then adds it from the report while the Join still counts itself. For
+that moment the visitor's hour counts the show twice, so another Join of theirs could be refused
+(`429` with `Retry-After`) when they have 9 shows in the hour, not 10. The limit is then stricter by
+one, never looser.
+
+All of M6's "Done when" checks again, on the fixed code:
+
+- `npm test -- --reporter=default` from PowerShell, started 14:00:22.956: 10 test files, 121 tests
+  passed, Vitest's duration 1.76 s; then `npm run typecheck`: exit 0. (Also 121 passed at 13:51 and
+  13:55:15.) The CPU lines (Node v26.3.1, win32 x64): the dearest mean `POST /shows`, 0.282 ms CPU
+  and 0.242 ms wall; the alarm 0.124 and 0.129; the slowest single run 12.0 ms of wall time (an
+  alarm), and the first request of the process 19.6 ms. The files as committed differ from that
+  run's only in this file; on them, started 14:10:03: 121 tests passed, 1.72 s, and `npm run
+  typecheck` exit 0 (the dearest mean `POST /shows`, 0.297 ms CPU; the slowest single run 12.5 ms,
+  an alarm; the first request 21.0 ms).
+- The engine (`engine/`), `shared/` and `scripts/` are unchanged since d905e29 (`git diff --stat
+  d905e29` on them prints nothing), so `.\mvnw.cmd -B clean verify` was not run again. Its last run
+  on this machine was the second review's own, on d905e29 (its log under `.tools/`: 01:58:53 to
+  02:04:42, BUILD SUCCESS, 247 tests and 1 integration test, 0 failures), and the dev engine below
+  ran from that build.
+- `node --test "scripts/tests/*.test.mjs"` (14:00:31): 25 tests, 25 passed.
+- `npx wrangler dev --help` (14:00:39): no option mentions containers or Docker (the same text as in
+  the first review's re-run).
+- The dev engine on 18080, from a `.cmd` file under `.tools/` (started 14:00:51): "Tomcat started on
+  ports 18080 (http), 8090 (http)", "Tomcat started on port 8081 (http)", "Started EngineApplication
+  in 3.219 seconds"; readiness `UP` at 14:01:07.567. Port 8080 did not answer (14:00:48), but the run
+  kept 18080.
+- `node scripts/make-headers.mjs --dev --out worker/dev-assets/_headers` (14:01:22), then
+  `WRANGLER_SEND_METRICS=false npx wrangler dev -c wrangler.dev.jsonc --var
+  ENGINE_URL:http://localhost:18080 --persist-to <a new folder under .tools/>` (14:01:27): "Ready on
+  http://127.0.0.1:8787", with the same bindings as in M6.
+- The reach script (14:01:39): `GET /api/v1/status` `200` with `engine: "asleep"`; `POST
+  /api/v1/wake` `200 {"engine":"ready","prewake":true}`; `GET /api/v1/engine/stats` `200` with the
+  engine report's stats; a foreign `Origin` `403 forbidden_origin` on `/wake` and on `/shows`; `GET
+  /api/v1/test/crowds` `404`; `OPTIONS /api/v1/shows` `405` with `Allow: POST`.
+- `node scripts/play.mjs http://localhost:8787 --report http://localhost:8081 --secrets <file>`,
+  14:01:44.367 to 14:02:23.608: exit 0; `POST /shows -> 201 in 75 ms`; the first payment staged
+  (`202`), the retry `201` with the ticket, `chargeCount 1`, `recoveredFromTimeout true`, `settledBy
+  "retry"`; result `sold_out`, 432 of 432 sold, `secondTicketsRefused 0`, `chargedTwice 0`,
+  `checkComplete true`, `durationWallMs` 33543; all 10 checks "ok".
+- `node scripts/headers.mjs http://localhost:8787/` (14:02:30): `200` with the dev build's CSP, the
+  same as M6's, exit 0. On `/api/v1/status`: `cache-control: no-store`, `x-content-type-options:
+  nosniff` and `cross-origin-resource-policy: same-origin`, and no CSP (exit 1, as written).
+- `WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run` (14:02:44 to 14:02:49): as it is, exit
+  1, `game/dist` does not exist; with a temporary stand-in `game/dist` (the dev page and the
+  production `_headers`), exit 1, "The Docker CLI is needed to build the configured image before
+  deploying (even in dry-run mode)"; a temporary copy of the config without its `containers` block,
+  exit 0: "Total Upload: 60.86 KiB / gzip: 16.80 KiB" (58.24 KiB in the first review's re-run), the
+  bindings listed, "--dry-run: exiting now." The stand-in and the copy were then deleted.
+- The object's own lines in `wrangler dev`'s output: "waking the engine (early wake)", "the engine
+  is ready, 10 ms after the start call", "a show ended (0 running)", then "stopping the engine: no
+  show for 5 minutes" and "the engine has stopped (exited, stopped: no show for 5 minutes), awake 341
+  s", with no request after the headers check. Its SQLite, read read-only at 14:02:56 and again after
+  the stop (14:07:27): one wake, an early wake from 14:01:39.719 (ready 10 ms later, `show_ran` 1) to
+  14:07:21.104, `idle`, "exited", last seen by the alarm that stopped it at 14:07:21.100, 5 min 0.008
+  s after the visitor's show ended by its row; and the one visitor show, from 14:01:44.504 (the
+  `201`'s arrival) to 14:02:21.092, 3 ms after the engine logged its end (14:02:21.089).
+- `node scripts/check-log.mjs` with the object's own visitor hash (read as in the first review's
+  re-run) and with `play.mjs`'s secrets, on the complete logs (14:07:58): `wrangler dev`'s output
+  (87 lines) and the dev engine's log (147 lines, ending with Maven's lines about the stop), none of
+  the 8 values. A scratch copy of the engine log with the hash appended gave "FOUND the visitor
+  hash". As before, `wrangler dev`'s output had its own lines per request (50) and banner lines with
+  `127.0.0.1:8787` (13), and the engine's log the designed once-per-start line and the embedded
+  PostgreSQL's two loopback listen lines.
+- Stopped by the process ids started (each recorded when it started): at 14:07:32.340 the wrangler
+  process of `wrangler dev` (the rest of its tree, workerd, esbuild, node, `cmd` and the shells, had
+  exited by 14:07:35); at 14:07:37.943 the dev engine's JVM, after which its Maven JVM and `cmd`
+  exited (Maven: "Process terminated with exit code: -1"); then its PostgreSQL, `pg_ctl -D <its data
+  folder> -m fast stop` at 14:07:45 ("server stopped"). At 14:07:50 none of those ids was alive, no
+  process named the run's folders, and nothing answered on 8787, 18080, 8081, 8090 or 8080 (Node
+  `fetch`). The two folders this run's `wrangler dev` made under `.wrangler/tmp` were removed.
 
 ### Found in M6, for later sessions
 
@@ -3000,13 +3185,13 @@ Done when:
 
 ### M6. Worker and Durable Object, run locally
 
-Built and checked 2026-12-04, then reviewed, fixed and checked again 2026-12-05 (Status, "Verified
-in M6", "Review of M6", "Found in M6"). One check could not run as written: the play runs through
-`wrangler dev` used the dev engine's API on 18080 (management on 8081), because another program
-holds `127.0.0.1:8080`; rerun it with the engine on 8080 when the port is free (the dev config's
-`ENGINE_URL` already points there). In the re-run of 2026-12-05 port 8080 did not answer, but the
-run kept 18080, since that program may take its port again. The dry run needs Docker: M9's deploy
-from CI first validates the `containers` block.
+Built and checked 2026-12-04, then reviewed twice, fixed and checked again 2026-12-05 (Status,
+"Verified in M6", "Review of M6", "Second review of M6", "Found in M6"). One check could not run as
+written: the play runs through `wrangler dev` used the dev engine's API on 18080 (management on
+8081), because another program holds `127.0.0.1:8080`; rerun it with the engine on 8080 when the
+port is free (the dev config's `ENGINE_URL` already points there). In both re-runs of 2026-12-05
+port 8080 did not answer, but they kept 18080, since that program may take its port again. The dry
+run needs Docker: M9's deploy from CI first validates the `containers` block.
 
 First run `npx wrangler dev --help` and record whether a switch turns containers off, then check
 that `wrangler dev` can reach `localhost:8080` and `localhost:8081`.

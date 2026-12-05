@@ -510,14 +510,23 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   stays `null` until M9 adds the trace (Section 14).
 - `POST /wake` answers `202 { engine: "waking", prewake: true }`, `200 { engine: "ready", prewake:
   true }`, `200 { engine: "restarting", prewake: false }` while draining or stopping, `200 { engine:
-  "asleep", prewake: false }` after 20 show-less wakes today, or `503 closed_for_today`.
+  "asleep", prewake: false }` after 20 show-less wakes today, or `503 closed_for_today`. It answers
+  with the engine's state after its readiness probe, not with the probe's answer (changed after M6's
+  second review: a probe answered ready while the alarm stopped the wake gave `200 { engine: "ready",
+  prewake: true }` for a stopping engine); a wake whose container exited meanwhile answers `200 {
+  engine: "asleep", prewake: false }`.
 - `GET /engine/stats` answers `{ engine, runningShows, stats, ageMs }`: the engine report's `stats`
   and running count, never its shows, whose visitor hashes stay in the Durable Object.
 - While stopping (the 10 s between `signal(15)` and `destroy()`), a new show gets `503
   engine_restarting`, as during a drain. A `POST /shows` checks for a stop or a drain again after
   waiting for readiness, just before it is forwarded (added after M6's review: a request that waited
   while the alarm stopped the wake was forwarded to a stopping engine, which made the show, so the
-  visitor got `201` and then `404`); a wake that ended meanwhile gets `503 engine_waking`.
+  visitor got `201` and then `404`); a wake that ended meanwhile gets `503 engine_waking`. Since M6's
+  second review it checks the day's budget and the visitor's limits again there too: a request whose
+  wait for readiness crossed 2 h 50 min was forwarded, and one that waited while the same visitor's
+  other Join made their 10th show of the hour made an 11th. From then until its show is counted, the
+  request counts as a show of the visitor's hour (in memory, by idempotency key, so a retry with its
+  own key is not refused for it): two Joins of one visitor at once each passed the limit at 9 shows.
 
 ## 6. Engine rules and how each guarantee is enforced
 
@@ -1619,19 +1628,37 @@ health and nothing else):
      the alarm could run in. A report asked for later lists the show. The alarm then looks again
      a second later. The stops that do not rest on the report's idleness (the budget, the 10-minute
      rule, three failed reports, a drain's 30 minutes) are not put off.
+  5. decides on the wake as it is after its awaits (the readiness probe while waking; `inspect()`
+     and the report once ready), at the time it is then, or not at all if its container exited
+     meanwhile. Added after M6's second review: the alarm decided on the wake row and the time it had
+     read before them. A wake that a Join's probe found ready meanwhile was stopped as not ready
+     (`201`, then `404`, as in item 4); and a stop decided after the container exited (the 90 s on
+     the old row, or the 10-minute rule, which counted from the wake's start once the exit had
+     cleared the wake's last show request) left a stop with no wake, so every Join got `503
+     engine_restarting` while `/status` said asleep. A wake that is ready by then is judged by the
+     rules for a ready engine, at the next alarm, which reads a report. Every other await in the
+     object follows the same rule: a report read after its container exited writes nothing (it
+     re-opened the visitor shows that the exit had ended), and a drain is begun only on a wake whose
+     container still runs (one begun from a forwarded request's answer or `inspect()` after the exit
+     outlived the wake and refused every Join while the engine slept).
 - Every request repeats the budget and uptime checks and, if the container is running and
   `getAlarm()` returns null, sets the alarm again. The guards therefore hold even if the alarm
   stops for good after 6 failed retries.
 - Draining: after 45 min of continuous uptime, after a deploy changes the image
   (`ctx.container.inspect()` shows an image other than `ctx.container.images.engine`), or when the
   engine answers another API version, the Durable Object takes no new shows on this container
-  (`503 engine_restarting`). It stops the container once no show has run for a minute, or 30 min
+  (`503 engine_restarting`). It stops the container once no show has run for 3 minutes, or 30 min
   later at the latest, so no show is cut short by a drain. The next request starts a fresh
-  container. The minute was added after M6's review: the drain stopped the container at the first
+  container. The grace was added after M6's review: the drain stopped the container at the first
   alarm whose report showed no show running, and an ended show's result lives only as long as the
-  container, so an alarm between a show's end and the page's next poll (once a second) lost the
-  result (`404`). A page still open has polled within a minute; the engine itself takes a page
-  silent for 60 s as gone (D21). The alarm runs at that minute's end.
+  container, so an alarm between a show's end and the page's next poll lost the result (`404`). It
+  was a minute (the engine takes a visible page silent for 60 s as gone, D21) until M6's second
+  review pointed out D21's other case: a page that said it was hidden does not poll until it is
+  shown, and the engine waits for it up to its pause left, at most 3 minutes (D19), so a page hidden
+  when its show ended and back after more than a minute lost its result during a drain. 3 minutes
+  covers both cases; outside a drain the page has 5 (D23). `host-rules.test.ts` checks the grace
+  against `shared/show-settings.json` (`timers.awayLimitMs`, `limits.quietAfterWallMs`). The alarm
+  runs when the grace ends.
 - Stopping: `ctx.container.signal(15)`, then `destroy()` if it is still running 10 s later.
 - The stats copy: `GET /engine/stats` is answered from the last engine report. It is refreshed at
   most every 5 s, and only while some show has had a request in the last minute. Stats requests
@@ -1699,7 +1726,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Instance size | `basic`: 1/4 vCPU, 1 GiB, 4 GB disk (D4) | `ctx.container.start()` |
 | Sleep when idle | The engine reports running shows; stop 5 min after the last show ended, 2 min after a wake with no show, and after 10 min with no show request whatever the report says. Status and stats requests never count. Platform `setInactivityTimeout` 5 min as the last layer (D23) | Durable Object |
 | The alarm itself | `try`/`finally` always sets the next alarm; every request re-arms a missing one; the budget and uptime are worked out from stored intervals on every request; `monitor()` records exits | Durable Object |
-| Continuous uptime | After 45 min, drain: no new shows, stop a minute after the last show ended, 30 min later at the latest | Durable Object |
+| Continuous uptime | After 45 min, drain: no new shows, stop 3 min after the last show ended, 30 min later at the latest | Durable Object |
 | Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
 | Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
@@ -2205,8 +2232,14 @@ platform. Added in M6's review: `ReviewShowCreationRace` (the reviewer's four te
 answers at once and the answer waits, or the request waits before the engine sees it) while the
 alarm or a Join runs, so the interleavings the input gate allows run in order: a Join on its way
 while the alarm decides an idle stop or a drain's, a report answered before a show was made, a
-readiness answer after the wake's 90 s, a `201` after the container's exit; and the drain's minute
-and the exact end of a show.
+readiness answer after the wake's 90 s, a `201` after the container's exit; and the drain's grace
+and the exact end of a show. Added in M6's second review: `ReviewAlarmAfterAwait` (the reviewer's six
+tests: the alarm's decisions after its probe or its report, and `POST /wake`'s answer) and, in
+`engine-host`, a test for each other await after which the object acts: an early wake answered after
+the container exited, a drain from a forwarded request's answer or from `inspect()` after the exit,
+`/engine/stats` read after it, a Join whose wait for readiness crossed 2 h 50 min or the visitor's
+10th show of the hour, and a visitor's Joins on their way counted against the hour until their shows
+are counted.
 
 ### Load test (D33, D34)
 

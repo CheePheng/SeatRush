@@ -17,6 +17,8 @@ export const VISITOR_HEADER = "x-visitor";
 
 export const ENGINE_API_HEADER = "x-engine-api";
 
+export const IDEMPOTENCY_KEY_HEADER = "idempotency-key";
+
 /** The internal origin of forwarded requests; the Durable Object and the engine read the path only. */
 export const INTERNAL_ORIGIN = "http://engine";
 

@@ -68,8 +68,8 @@ export interface StopInput {
  * Whether to stop the container now, and why (D23, D24, Section 9). In order: the budget's 3 h, a wake
  * not ready after 90 s; then, once ready, three failed reports in a row, 10 minutes with no request for a
  * show whatever the report says; then, from a report that no show request overlapped, a drain once no show
- * has run for a minute, and no show running with the engine idle 5 minutes (2 if no show has run since the
- * wake); and a drain 30 minutes old.
+ * has run for its grace (3 minutes), and no show running with the engine idle 5 minutes (2 if no show has run
+ * since the wake); and a drain 30 minutes old.
  */
 export function decideStop(input: StopInput): StopReason | null {
   if (input.awakeTodayMs >= HOST.budgetStopsAtMs) return "budget";

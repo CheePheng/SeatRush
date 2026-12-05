@@ -1,10 +1,12 @@
 // The Durable Object's rules as pure functions (Section 9; D22 to D24): the budget from stored intervals,
 // the rollover at 00:00 UTC, each stop decision from engine reports, and when the alarm runs next.
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   awakeTodayMs, budgetState, decideStop, median, nextAlarmAt, parseReport, type ReportFacts, type StopInput,
 } from "../src/host-rules";
+import { HOST } from "../src/settings";
 import { HOUR, MINUTE, SECOND, T0 } from "./support/fakes";
 
 const MIDNIGHT = Date.UTC(2026, 11, 5, 0, 0, 0);
@@ -113,14 +115,27 @@ describe("each stop decision, from engine reports", () => {
     expect(decideStop(input({ ...waking, wakeStartedMs: T0 - 90 * SECOND }))).toBe("wake_timeout");
   });
 
-  it("stops a drain once no show has run for a minute, or 30 minutes after it began", () => {
-    // A minute, not at once (changed after M6's review): the page of the show that just ended polls once a second.
+  it("stops a drain once no show has run for 3 minutes, or 30 minutes after it began", () => {
+    // Not at once (changed after M6's review), and not after a minute (its second review): the page of the show that
+    // just ended polls once a second, but a page hidden then polls only when it is shown, up to 3 minutes later.
     expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(10 * SECOND) }))).toBeNull();
-    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(MINUTE - 1) }))).toBeNull();
-    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(MINUTE) }))).toBe("drained");
+    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(MINUTE) }))).toBeNull();
+    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(3 * MINUTE - 1) }))).toBeNull();
+    expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(3 * MINUTE) }))).toBe("drained");
     expect(decideStop(input({ drainSinceMs: T0 - MINUTE, report: idle(10 * MINUTE, false) }))).toBe("drained");
     expect(decideStop(input({ drainSinceMs: T0 - 30 * MINUTE + 1 }))).toBeNull();
     expect(decideStop(input({ drainSinceMs: T0 - 30 * MINUTE }))).toBe("drained");
+  });
+
+  it("gives a drained show's page as long to come back as the engine gives it (D19's pause, D21's quiet minute)", () => {
+    // M6's second review: the grace was a minute, though the engine keeps the show of a page that said it was hidden
+    // for up to the 3 minutes of pause; such a page, back after a minute, lost its result during a drain.
+    const settings = JSON.parse(readFileSync(new URL("../../shared/show-settings.json", import.meta.url), "utf8")) as {
+      timers: { awayLimitMs: number }; limits: { quietAfterWallMs: number };
+    };
+    expect(settings.timers.awayLimitMs).toBe(3 * MINUTE);
+    expect(HOST.drainGraceMs).toBeGreaterThanOrEqual(Math.max(settings.timers.awayLimitMs, settings.limits.quietAfterWallMs));
+    expect(HOST.drainGraceMs).toBeLessThan(HOST.idleStopMs);
   });
 
   it("takes nothing about idleness from a report that a show request overlapped", () => {
@@ -163,9 +178,9 @@ describe("when the alarm runs next", () => {
     expect(nextAlarmAt({ ...due, wakeStartedMs: T0 - 44 * MINUTE - 30 * SECOND })).toBe(T0 + 30 * SECOND);
     expect(nextAlarmAt({ ...due, drainSinceMs: T0 - 29 * MINUTE - 45 * SECOND })).toBe(T0 + 15 * SECOND);
     expect(nextAlarmAt({ ...due, stoppingSinceMs: T0 - 9 * SECOND })).toBe(T0 + SECOND);
-    // During a drain, a minute after the last show ended (added after M6's review).
-    expect(nextAlarmAt({ ...due, drainSinceMs: T0 - 10 * MINUTE, lastReport: { ...idle(20 * SECOND), atMs: T0 } }))
-      .toBe(T0 + 40 * SECOND);
+    // During a drain, 3 minutes after the last show ended (added after M6's review; a minute until its second).
+    expect(nextAlarmAt({ ...due, drainSinceMs: T0 - 10 * MINUTE,
+      lastReport: { ...idle(2 * MINUTE + 20 * SECOND), atMs: T0 } })).toBe(T0 + 40 * SECOND);
   });
 
   it("never runs sooner than 1 s from now", () => {
