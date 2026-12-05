@@ -104,6 +104,15 @@ describe("each stop decision, from engine reports", () => {
     expect(decideStop(input({ report: null, failedReports: 3 }))).toBe("reports_failed");
   });
 
+  it("records a stop that needs no report under its own rule, though 3 reports failed", () => {
+    // Added after M6's fourth review: after a failed report the alarm runs sooner than a minute only for these stops
+    // (nextAlarmAt), so a stop for failed reports always rests on reads a minute apart. They came after it.
+    expect(decideStop(input({ report: null, failedReports: 3, lastShowRequestMs: T0 - 10 * MINUTE })))
+      .toBe("no_show_requests");
+    expect(decideStop(input({ report: null, failedReports: 3, drainSinceMs: T0 - 30 * MINUTE }))).toBe("drained");
+    expect(decideStop(input({ report: null, failedReports: 3, awakeTodayMs: 3 * HOUR }))).toBe("budget");
+  });
+
   it("stops at 3 h of awake time today, whatever is running", () => {
     expect(decideStop(input({ awakeTodayMs: 3 * HOUR - 1 }))).toBeNull();
     expect(decideStop(input({ awakeTodayMs: 3 * HOUR }))).toBe("budget");
@@ -161,6 +170,7 @@ describe("when the alarm runs next", () => {
     awakeTodayMs: 20 * MINUTE,
     lastShowRequestMs: T0 - SECOND,
     lastReport: { runningShows: 1, idleForMs: 0, showRanSinceStart: true, atMs: T0 },
+    failedReports: 0,
     drainSinceMs: null,
     stoppingSinceMs: null,
   };
@@ -185,6 +195,30 @@ describe("when the alarm runs next", () => {
 
   it("never runs sooner than 1 s from now", () => {
     expect(nextAlarmAt({ ...due, lastShowRequestMs: T0 - HOUR })).toBe(T0 + SECOND);
+  });
+
+  it("after a failed report, reads again a minute later; only a stop that needs no report comes sooner", () => {
+    // Added after M6's fourth review. A failed report leaves the copy as it was: with its projected stop past, every
+    // alarm after a failed read ran 1 s after the one before (T0 + SECOND in the first three), so the three failed
+    // reads that stop the engine took about 2 s, not a minute apart.
+    const failed = { ...due, failedReports: 1 };
+    const pastIdle = { ...idle(5 * MINUTE + 10 * SECOND), atMs: T0 - 10 * SECOND };
+    expect(nextAlarmAt({ ...failed, lastReport: pastIdle })).toBe(T0 + MINUTE);
+    expect(nextAlarmAt({ ...failed, lastReport: { ...idle(2 * MINUTE + 3 * SECOND, false), atMs: T0 - 3 * SECOND } }))
+      .toBe(T0 + MINUTE);
+    expect(nextAlarmAt({ ...failed, drainSinceMs: T0 - 10 * MINUTE,
+      lastReport: { ...idle(3 * MINUTE + SECOND), atMs: T0 - SECOND } })).toBe(T0 + MINUTE);
+    // A projection still ahead waits for a good report too, and so does the 45-minute drain's start (every request
+    // begins it as well).
+    expect(nextAlarmAt({ ...failed, lastReport: { ...idle(4 * MINUTE + 30 * SECOND), atMs: T0 } })).toBe(T0 + MINUTE);
+    expect(nextAlarmAt({ ...failed, wakeStartedMs: T0 - 44 * MINUTE - 30 * SECOND })).toBe(T0 + MINUTE);
+    // The stops that need no report still come on time: that alarm stops the engine whatever its read gives.
+    expect(nextAlarmAt({ ...failed, awakeTodayMs: 3 * HOUR - 15 * SECOND })).toBe(T0 + 15 * SECOND);
+    expect(nextAlarmAt({ ...failed, lastShowRequestMs: T0 - 9 * MINUTE - 50 * SECOND })).toBe(T0 + 10 * SECOND);
+    expect(nextAlarmAt({ ...failed, drainSinceMs: T0 - 29 * MINUTE - 45 * SECOND })).toBe(T0 + 15 * SECOND);
+    // With no failed report, a projection that has passed still brings the alarm back a second later (Section 9,
+    // item 4: a report a Join overlapped).
+    expect(nextAlarmAt({ ...due, lastReport: pastIdle })).toBe(T0 + SECOND);
   });
 });
 

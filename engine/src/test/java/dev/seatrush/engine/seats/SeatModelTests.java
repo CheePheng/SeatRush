@@ -2,6 +2,7 @@ package dev.seatrush.engine.seats;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -219,6 +220,20 @@ class SeatModelTests {
 				+ "and each ended with clean money and seat checks; steps by kind " + kinds + "; "
 				+ TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) + " ms");
 		assertThat(kinds).containsKeys("pay", "retry", "callback", "reconcile");
+	}
+
+	/**
+	 * The paying sequence that M6's fourth review found (seed -8961474259475973461): at its step 14 one
+	 * reconciler run sells two seats, and the engine sold seat 1, then seat 3, where the model sold seat
+	 * 3, then seat 1. Both orders are right (the reconcile step's check says why), so the sequence must
+	 * match the model on every run. With the changes compared in stream order it failed on every run of
+	 * it (the review's two, then the first of the fix); the review counted 1 failed random paying run in
+	 * 23.
+	 */
+	@Test
+	void aPayingSequenceWhoseReconcilerSellsTwoSeatsInOneRunMatchesTheModel() {
+		List<String> steps = new Sequence(-8961474259475973461L, this.seats, true).run();
+		assertThat(steps).contains("step 14 at 0 ms: wall clock +31000 ms, then the reconciler -> ok");
 	}
 
 	/**
@@ -526,7 +541,20 @@ class SeatModelTests {
 				.map((change) -> new SeatModel.Change(change.showTimeMs(), change.seatId(), change.state()))
 				.toList();
 			this.cursor = showSeats.changes().cursor();
-			check(step, "the new seat changes", this.model.takeChanges(), changes);
+			List<SeatModel.Change> modelChanges = this.model.takeChanges();
+			if (kind.equals("reconcile")) {
+				// One reconciler run settles the payments it leased in the order its UPDATE ... RETURNING gives
+				// them, which nothing fixes and nothing needs (M6's fourth review). Its sales are of different
+				// seats for different buyers: a seat has one hold, a hold one live payment
+				// (payments_one_live_per_hold) and a buyer one held seat (seats_one_hold_per_buyer), and a
+				// sale needs the seat's current hold; so no sale of the run changes another's outcome, and
+				// they share the step's show time. Only the order of their SOLD changes in the stream can
+				// differ from the model's, and a reader of the stream ends with the same seats either way:
+				// compared in seat order. (A stable sort: one seat's own changes would keep their order.)
+				modelChanges = inSeatOrder(modelChanges);
+				changes = inSeatOrder(changes);
+			}
+			check(step, "the new seat changes", modelChanges, changes);
 			check(step, "triedTakenSeats", this.model.triedTakenSeats(), showSeats.triedTakenSeats());
 			check(step, "races", 0L, showSeats.races());
 			check(step, "secondTicketsRefused", 0L, showSeats.secondTicketsRefused());
@@ -822,6 +850,11 @@ class SeatModelTests {
 			converted.put(entry.getKey(), value);
 		}
 		return converted;
+	}
+
+	/** The changes by seat, each seat's own in the order they came (the sort is stable). */
+	private static List<SeatModel.Change> inSeatOrder(List<SeatModel.Change> changes) {
+		return changes.stream().sorted(Comparator.comparingInt(SeatModel.Change::seatId)).toList();
 	}
 
 }

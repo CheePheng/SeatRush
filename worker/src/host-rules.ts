@@ -66,26 +66,30 @@ export interface StopInput {
 
 /**
  * Whether to stop the container now, and why (D23, D24, Section 9). In order: the budget's 3 h, a wake
- * not ready after 90 s; then, once ready, three failed reports in a row, 10 minutes with no request for a
- * show whatever the report says; then, from a report that no show request overlapped, a drain once no show
- * has run for its grace (3 minutes), and no show running with the engine idle 5 minutes (2 if no show has run
- * since the wake); and a drain 30 minutes old.
+ * not ready after 90 s; then, once ready, the stops that need no report (10 minutes with no request for a
+ * show whatever the report says, a drain 30 minutes old), three failed reports in a row; then, from a report
+ * that no show request overlapped, a drain once no show has run for its grace (3 minutes), and no show running
+ * with the engine idle 5 minutes (2 if no show has run since the wake).
+ *
+ * The stops that need no report come before the failed reports (M6's fourth review): after a failed report the
+ * alarm runs again sooner than a minute only for one of them (nextAlarmAt), so a stop for failed reports always
+ * rests on reads a minute apart, and one at such an alarm is recorded under the rule that made it.
  */
 export function decideStop(input: StopInput): StopReason | null {
   if (input.awakeTodayMs >= HOST.budgetStopsAtMs) return "budget";
   if (input.readyMs === null) {
     return input.now - input.wakeStartedMs >= HOST.wakeTimeoutMs ? "wake_timeout" : null;
   }
-  if (input.failedReports >= HOST.failedReportsStop) return "reports_failed";
   const lastShowRequest = Math.max(input.lastShowRequestMs ?? input.wakeStartedMs, input.wakeStartedMs);
   if (input.now - lastShowRequest >= HOST.noShowRequestStopMs) return "no_show_requests";
+  if (input.drainSinceMs !== null && input.now - input.drainSinceMs >= HOST.drainMaxMs) return "drained";
+  if (input.failedReports >= HOST.failedReportsStop) return "reports_failed";
   const report = input.showMayBeStarting ? null : input.report;
   if (report !== null && report.runningShows === 0) {
     if (input.drainSinceMs !== null && report.idleForMs >= HOST.drainGraceMs) return "drained";
     if (report.showRanSinceStart && report.idleForMs >= HOST.idleStopMs) return "idle";
     if (!report.showRanSinceStart && report.idleForMs >= HOST.idleStopNoShowMs) return "idle_no_show";
   }
-  if (input.drainSinceMs !== null && input.now - input.drainSinceMs >= HOST.drainMaxMs) return "drained";
   return null;
 }
 
@@ -108,6 +112,8 @@ export interface DueInput {
   readonly lastShowRequestMs: number | null;
   /** The last engine report the Durable Object read, with when it read it. */
   readonly lastReport: (ReportFacts & { readonly atMs: number }) | null;
+  /** The alarm's engine reports that failed in a row since the last good one (Section 9). */
+  readonly failedReports: number;
   readonly drainSinceMs: number | null;
   /** When a stop signal was sent, or null. */
   readonly stoppingSinceMs: number | null;
@@ -116,6 +122,14 @@ export interface DueInput {
 /**
  * When the alarm should run next (Section 9): every 2 s while waking, every 60 s while awake, and at the
  * exact time a stop falls due, whichever is first; never sooner than 1 s from now.
+ *
+ * After a failed report the next read is a minute later (M6's fourth review): the times projected from the last good
+ * report (its idle stop, a drain's grace) wait for a good one, and so does the 45-minute drain's start, which every
+ * request begins as well; only a stop that needs no report (3 h, 10 minutes with no show request, a drain's 30
+ * minutes) comes sooner, and that alarm stops the engine whatever its read gives (decideStop). A failed report leaves
+ * the copy as it was, so once its projection had passed, every alarm after a failed read ran 1 s after the one before:
+ * three failed reads took about 2 s (or 17 s of 5 s timeouts), not the two minutes from the first to the third that
+ * Section 9 gives, and stopped the engine under a show made since the copy's report (201, then 404).
  */
 export function nextAlarmAt(input: DueInput): number {
   const { now } = input;
@@ -129,13 +143,15 @@ export function nextAlarmAt(input: DueInput): number {
     due.push(now + (HOST.budgetStopsAtMs - input.awakeTodayMs));
     const lastShowRequest = Math.max(input.lastShowRequestMs ?? input.wakeStartedMs, input.wakeStartedMs);
     due.push(lastShowRequest + HOST.noShowRequestStopMs);
-    if (input.drainSinceMs === null) due.push(input.wakeStartedMs + HOST.uptimeDrainMs);
-    else due.push(input.drainSinceMs + HOST.drainMaxMs);
-    const report = input.lastReport;
-    if (report !== null && report.runningShows === 0) {
-      const limit = report.showRanSinceStart ? HOST.idleStopMs : HOST.idleStopNoShowMs;
-      due.push(report.atMs + (limit - report.idleForMs));
-      if (input.drainSinceMs !== null) due.push(report.atMs + (HOST.drainGraceMs - report.idleForMs));
+    if (input.drainSinceMs !== null) due.push(input.drainSinceMs + HOST.drainMaxMs);
+    if (input.failedReports === 0) {
+      if (input.drainSinceMs === null) due.push(input.wakeStartedMs + HOST.uptimeDrainMs);
+      const report = input.lastReport;
+      if (report !== null && report.runningShows === 0) {
+        const limit = report.showRanSinceStart ? HOST.idleStopMs : HOST.idleStopNoShowMs;
+        due.push(report.atMs + (limit - report.idleForMs));
+        if (input.drainSinceMs !== null) due.push(report.atMs + (HOST.drainGraceMs - report.idleForMs));
+      }
     }
   }
   return Math.max(now + 1_000, Math.min(...due));

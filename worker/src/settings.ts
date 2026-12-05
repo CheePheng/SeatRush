@@ -18,7 +18,10 @@ export const HOST = {
   idleStopNoShowMs: 2 * MINUTE,
   /** D23: stop after this long with no request for a show, whatever the engine report says. */
   noShowRequestStopMs: 10 * MINUTE,
-  /** D23: stop after this many of the alarm's engine reports in a row fail (a stats refresh's failure is not one). */
+  /**
+   * D23: stop after this many of the alarm's engine reports in a row fail, a minute apart (a stats refresh's failure is
+   * not one; after a failed report the alarm reads again a minute later: host-rules.ts, nextAlarmAt).
+   */
   failedReportsStop: 3,
   /** Section 9: after this much continuous uptime, drain (no new shows) and restart. */
   uptimeDrainMs: 45 * MINUTE,

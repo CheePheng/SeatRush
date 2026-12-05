@@ -579,6 +579,8 @@ export class EngineHost extends DurableObject<Env> {
       awakeTodayMs: this.awakeToday(now),
       lastShowRequestMs: this.lastShowRequest(wake),
       lastReport: copy,
+      // After a failed read the next is a minute later, whatever the copy projected (M6's fourth review).
+      failedReports: this.failedReports(),
       drainSinceMs: this.drain()?.sinceMs ?? null,
       stoppingSinceMs: this.stopping()?.sinceMs ?? null,
     });
@@ -781,6 +783,14 @@ export class EngineHost extends DurableObject<Env> {
    * may have made a show not counted yet (on their way, or with their answer lost) count as shows running since they
    * were forwarded (M6's second and third reviews): one per key, since the engine makes at most one show per key, and
    * none for this request's own key.
+   *
+   * A refusal's `Retry-After` is the earliest it may end (M6's fourth review). With 10 counted shows, when the oldest of
+   * them leaves the hour. With fewer, Joins not counted yet tip the count, and the object learns whether they made shows
+   * within about a minute (a report the alarm asks for, a minute apart while awake; a Join on its way is answered within
+   * 30 s): if none did, the visitor may start again then, so at most a minute, or sooner if a counted show leaves the
+   * hour first; if one did, the retry is told when the hour frees. It gave the counted shows' time even then, up to an
+   * hour, for a refusal that a lost Join that made no show kept for about a minute. The day's refusal follows the same
+   * rule, its `reopensAt` too: 00:00 UTC once the counted shows alone use up the 30 minutes, else at most a minute.
    */
   private visitorLimit(visitor: string, key: string, now: number): Response | null {
     const starts = this.store.visitorShowStarts(visitor, now - TIME.HOUR);
@@ -789,16 +799,22 @@ export class EngineHost extends DurableObject<Env> {
       if (join.visitor !== visitor || join.key === key) continue;
       pending.set(join.key, Math.min(pending.get(join.key) ?? join.sinceMs, join.sinceMs));
     }
+    const limit = HOST.visitorShowsPerHour;
     const shows = starts.length + pending.size;
-    if (shows >= HOST.visitorShowsPerHour) {
-      // The show that must leave the hour first: a counted one, since those not counted yet are the newest.
-      const freeAt = (starts[shows - HOST.visitorShowsPerHour] ?? now) + TIME.HOUR;
-      return visitorHourlyLimit(HOST.visitorShowsPerHour, Math.max(1, Math.ceil((freeAt - now) / 1000)));
+    if (shows >= limit) {
+      // The shows leave the hour oldest first, and those not counted yet are the newest.
+      const freeAt = starts.length >= limit
+        ? (starts[starts.length - limit] ?? now) + TIME.HOUR
+        : Math.min((starts[shows - limit] ?? now) + TIME.HOUR, now + HOST.alarmAwakeMs);
+      return visitorHourlyLimit(limit, Math.max(1, Math.ceil((freeAt - now) / 1000)));
     }
-    let showMs = this.store.visitorShowMsToday(visitor, now);
+    const countedMs = this.store.visitorShowMsToday(visitor, now);
+    let showMs = countedMs;
     for (const sinceMs of pending.values()) showMs += overlapToday(sinceMs, now, now);
     if (showMs >= HOST.visitorShowMsPerDay) {
-      const reopens = nextDayStartMs(now);
+      // As the hour's: 00:00 UTC once the counted shows use up the day, else at most a minute.
+      const nextDay = nextDayStartMs(now);
+      const reopens = countedMs >= HOST.visitorShowMsPerDay ? nextDay : Math.min(nextDay, now + HOST.alarmAwakeMs);
       return visitorDailyLimit(HOST.visitorShowMsPerDay / TIME.MINUTE, new Date(reopens).toISOString(),
         Math.max(1, Math.ceil((reopens - now) / 1000)));
     }
