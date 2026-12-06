@@ -171,6 +171,7 @@ describe("when the alarm runs next", () => {
     lastShowRequestMs: T0 - SECOND,
     lastReport: { runningShows: 1, idleForMs: 0, showRanSinceStart: true, atMs: T0 },
     failedReports: 0,
+    failedReportAtMs: null,
     drainSinceMs: null,
     stoppingSinceMs: null,
   };
@@ -219,6 +220,19 @@ describe("when the alarm runs next", () => {
     // With no failed report, a projection that has passed still brings the alarm back a second later (Section 9,
     // item 4: a report a Join overlapped).
     expect(nextAlarmAt({ ...due, lastReport: pastIdle })).toBe(T0 + SECOND);
+  });
+
+  it("after a failed report, plans the next read a minute after the failure, from an alarm that read none", () => {
+    // Added after M6's fifth review: an alarm sooner than a minute after a failed report (one planned for a stop that
+    // needs no report, put off meanwhile) reads none, and the next read is a minute after the failed one, not after it.
+    const failedAt = { ...due, failedReports: 1, failedReportAtMs: T0 - 50 * SECOND };
+    expect(nextAlarmAt(failedAt)).toBe(T0 + 10 * SECOND);
+    expect(nextAlarmAt({ ...failedAt, failedReports: 2 })).toBe(T0 + 10 * SECOND);
+    // A stop that needs no report still comes first if it is sooner.
+    expect(nextAlarmAt({ ...failedAt, awakeTodayMs: 3 * HOUR - 5 * SECOND })).toBe(T0 + 5 * SECOND);
+    // Never sooner than 1 s from now; and with no failed report the time of an old failure means nothing.
+    expect(nextAlarmAt({ ...failedAt, failedReportAtMs: T0 - 2 * MINUTE })).toBe(T0 + SECOND);
+    expect(nextAlarmAt({ ...failedAt, failedReports: 0 })).toBe(T0 + MINUTE);
   });
 });
 

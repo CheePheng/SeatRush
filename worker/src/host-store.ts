@@ -133,13 +133,17 @@ export class HostStore {
 
   /**
    * The engine report's shows, read at `now` from a request sent at `askedAt`. Each running show is marked
-   * running and seen now (a show the Durable Object did not count, say after an eviction, is added from its
-   * running time). Each show the report lists as ended ends when the engine says it did (added after M6's
-   * review; it ended at the report that no longer listed it, up to the alarm's minute later), and is added
-   * from its own times if the object never counted it. A show still open that the report does not list at all
-   * ends now (an engine that lists no ended shows, or one ended before the engine's 10 minutes of them),
-   * unless it was counted at or after `askedAt`: the report may have been answered before that show existed
-   * (M6's review). Returns how many shows ended.
+   * running, and seen running at `askedAt` at least (a show the Durable Object did not count, say after an
+   * eviction, is added from its running time). Each show the report lists as ended ends when the engine says it
+   * did (added after M6's review; it ended at the report that no longer listed it, up to the alarm's minute
+   * later), and is added from its own times if the object never counted it. A show still open that the report
+   * does not list at all ends now (an engine that lists no ended shows, or one ended before the engine's 10
+   * minutes of them), unless it was counted at or after `askedAt`: the report may have been answered before that
+   * show existed (M6's review). Returns how many shows ended.
+   *
+   * `seen_ms` (since M6's fifth review): the latest moment the object knows the show was running, its `201`'s
+   * arrival or the asking of a report that listed it running. The engine answered that report later, with the show
+   * still running if it existed by then, so whatever end a later report gives it is no earlier.
    */
   applyReportedShows(running: readonly RunningShowFacts[], ended: readonly EndedShowFacts[] | null, now: number,
     askedAt: number): number {
@@ -151,8 +155,8 @@ export class HostStore {
       listed.add(show.showId);
       this.sql.exec(
         `INSERT INTO visitor_shows (show_id, visitor, started_ms, seen_ms) VALUES (?, ?, ?, ?)
-         ON CONFLICT (show_id) DO UPDATE SET seen_ms = excluded.seen_ms, ended_ms = NULL`,
-        show.showId, show.visitor, now - show.runningForMs, now);
+         ON CONFLICT (show_id) DO UPDATE SET seen_ms = MAX(seen_ms, excluded.seen_ms), ended_ms = NULL`,
+        show.showId, show.visitor, now - show.runningForMs, askedAt);
     }
     let endedCount = 0;
     for (const show of ended ?? []) {
@@ -195,6 +199,23 @@ export class HostStore {
       "SELECT started_ms, ended_ms FROM visitor_shows WHERE visitor = ? AND (ended_ms IS NULL OR ended_ms > ?)",
       visitor, dayStartMs(now))) {
       total += overlapToday(num(row.started_ms), row.ended_ms === null ? now : num(row.ended_ms), now);
+    }
+    return total;
+  }
+
+  /**
+   * The part of `visitorShowMsToday` that no later report can take back (M6's fifth review): a show still open counts
+   * only up to the latest moment it is known to have run (`seen_ms`), since the engine may have ended it since, and its
+   * next report then gives the end. An ended show counts in full, as there.
+   */
+  visitorKnownShowMsToday(visitor: string, now: number): number {
+    let total = 0;
+    for (const row of this.rows(
+      "SELECT started_ms, ended_ms, seen_ms FROM visitor_shows WHERE visitor = ? AND (ended_ms IS NULL OR ended_ms > ?)",
+      visitor, dayStartMs(now))) {
+      const started = num(row.started_ms);
+      const until = row.ended_ms === null ? Math.max(started, Math.min(num(row.seen_ms), now)) : num(row.ended_ms);
+      total += overlapToday(started, until, now);
     }
     return total;
   }

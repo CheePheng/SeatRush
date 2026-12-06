@@ -72,8 +72,10 @@ export interface StopInput {
  * with the engine idle 5 minutes (2 if no show has run since the wake).
  *
  * The stops that need no report come before the failed reports (M6's fourth review): after a failed report the
- * alarm runs again sooner than a minute only for one of them (nextAlarmAt), so a stop for failed reports always
- * rests on reads a minute apart, and one at such an alarm is recorded under the rule that made it.
+ * alarm runs again sooner than a minute only for one of them (nextAlarmAt), and one at such an alarm is recorded under
+ * the rule that made it. Such an alarm reads no report (EngineHost.tick, since M6's fifth review: the stop it was
+ * planned for may have been put off meanwhile, and its read counted a second after the failed one), so a stop for
+ * failed reports rests on reads a minute apart.
  */
 export function decideStop(input: StopInput): StopReason | null {
   if (input.awakeTodayMs >= HOST.budgetStopsAtMs) return "budget";
@@ -114,6 +116,8 @@ export interface DueInput {
   readonly lastReport: (ReportFacts & { readonly atMs: number }) | null;
   /** The alarm's engine reports that failed in a row since the last good one (Section 9). */
   readonly failedReports: number;
+  /** When the last of those failed, or null (then a minute from now). */
+  readonly failedReportAtMs: number | null;
   readonly drainSinceMs: number | null;
   /** When a stop signal was sent, or null. */
   readonly stoppingSinceMs: number | null;
@@ -123,13 +127,14 @@ export interface DueInput {
  * When the alarm should run next (Section 9): every 2 s while waking, every 60 s while awake, and at the
  * exact time a stop falls due, whichever is first; never sooner than 1 s from now.
  *
- * After a failed report the next read is a minute later (M6's fourth review): the times projected from the last good
- * report (its idle stop, a drain's grace) wait for a good one, and so does the 45-minute drain's start, which every
- * request begins as well; only a stop that needs no report (3 h, 10 minutes with no show request, a drain's 30
- * minutes) comes sooner, and that alarm stops the engine whatever its read gives (decideStop). A failed report leaves
- * the copy as it was, so once its projection had passed, every alarm after a failed read ran 1 s after the one before:
- * three failed reads took about 2 s (or 17 s of 5 s timeouts), not the two minutes from the first to the third that
- * Section 9 gives, and stopped the engine under a show made since the copy's report (201, then 404).
+ * After a failed report the next read is a minute after it (M6's fourth review): the times projected from the last
+ * good report (its idle stop, a drain's grace) wait for a good one, and so does the 45-minute drain's start, which
+ * every request begins as well; only a stop that needs no report (3 h, 10 minutes with no show request, a drain's 30
+ * minutes) comes sooner, and that alarm decides those stops without reading a report (EngineHost.tick, since M6's fifth
+ * review; the stop may have been put off by then). A failed report leaves the copy as it was, so once its projection
+ * had passed, every alarm after a failed read ran 1 s after the one before: three failed reads took about 2 s (or 17 s
+ * of 5 s timeouts), not the two minutes from the first to the third that Section 9 gives, and stopped the engine under
+ * a show made since the copy's report (201, then 404).
  */
 export function nextAlarmAt(input: DueInput): number {
   const { now } = input;
@@ -139,7 +144,8 @@ export function nextAlarmAt(input: DueInput): number {
   } else if (input.readyMs === null) {
     due.push(now + HOST.alarmWakingMs, input.wakeStartedMs + HOST.wakeTimeoutMs);
   } else {
-    due.push(now + HOST.alarmAwakeMs);
+    const failedAt = input.failedReports > 0 ? input.failedReportAtMs : null;
+    due.push((failedAt ?? now) + HOST.alarmAwakeMs);
     due.push(now + (HOST.budgetStopsAtMs - input.awakeTodayMs));
     const lastShowRequest = Math.max(input.lastShowRequestMs ?? input.wakeStartedMs, input.wakeStartedMs);
     due.push(lastShowRequest + HOST.noShowRequestStopMs);

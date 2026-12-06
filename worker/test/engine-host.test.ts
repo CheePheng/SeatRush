@@ -2,15 +2,18 @@
 // real SQLite: waking for a show, each stop rule as the alarm meets it, the alarm's own guarantees, the
 // daily budget with no alarm running, the rollover at 00:00 UTC, the uptime and deploy drains, the visitor
 // limits, the show-less wake cap, the stats copy, what reaches the engine, (since M6's review) a show
-// created while the alarm decides a stop, what is decided after an await (its second review), and (its third)
+// created while the alarm decides a stop, what is decided after an await (its second review), (its third)
 // failed engine reports, the stats copy's refreshes, Joins whose answer was lost, and a test for each guard
-// that had none.
+// that had none, (its fourth) failed reports a minute apart and the limits' Retry-After, and (its fifth) an
+// alarm sooner than a minute after a failed report and the day's refusal for a show the engine may have ended.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HostStore } from "../src/host-store";
 import {
   HOUR, MINUTE, SECOND, T0, VISITOR_A, VISITOR_B, flush, holdPort, hostHarness, hostNamespace, isEngineReport, isJoin,
   isReadiness, setNow, workerHarness, type HostHarness,
 } from "./support/fakes";
+import { sqlStorage } from "./support/sql";
 
 const MIDNIGHT = Date.UTC(2026, 11, 5, 0, 0, 0);
 const MIDNIGHT_ISO = "2026-12-05T00:00:00.000Z";
@@ -1684,5 +1687,176 @@ describe("the alarm's failed reports a minute apart, the stats refresh and the l
     join.release();
     expect((await tenth).status).toBe(201);
     expect((await h.request("POST", "/api/v1/shows", { key: "eleventh-2" })).headers.get("retry-after")).toBe("535");
+  });
+});
+
+/** A refusal's status, code, `Retry-After` and `reopensAt`. */
+async function refusal(answer: Response): Promise<Record<string, unknown>> {
+  const body = await bodyOf(answer);
+  return { status: answer.status, code: body.code, header: answer.headers.get("retry-after"), reopensAt: body.reopensAt };
+}
+
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+describe("the alarm's reads after a failed report and the day's refusal (M6's fifth review)", () => {
+  // The review's own tests are in ReviewPlannedStopAndDayRefusal.test.ts: an alarm planned for the 10-minute rule, which
+  // a Join puts off, and a show the engine has ended that the day's refusal counted as running until 00:00 UTC.
+
+  it("an alarm planned for the 3 h stop, which 00:00 UTC cancels, reads no report: three failed reads stay a minute apart", async () => {
+    // The wake starts 614 s before midnight, with 2 h 49 min 26 s of the day used by earlier wakes, so the 3 h stop is due
+    // at 00:00:20 UTC. Ready, and A's show made, 4 s after the start: the alarm reads a report every minute from then,
+    // the 10th at 23:59:50 UTC. A plays on, so neither an idle stop nor the 10-minute rule falls due.
+    const start = MIDNIGHT - 614 * SECOND;
+    setNow(start);
+    const h = await hostHarness();
+    storeInterval(h, MIDNIGHT - 5 * HOUR, MIDNIGHT - 5 * HOUR + 2 * HOUR + 49 * MINUTE + 26 * SECOND);
+    const showA = await startShow(h);
+    expect(Date.now()).toBe(start + 4 * SECOND);
+    await h.advanceTo(start + 5 * MINUTE);
+    expect((await state(h, showA)).status).toBe(200);
+    await h.advanceTo(MIDNIGHT - 12 * SECOND);
+    const asked = reportTimes(h);
+    // From 23:59:48 to 00:01:25 every report fails. The read at 23:59:50 fails, and the next alarm is the 3 h stop's.
+    h.engine.reportMode = "throw";
+    await h.advanceTo(MIDNIGHT - 5 * SECOND);
+    expect(h.storage.alarmAt).toBe(MIDNIGHT + 20 * SECOND);
+    // 00:00 UTC begins a new day's budget, so at 00:00:20 no stop is due. B joins at 00:00:30: a show made and counted.
+    await h.advanceTo(MIDNIGHT + 30 * SECOND);
+    const showB = await startShow(h, VISITOR_B);
+    await h.advanceTo(MIDNIGHT + 85 * SECOND);
+    h.engine.reportMode = "ok";
+    await h.advanceTo(MIDNIGHT + 2 * MINUTE);
+    const poll = (await state(h, showB, VISITOR_B)).status;
+    // A minute apart, the outage covers two reads (23:59:50 and 00:00:50), and the third (00:01:50) is good. Before the
+    // fix the alarm of 00:00:20 read a report as well, the third failed read (00:01:20) stopped the engine as
+    // reports_failed, and B's poll got 404.
+    const fromMidnight = (MIDNIGHT - T0) / SECOND;
+    expect({ asked: asked.map((s) => s - fromMidnight), poll, signals: h.container.signals, stop: lastWake(h).stopReason })
+      .toEqual({ asked: [-10, 50, 110], poll: 200, signals: [], stop: null });
+  });
+
+  it("an alarm sooner than a minute after a failed report still makes a stop that needs no report on time, without a read", async () => {
+    // The 10-minute rule falls due at T0 + 605 s (A's last show request at T0 + 5 s), while the engine reports A's show
+    // running (D23's wrong report). The read at T0 + 604 s fails; the alarm of T0 + 605 s stops the engine under the
+    // 10-minute rule. Before the fix it read a report first (T0 + 604 and 605 s), which counted as a second failure.
+    const h = await hostHarness();
+    const showId = await startShow(h);
+    setNow(T0 + 5 * SECOND);
+    expect((await state(h, showId)).status).toBe(200);
+    await h.advanceTo(T0 + 600 * SECOND);
+    const asked = reportTimes(h);
+    h.engine.reportMode = "throw";
+    await h.advanceTo(T0 + 700 * SECOND);
+    expect({ asked, stop: lastWake(h).stopReason, signals: h.container.signals, endedMs: lastWake(h).endedMs })
+      .toEqual({ asked: [604], stop: "no_show_requests", signals: [15], endedMs: T0 + 605 * SECOND });
+  });
+
+  it("tells a visitor whose show the last report saw running, and whose known time uses up the day, 00:00 UTC; before it, a minute", async () => {
+    // 29 min 30 s of A's shows today, from an earlier wake (07:20 to 07:49:30 UTC); A's show made at T0 + 4 s.
+    const h = await hostHarness();
+    h.storage.sql.rows("INSERT INTO visitor_shows (show_id, visitor, started_ms, ended_ms, seen_ms) VALUES (?, ?, ?, ?, ?)",
+      "earlier", VISITOR_A, T0 - 40 * MINUTE, T0 - 10 * MINUTE - 30 * SECOND, T0 - 10 * MINUTE - 30 * SECOND);
+    await startShow(h);
+    // At T0 + 40 s A taps Play in another tab. Counted 30 min 6 s, with the show as running; known 29 min 30 s, since the
+    // engine may have ended the show since its 201: the alarm's next report tells, so a minute at most.
+    setNow(T0 + 40 * SECOND);
+    const before = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-1" }));
+    // The report at T0 + 64 s lists the show running: known 30 min 30 s, so the day is used up until 00:00 UTC (with "a
+    // minute" whenever a counted show is open, the visitor would be told a minute again and again).
+    await h.advanceTo(T0 + 100 * SECOND);
+    const after = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-2" }));
+    expect([before, after]).toEqual([
+      { status: 429, code: "visitor_daily_limit", header: "60", reopensAt: iso(T0 + 100 * SECOND) },
+      { status: 429, code: "visitor_daily_limit", header: String((MIDNIGHT - T0) / SECOND - 100), reopensAt: MIDNIGHT_ISO },
+    ]);
+  });
+
+  it("keeps the latest moment a show is known to run when two reports' answers arrive out of order", () => {
+    // The alarm and the engineer view's refresh may read reports at once; the one asked later can be answered first.
+    const store = new HostStore(sqlStorage() as unknown as SqlStorage);
+    store.migrate();
+    store.countShow("show-1", VISITOR_A, T0 + 4 * SECOND);
+    const running = [{ showId: "show-1", visitor: VISITOR_A, runningForMs: 60 * SECOND }];
+    // Asked at T0 + 64 s and applied first; then one asked at T0 + 62 s, applied at T0 + 65 s.
+    store.applyReportedShows(running, [], T0 + 64 * SECOND, T0 + 64 * SECOND);
+    store.applyReportedShows(running, [], T0 + 65 * SECOND, T0 + 62 * SECOND);
+    expect({ known: store.visitorKnownShowMsToday(VISITOR_A, T0 + 70 * SECOND),
+      counted: store.visitorShowMsToday(VISITOR_A, T0 + 70 * SECOND) })
+      .toEqual({ known: 60 * SECOND, counted: 66 * SECOND });
+  });
+
+  it("takes a show as known to run until its report was asked for, not until the answer arrived", async () => {
+    // 28 min 57 s of A's shows today, from an earlier wake; A's show made at T0 + 4 s.
+    const h = await hostHarness();
+    h.storage.sql.rows("INSERT INTO visitor_shows (show_id, visitor, started_ms, ended_ms, seen_ms) VALUES (?, ?, ?, ?, ?)",
+      "earlier", VISITOR_A, T0 - 40 * MINUTE, T0 - 40 * MINUTE + 28 * MINUTE + 57 * SECOND,
+      T0 - 40 * MINUTE + 28 * MINUTE + 57 * SECOND);
+    const showId = await startShow(h);
+    await h.advanceTo(T0 + 63 * SECOND);
+    // The alarm asks for its report at T0 + 64 s, and the engine answers at once, A's show running; the answer reaches the
+    // object at T0 + 70 s. Meanwhile, at T0 + 65 s, A leaves and the engine ends the show.
+    const report = holdPort(h, 8081, isEngineReport, "answer-first");
+    setNow(T0 + 64 * SECOND);
+    h.storage.alarmAt = null;
+    const alarm = h.host.alarm();
+    await report.reached;
+    setNow(T0 + 65 * SECOND);
+    expect((await leave(h, showId)).status).toBe(200);
+    setNow(T0 + 70 * SECOND);
+    report.release();
+    await alarm;
+    // At T0 + 75 s: counted 30 min 8 s; known 29 min 57 s, to the report's asking (to its arrival, 30 min 3 s, and the
+    // answer would have been 00:00 UTC). The next report (T0 + 130 s) ends the show at T0 + 65 s: 29 min 58 s.
+    setNow(T0 + 75 * SECOND);
+    const refused = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-1" }));
+    await h.advanceTo(T0 + 130 * SECOND);
+    const again = await h.request("POST", "/api/v1/shows", { key: "again-2" });
+    expect({ refused, again: again.status }).toEqual({
+      refused: { status: 429, code: "visitor_daily_limit", header: "60", reopensAt: iso(T0 + 135 * SECOND) }, again: 201,
+    });
+  });
+
+  it("tells a visitor refused by a lost Join when a counted show leaves the hour, if that is sooner than a minute", async () => {
+    // Fourth review's rule, "or sooner if a counted show leaves the hour first", which no test held (fifth review, item 3).
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    // Nine counted shows of A's: the oldest leaves the hour at T0 + 40 s, the others started from T0 - 49 min on.
+    countedShow(h, "oldest", VISITOR_A, T0 + 40 * SECOND - HOUR);
+    for (let i = 1; i < 9; i++) countedShow(h, `earlier-${i}`, VISITOR_A, T0 - 50 * MINUTE + i * MINUTE);
+    setNow(T0 + 10 * SECOND);
+    breakJoin(h, "lost", "before-engine");
+    expect((await h.request("POST", "/api/v1/shows", { key: "lost" })).status).toBe(500);
+    // At T0 + 30 s the 9 shows and the lost Join make 10. The report that settles the lost Join comes at T0 + 64 s; the
+    // oldest show leaves the hour 10 s from now, and then the visitor may start again.
+    setNow(T0 + 30 * SECOND);
+    const refused = await refusal(await h.request("POST", "/api/v1/shows", { key: "reload-1" }));
+    setNow(T0 + 40 * SECOND);
+    const again = await h.request("POST", "/api/v1/shows", { key: "reload-2" });
+    expect({ refused, again: again.status }).toEqual({
+      refused: { status: 429, code: "visitor_hourly_limit", header: "10", reopensAt: undefined }, again: 201,
+    });
+  });
+
+  it("tells a visitor refused for the day by a lost Join less than a minute before 00:00 UTC to come back at 00:00 UTC", async () => {
+    // Fourth review's day rule, "a minute at most" capped at 00:00 UTC, which no test held (fifth review, item 3).
+    setNow(MIDNIGHT - 2 * MINUTE);
+    const h = await hostHarness();
+    await startShow(h, VISITOR_B);
+    // 29 min 40 s of A's shows today, from an earlier wake. The alarm reads reports at 23:59:04 and 00:00:04 UTC.
+    h.storage.sql.rows("INSERT INTO visitor_shows (show_id, visitor, started_ms, ended_ms, seen_ms) VALUES (?, ?, ?, ?, ?)",
+      "earlier", VISITOR_A, MIDNIGHT - 3 * HOUR, MIDNIGHT - 3 * HOUR + 29 * MINUTE + 40 * SECOND,
+      MIDNIGHT - 3 * HOUR + 29 * MINUTE + 40 * SECOND);
+    await h.advanceTo(MIDNIGHT - 50 * SECOND);
+    breakJoin(h, "lost", "before-engine");
+    expect((await h.request("POST", "/api/v1/shows", { key: "lost" })).status).toBe(500);
+    // At 23:59:40 the lost Join, counted as running since 23:59:10, makes 30 min 10 s; known 29 min 40 s. The refusal may
+    // end at the next report, but no later than 00:00 UTC, when the day's count starts again.
+    setNow(MIDNIGHT - 20 * SECOND);
+    const refused = await refusal(await h.request("POST", "/api/v1/shows", { key: "reload-1" }));
+    setNow(MIDNIGHT);
+    const again = await h.request("POST", "/api/v1/shows", { key: "reload-2" });
+    expect({ refused, again: again.status }).toEqual({
+      refused: { status: 429, code: "visitor_daily_limit", header: "20", reopensAt: MIDNIGHT_ISO }, again: 201,
+    });
   });
 });

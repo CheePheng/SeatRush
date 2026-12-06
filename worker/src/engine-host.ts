@@ -89,6 +89,8 @@ const KEY = {
   stopping: "stopping",
   drain: "drain",
   failedReports: "failed_reports",
+  /** When the alarm's last failed report failed (M6's fifth review): its next read is a minute after that. */
+  failedReportAt: "failed_report_at_ms",
   lastShowRequest: "last_show_request_ms",
   stats: "stats",
 } as const;
@@ -524,6 +526,18 @@ export class EngineHost extends DurableObject<Env> {
       return;
     }
     if (now - wake.startedMs >= HOST.uptimeDrainMs) this.beginDrain(ports, wake, "uptime", now);
+    // After a failed report the alarm reads the next one a minute later (Section 9, item 3). An alarm that runs sooner,
+    // one planned for a stop that needs no report or one a request or a retry set, decides those stops without a read,
+    // and the next alarm is the minute's (nextAlarmAt). M6's fifth review: such a stop can be put off before its alarm
+    // runs (a show request puts off the 10-minute rule; 00:00 UTC cancels the 3 h stop), and that alarm then read a
+    // report, which counted, a second after the failed one: three failed reads in 61 s stopped the engine under a show
+    // made meanwhile (201, then 404).
+    const failedAt = this.failedReports() > 0 ? this.failedReportAt() : null;
+    if (failedAt !== null && now - failedAt < HOST.alarmAwakeMs) {
+      const reason = decideStop(this.stopInput(wake, now, this.awakeToday(now), null));
+      if (reason !== null) await this.stop(ports, wake, reason, now);
+      return;
+    }
     await this.checkImage(ports, wake);
     // A Join on its way to the engine when the report is asked for, or one that starts or ends while it is read,
     // may have made a show the report does not list (M6's review): one on its way now, or a start or an end since.
@@ -579,8 +593,9 @@ export class EngineHost extends DurableObject<Env> {
       awakeTodayMs: this.awakeToday(now),
       lastShowRequestMs: this.lastShowRequest(wake),
       lastReport: copy,
-      // After a failed read the next is a minute later, whatever the copy projected (M6's fourth review).
+      // After a failed read the next is a minute after it, whatever the copy projected (M6's fourth and fifth reviews).
       failedReports: this.failedReports(),
+      failedReportAtMs: this.failedReportAt(),
       drainSinceMs: this.drain()?.sinceMs ?? null,
       stoppingSinceMs: this.stopping()?.sinceMs ?? null,
     });
@@ -660,11 +675,13 @@ export class EngineHost extends DurableObject<Env> {
       if (reader !== "alarm") return null;
       const failed = this.failedReports() + 1;
       this.store.set(KEY.failedReports, String(failed));
+      this.store.set(KEY.failedReportAt, String(Date.now()));
       console.warn(`engine host: the engine report failed (${failed} in a row): ${describe(failure)}`);
       return null;
     }
     const now = Date.now();
     this.store.set(KEY.failedReports, "0");
+    this.store.set(KEY.failedReportAt, null);
     const copy: StatsCopy = {
       wakeId: wake.id,
       atMs: now,
@@ -790,7 +807,11 @@ export class EngineHost extends DurableObject<Env> {
    * 30 s): if none did, the visitor may start again then, so at most a minute, or sooner if a counted show leaves the
    * hour first; if one did, the retry is told when the hour frees. It gave the counted shows' time even then, up to an
    * hour, for a refusal that a lost Join that made no show kept for about a minute. The day's refusal follows the same
-   * rule, its `reopensAt` too: 00:00 UTC once the counted shows alone use up the 30 minutes, else at most a minute.
+   * rule, its `reopensAt` too: 00:00 UTC once the show time no report can take back uses up the 30 minutes, else at most
+   * a minute (or 00:00 UTC, if sooner). Since M6's fifth review that time counts a show still open only up to when it was
+   * last known to run: the engine may have ended it since, which the alarm's next report says, and until then the object
+   * counts it as running. A visitor who finished a show near their 30 minutes and tapped Play again before that report
+   * was told 00:00 UTC, though a Join after it got 201.
    */
   private visitorLimit(visitor: string, key: string, now: number): Response | null {
     const starts = this.store.visitorShowStarts(visitor, now - TIME.HOUR);
@@ -808,13 +829,13 @@ export class EngineHost extends DurableObject<Env> {
         : Math.min((starts[shows - limit] ?? now) + TIME.HOUR, now + HOST.alarmAwakeMs);
       return visitorHourlyLimit(limit, Math.max(1, Math.ceil((freeAt - now) / 1000)));
     }
-    const countedMs = this.store.visitorShowMsToday(visitor, now);
-    let showMs = countedMs;
+    let showMs = this.store.visitorShowMsToday(visitor, now);
     for (const sinceMs of pending.values()) showMs += overlapToday(sinceMs, now, now);
     if (showMs >= HOST.visitorShowMsPerDay) {
-      // As the hour's: 00:00 UTC once the counted shows use up the day, else at most a minute.
+      // As the hour's: 00:00 UTC once the show time no report can take back uses up the day, else at most a minute.
       const nextDay = nextDayStartMs(now);
-      const reopens = countedMs >= HOST.visitorShowMsPerDay ? nextDay : Math.min(nextDay, now + HOST.alarmAwakeMs);
+      const knownMs = this.store.visitorKnownShowMsToday(visitor, now);
+      const reopens = knownMs >= HOST.visitorShowMsPerDay ? nextDay : Math.min(nextDay, now + HOST.alarmAwakeMs);
       return visitorDailyLimit(HOST.visitorShowMsPerDay / TIME.MINUTE, new Date(reopens).toISOString(),
         Math.max(1, Math.ceil((reopens - now) / 1000)));
     }
@@ -847,6 +868,12 @@ export class EngineHost extends DurableObject<Env> {
 
   private failedReports(): number {
     return Number(this.store.get(KEY.failedReports) ?? "0");
+  }
+
+  /** When the alarm's last failed report failed, or null (none since the last good one, or none stored). */
+  private failedReportAt(): number | null {
+    const value = this.store.get(KEY.failedReportAt);
+    return value === null ? null : Number(value);
   }
 
   private lastShowRequest(wake: WakeRow): number | null {

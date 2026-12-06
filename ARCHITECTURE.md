@@ -542,8 +542,10 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   answer was lost goes on counting after it has been answered, until the object knows whether its
   show was made (Section 9, Joins whose answer was lost). Since M6's fourth review a refusal's
   `Retry-After`, and the day's `reopensAt`, is the earliest the refusal may end: a minute at most
-  when such requests tip the count, so a retry then may meet a second `429` that gives the counted
-  shows' time (Section 9, which also names a corner of the day's answer that is still open).
+  when such requests tip the count, and (since its fifth review) when the day's count reaches 30
+  minutes only with a show's time since the object last knew it ran, which the next engine report
+  may take back; so a retry then may meet a second `429` that gives the counted shows' time
+  (Section 9).
 
 ## 6. Engine rules and how each guarantee is enforced
 
@@ -1634,19 +1636,22 @@ health and nothing else):
      idle 5 min (2 min if no show has run since the wake); no request for a show for 10 min,
      whatever the report says; three failed reports in a row (the alarm's own reads, a minute
      apart: a failed refresh of the stats copy is not one of them, see the stats copy below); 3 h
-     awake today; a drain that is over. After a failed report the next alarm comes a minute later,
-     whatever the stats copy projects: the times worked out from the last good report (its idle
-     stop, a drain's grace) wait for a good one, and so does the 45-minute drain's start, which
-     every request begins as well. Only a stop that needs no report (3 h, the 10-minute rule, a
-     drain's 30 minutes) comes sooner, and it is recorded under its own rule, not as failed
-     reports. Added after M6's fourth review: a failed report leaves the copy as it was, so once a
-     time it projected had passed, every alarm after a failed read ran a second after the one
-     before, and three failed reads a second apart stopped the engine under a show made since the
-     copy's report (`201`, then `404`; the review's tests read at T0 + 120, 121 and 122 s, and at
-     310, 311 and 312 s). Open since M6's fifth review: if the stop that needs no report, which the
-     alarm was planned for, is put off before that alarm runs (a Join puts off the 10-minute rule;
-     00:00 UTC can cancel the 3 h stop), the alarm still reads a report a second after the failed
-     one, so the three are not always a minute apart (`TASKS.md`, "Fifth review of M6").
+     awake today; a drain that is over. After a failed report the next read comes a minute after
+     it, whatever the stats copy projects: the times worked out from the last good report (its
+     idle stop, a drain's grace) wait for a good one, and so does the 45-minute drain's start,
+     which every request begins as well. Only a stop that needs no report (3 h, the 10-minute
+     rule, a drain's 30 minutes) comes sooner, and it is recorded under its own rule, not as failed
+     reports. An alarm that runs less than a minute after a failed report, whatever set it, reads
+     no report: it decides those stops alone, and the next alarm is the minute's. Added after M6's
+     fourth review: a failed report leaves the copy as it was, so once a time it projected had
+     passed, every alarm after a failed read ran a second after the one before, and three failed
+     reads a second apart stopped the engine under a show made since the copy's report (`201`,
+     then `404`; the review's tests read at T0 + 120, 121 and 122 s, and at 310, 311 and 312 s).
+     Added after M6's fifth review: a stop that needs no report can be put off before the alarm
+     planned for it runs (a Join puts off the 10-minute rule; 00:00 UTC cancels the 3 h stop), and
+     that alarm read a report all the same, which counted, a second after the failed one, so three
+     failed reads took 61 s and stopped the engine under a show made in between (`201`, then
+     `404`; the review's test read at T0 + 604, 605 and 665 s).
   4. takes nothing about idleness (the first rule and a drain's end) from a report that a
      `POST /shows` overlapped: one on its way to the engine when the report is asked for, or one
      that starts or ends before the decision. Added after M6's review. The input gate is open while
@@ -1742,18 +1747,30 @@ health and nothing else):
   list that Join's show, which the object then counts from the report while the Join still counts
   itself, so until its `201` is read (or, if its answer is lost, until the next report) the
   visitor's hour counts that show twice, and another Join of theirs may be refused at 9 shows:
-  stricter by one, never looser (a test since M6's fourth review).
+  stricter by one, never looser (a test since M6's fourth review). The visitor's day counts that
+  show's time twice meanwhile too, from the report's start and as a Join on its way since it was
+  forwarded: stricter by that time, seconds as a rule (a Join is answered within 30 s; a lost one
+  until the next report). The day is also stricter, for up to about a minute, while a show the
+  engine has ended still counts as running: the object learns a show's end from the alarm's next
+  report, so a visitor near their 30 minutes who finishes a show and taps Play again before it can
+  be refused, and a Join after it is let through (both described since M6's fifth review; the
+  refusal's `Retry-After` below says when to try again).
 - A refusal's `Retry-After` is the earliest the refusal may end (changed after M6's fourth review).
-  With the counted shows alone at the limit, it is when the oldest of them leaves the hour, or 00:00
-  UTC for the day. When Joins not counted yet (on their way, or lost) tip the count, the object
-  learns within about a minute whether they made shows (a report the alarm asks for, a minute apart
-  while awake; a Join on its way is answered within 30 s), so it is a minute at most (for the hour,
-  sooner if a counted show leaves it first), and the day's `reopensAt` is that same time. A retry
-  then is let through, or told the counted shows' time. It gave that time even then: up to an
-  hour, or until 00:00 UTC, for a refusal that a lost Join that made no show kept for about a
-  minute. Open since M6's fifth review: the day's refusal still says 00:00 UTC while it counts a
-  show the engine has already ended as running, until the next report gives the show's end
-  (`TASKS.md`, "Fifth review of M6").
+  With the counted shows alone at the limit, it is when the oldest of them leaves the hour. For the
+  day it is 00:00 UTC once the show time no report can take back uses up the 30 minutes: the shows
+  that ended, and each show still open up to the latest moment the object knows it ran (its
+  `201`'s arrival, or the asking of a report that listed it running; the engine answered that report
+  later, so whatever end a later report gives the show is no earlier). When Joins not counted yet
+  (on their way, or lost) tip the count, or an open show's time since then does, the object learns
+  within about a minute (a report the alarm asks for, a minute apart while awake; a Join on its way
+  is answered within 30 s) whether they made shows and when the show ended, so it is a minute at
+  most (for the hour, sooner if a counted show leaves it first; for the day, 00:00 UTC if sooner),
+  and the day's `reopensAt` is that same time. A retry then is let through, or told the counted
+  shows' time. It gave that time even then: up to an hour, or until 00:00 UTC, for a refusal that a
+  lost Join that made no show kept for about a minute. Changed again after M6's fifth review: the
+  day's 00:00 UTC rested on the show time counted up to now, which counts a show the engine has
+  ended as running until the next report, so a visitor who finished a show near their 30 minutes
+  and tapped Play again before that report was told 00:00 UTC, and a Join after it got `201`.
 
 ### What the visitor sees meanwhile
 
@@ -1800,7 +1817,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
 | Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
-| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and, not yet described in Section 9, the day's count is stricter for seconds to about a minute in two cases, `TASKS.md` "Fifth review of M6"); burst limits below (approximate) | Durable Object, Worker |
+| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and the day's count is stricter, for seconds to about a minute, while that Join counts its show's time twice and while a show the engine has ended counts as running until the next report); burst limits below (approximate) | Durable Object, Worker |
 | No outbound internet | `enableInternet: false` | `start()` |
 | Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.jsonc` |
 | Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |
@@ -2338,6 +2355,15 @@ refresh starts the count again; the pause after a failed refresh holds for its w
 that throws counts as failed), the refusals' `Retry-After` after a lost Join that made no show and
 one that did (the hour's and the day's), and the second review's accepted corner, a Join on its way
 counted twice (at 9 counted shows, and at 10, where the refusal may end when the oldest leaves).
+Added in M6's fifth review: `ReviewPlannedStopAndDayRefusal` (the reviewer's two tests: an alarm
+planned for the 10-minute rule, which a Join puts off, and a visitor told 00:00 UTC for a show the
+engine had just ended); in `host-rules`, the next read a minute after the failed one; and in
+`engine-host`, an alarm planned for the 3 h stop that 00:00 UTC cancels, a stop that needs no report
+still made on time without a read, the day's refusal for a show the last report saw running (a
+minute before that report, 00:00 UTC after it), a show known to run until its report was asked for
+(not answered) and never earlier than already known, and the two branches of the fourth review's
+`Retry-After` rule that no test held (the hour's sooner end when a counted show leaves it, and the
+day's minute capped at 00:00 UTC).
 
 ### Load test (D33, D34)
 

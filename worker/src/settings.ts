@@ -20,7 +20,8 @@ export const HOST = {
   noShowRequestStopMs: 10 * MINUTE,
   /**
    * D23: stop after this many of the alarm's engine reports in a row fail, a minute apart (a stats refresh's failure is
-   * not one; after a failed report the alarm reads again a minute later: host-rules.ts, nextAlarmAt).
+   * not one; after a failed report the alarm reads again a minute later, host-rules.ts, nextAlarmAt, and an alarm that
+   * runs sooner reads none, engine-host.ts, tick).
    */
   failedReportsStop: 3,
   /** Section 9: after this much continuous uptime, drain (no new shows) and restart. */
