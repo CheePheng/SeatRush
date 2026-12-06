@@ -383,7 +383,8 @@ class ApiContractTests {
 		this.jdbc.sql("""
 				UPDATE seats SET status = 'FREE', hold_id = NULL, held_by = NULL, held_until_ms = NULL
 				 WHERE show_id = :showId""").param("showId", UUID.fromString(show.showId())).update();
-		// The gate reads the seats at least every 250 ms of show time: a little more show time.
+		// A look 250 ms of show time or more after the gate's last read of the seats reads them again:
+		// a little more show time.
 		this.wall.advanceMs(300);
 		JsonNode turn = this.api.awaitState(show, (s) -> s.path("phase").asString().equals("turn"));
 		assertThat(turn.path("speed").asInt()).as("the fast-forward ends with the turn").isEqualTo(1);

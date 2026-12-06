@@ -3185,10 +3185,10 @@ Staged on purpose:
 - The bots are simulated buyers. They follow the same rules as you and go through the same booking
   code, without the network. Each one waits {1 to 4} seconds before choosing, prefers seats near
   the stage, and {8 in 100} have a payment time out and retry.
-- Bots see the seat map up to a second late, as a real app would, which is why they often go for
+- Bots see the seat map about a second late, as a real app would, which is why they often go for
   seats already taken. Your map is about as fresh: it updates once a second. If your suggested seat
   goes first, the server gives you the next best in the same request. *(new; review: last two
-  sentences)*
+  sentences; "about" for "up to" after M4's third review, Section 8)*
 - This show's seed is {81273}. It fixes the bots' plans, not who wins each race, so the same seed
   won't replay a show exactly. *(new)*
 

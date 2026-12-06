@@ -395,12 +395,13 @@ under "Fifth review of M6"; M4's third review recorded and its three minor probl
   to 1,063 ms apart, and seat counts, said to be read "at least every 250 ms", up to 263 ms apart
   in a fast-forward; on HEAD only the API tests touched turns (refusals before the doors open and
   during the turn, and the cap of 10 extensions); and the break passed HEAD's 12 gate tests.
-  Corrected: those sentences in `ARCHITECTURE.md` (6.1, 6.2, 6.5, 6.6 and Section 8), Javadoc in
-  five files and this file's M4 entry; the code did not change. New: `TurnTests` (3 tests),
-  `BotPlanTests` (4) and a test of the gate's exact rate in `ShowQueueTests`. Each of 10
-  deliberately broken copies fails at least the test written for it; the test of a payment from
-  the queue, which hung on its break at first, now fails it in 10 s. All of M4's "Done when" checks
-  passed again in a clean verify: 256 tests and 1 integration test, 0 failures. Next: M7.
+  Corrected: those sentences in `ARCHITECTURE.md` (6.1, 6.2, 6.5, 6.6, Section 8 and Appendix A's
+  copy), Javadoc and comments in seven files and this file's M4 entry; the code did not change.
+  New: `TurnTests` (3 tests), `BotPlanTests` (4) and a test of the gate's exact rate in
+  `ShowQueueTests`. Each of 10 deliberately broken copies fails at least the test written for it;
+  the test of a payment from the queue, which hung on its break at first, now fails it in 10 s. All
+  of M4's "Done when" checks passed again in a clean verify: 256 tests and 1 integration test, 0
+  failures. Next: M7.
 
 ### Verified in M6
 
@@ -2617,8 +2618,14 @@ Fixed:
    more after the last; the ages above), 6.6 (the end of the sale can be up to 250 ms and a look's
    gap late), and 6.1's note on the payment look ("about a second", for "up to a second"); the
    Javadoc of `LiveShow.TICK_MS` and `COUNTS_EVERY_MS`, of `ShowSettings.Bots`' `snapshotEveryMs`,
-   two in `Bot`, `SeatService.FREE_SEATS` and `ReviewHoldAfterCaptureTests`' window; and this
-   file's M4 Status entry. The code did not change.
+   two in `Bot`, `SeatService.FREE_SEATS` and `ReviewHoldAfterCaptureTests`' window; this file's M4
+   Status entry. The code did not change. A search of every tracked file after the clean verify
+   below found three more, changed then: `ReviewConductorPollingTests` quoted the old sentences as
+   what `ARCHITECTURE.md` says (now "then said", and marked corrected) and called its looks "one
+   every 50 ms" ("at most one per 50 ms"); a comment in `ApiContractTests` ("at least every 250
+   ms"); and Appendix A's copy, "Bots see the seat map up to a second late" ("about a second").
+   Comments only; the two test classes ran again in the tree on the final text (18:24:51 to
+   18:25:21, offline): 7 tests, 0 failures.
 2. `TurnTests` (new; one seat and one bot that never buys, on a wall clock moved by hand): a turn
    that runs out makes the visitor done, `turn_lost`, at the end (still `turn` at 1,450 ms, `done`
    by 1,600 ms) and lets the next buyer in (the bot's `admission_seq` 2, admitted at 1,500 ms), and

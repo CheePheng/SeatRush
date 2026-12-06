@@ -17,9 +17,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Review of M4. ARCHITECTURE.md 6.1 says the conductor "looks when the gate's next token or the next
- * arrival is due, and at least every 50 ms of show time", and 6.2 that the seat counts are read
- * "whenever the gate may admit, and at least every 250 ms of show time". When the gate has a token
+ * Review of M4. ARCHITECTURE.md 6.1 then said the conductor "looks when the gate's next token or the
+ * next arrival is due, and at least every 50 ms of show time", and 6.2 that the seat counts are read
+ * "whenever the gate may admit, and at least every 250 ms of show time" (both bounds corrected after
+ * M4's third review: a look's own work can make the next one later). When the gate has a token
  * and room under the choosing cap, but the free seats do not outnumber the buyers choosing, the next
  * token is "due" at once: {@code nextLook} returns now + 1 ms, and each of those looks reads the counts
  * from the database again. The conductor then queries the database about once a millisecond of show
@@ -91,7 +92,7 @@ class ReviewConductorPollingTests {
 			assertThat(after.waiting()).isEqualTo(1);
 			assertThat(after.choosing()).isEqualTo(1);
 			assertThat(after.seatsFree()).isEqualTo(1);
-			// At most one read per look, one look every 50 ms of show time; doubled, for slack.
+			// At most one read per look, and here at most one look per 50 ms of show time; doubled, for slack.
 			assertThat(reads).isLessThanOrEqualTo(2 * showMs / LiveShow.TICK_MS);
 		}
 		finally {
