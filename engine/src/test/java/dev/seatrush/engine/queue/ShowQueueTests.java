@@ -139,6 +139,59 @@ class ShowQueueTests {
 		assertThat(queue.admit(doors + 84, 0, () -> 100)).isNotNull();
 	}
 
+	/**
+	 * The gate admits 12 a second, not fewer (added after M4's third review: the other tests bound the
+	 * rate from above only, so a gate that moved each next token on from its admission, which at whole
+	 * milliseconds is 84 ms apart, 11.9 a second, passed them). A conductor that looks whenever the next
+	 * token is due, at whole milliseconds, as {@code LiveShow} does: from the doors, admissions 84, 83 and
+	 * 83 ms apart, the k-th at the doors plus k twelfths of a second rounded up (an admission under a
+	 * millisecond after its token's due time moves the next token on from that due time); after the gate
+	 * waited 2 s for seats, the first admission whenever it comes, and the next ones at the same rate from
+	 * it.
+	 */
+	@Test
+	void theGateAdmitsTwelveASecondFromItsTokensDueTimes() {
+		ShowQueue<Integer> queue = queue();
+		for (int buyer = 0; buyer < 100; buyer++) {
+			queue.enterWaitingRoom(buyer);
+		}
+		queue.openDoors(new SplittableRandom(1));
+		long doors = SETTINGS.queue().doorsOpenAtMs();
+		List<Long> fromTheDoors = admitUntil(queue, doors, doors + 3_000);
+		for (long now = doors + 3_000; now < doors + 5_000; now += 50) {
+			assertThat(queue.admit(now, 5, () -> 5)).as("seats do not outnumber the buyers choosing").isNull();
+		}
+		long seatsFree = doors + 5_010;
+		List<Long> afterTheWait = admitUntil(queue, seatsFree, seatsFree + 3_000);
+		System.out.println("gate rate: from the doors " + fromTheDoors.subList(0, 7) + " ...; after a wait for seats "
+				+ afterTheWait.subList(0, 7) + " ...; " + fromTheDoors.size() + " and " + afterTheWait.size()
+				+ " admissions in 3 s of show time");
+		assertThat(fromTheDoors).hasSize(36).isEqualTo(twelveASecond(doors, 36));
+		assertThat(afterTheWait).hasSize(36).isEqualTo(twelveASecond(seatsFree, 36));
+	}
+
+	/** Admits from {@code fromMs} until {@code untilMs}, looking whenever the gate's next token is due. */
+	private static List<Long> admitUntil(ShowQueue<Integer> queue, long fromMs, long untilMs) {
+		List<Long> admittedAt = new ArrayList<>();
+		long now = fromMs;
+		while (now < untilMs) {
+			if (queue.admit(now, 0, () -> 1_000) != null) {
+				admittedAt.add(now);
+			}
+			now = Math.max(now + 1, queue.nextTokenAtMs(now));
+		}
+		return admittedAt;
+	}
+
+	/** {@code count} show times, 12 a second from {@code startMs}: the k-th at k twelfths of a second, rounded up. */
+	private static List<Long> twelveASecond(long startMs, int count) {
+		List<Long> times = new ArrayList<>();
+		for (int k = 0; k < count; k++) {
+			times.add(startMs + Math.ceilDiv(k * 1_000L, 12));
+		}
+		return times;
+	}
+
 	/** One place per buyer, and nobody re-enters. */
 	@Test
 	void nobodyGetsASecondPlace() {

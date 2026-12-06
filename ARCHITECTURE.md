@@ -587,7 +587,14 @@ limits, away and quiet are M5's):
   the queue: it waits for the doors, shuffles the waiting room, lets arrivals join, admits through
   the gate, ends turns that ran out, follows the visitor's hold as the database has it (below),
   keeps the bots' snapshot (6.5), stops the bots, and ends the show. It looks when the gate's
-  next token or the next arrival is due, and at least every 50 ms of show time. Buyers' steps change
+  next token or the next arrival is due, and otherwise 50 ms of show time after the last look began
+  (a tick, `LiveShow.TICK_MS`). A look's own work takes wall time, which during the visitor's
+  fast-forward is 8 times as much show time, so looks can be further apart than a tick. On the
+  seeded show (`InProcessShowTests`, three runs on 2026-12-06, 2,306 to 2,310 looks each), 46 to 49
+  looks a run came more than 50 ms after the last at speed 1, at most 51 or 52 ms, and 55 to 57 at
+  speed 8, at most 199 to 217 ms. (Corrected after M4's third review, which found "at least every
+  50 ms" untrue, 51 and 212 ms on its run. No guarantee rests on it: the gate admits at most one
+  buyer a look, and a late look's lateness is not carried, 6.2.) Buyers' steps change
   under one lock per show; no call to the database is made while holding it. A token the gate has
   already, which a look did not use, means the gate waits for seats, and the next look comes a tick
   later. (Changed after M4's review: such a token made the next look come 1 ms later, so while the
@@ -608,7 +615,7 @@ limits, away and quiet are M5's):
   first, 6.3); it answers the same for a buyer who has a ticket. (Changed after M4's second review:
   the seat service's one-hold-per-buyer index covers held seats only, so once a callback or the
   reconciler had sold the visitor's held seat, and before the conductor's next look at the payment
-  (up to a second of show time), a hold from the visitor was given a second seat, and a payment for
+  (about a second of show time), a hold from the visitor was given a second seat, and a payment for
   it was charged, then refunded (`buyer_has_ticket`); `ReviewHoldAfterCaptureTests` shows it. The
   seat service now looks for the buyer's ticket in the hold's transaction, 6.3.)
 - The visitor's hold, as the database has it. A hold whose time is up has not ended: until its seat
@@ -768,11 +775,16 @@ As built in M4 (`dev.seatrush.engine.queue`: `ShowQueue`, `WaitEstimator`; resul
   any wait, which every sold-out show has, and a conductor looking whenever the next token was due
   then let 13 in within 999 ms; `ReviewGateRateTests` shows it. A conductor that wakes a millisecond
   or more late now carries none of that lateness, where the bucket carried up to a millisecond.)
+  Since M4's third review a test holds the rate from below too: with each next token moved on from
+  its admission, 84 ms apart (11.9 a second), every other test passed.
 - The free seats the gate compares with the buyers choosing come from one statement
   (`SeatService.COUNTS`), in which a held seat whose hold has run out counts as free; it runs
-  whenever the gate may admit, and at least every 250 ms of show time. "Choosing" means admitted and
-  holding no seat. While the gate has a token and waits for seats, the statement runs at each look:
-  every 50 ms of show time, and at each arrival while the bots arrive (2,640 over 60 s). Fresh counts
+  whenever the gate may admit, and otherwise at the first look 250 ms of show time or more after its
+  last run, so up to a look's gap later than that (6.1): in two of the seeded show's runs of
+  2026-12-06, at most 86 and 85 ms apart at speed 1, and 203 and 263 ms at speed 8. (Corrected
+  after M4's third review: it said "at least every 250 ms".) "Choosing" means admitted and holding
+  no seat. While the gate has a token and waits for seats, the statement runs at each look: a tick
+  apart (6.1), and at each arrival while the bots arrive (2,640 over 60 s). Fresh counts
   are what keep the gate from letting in more buyers than seats, so it does not read them less often
   there. Changed after M4's review: such a look came 1 ms after the last, so the statement ran about
   once a millisecond of show time. On the seeded show without the visitor's skip, the review counted
@@ -1300,10 +1312,12 @@ departs from the above:
   schema is a copy made by the same Flyway migrations, without `tickets_one_per_seat` and without
   `seats_fields_match_status`, which would otherwise refuse the broken path's writes; a test checks
   that the copy lacks those two and nothing else.)
-- Bots pick from a shared snapshot of free seats up to 1 s old, as a real seat map would show.
-  That is why their clashes are real. `SKIP LOCKED` is used only where any qualifying row will do:
-  the reconciler's lease, the visitor's next-best fallback and, since M2's review, the sweep
-  (6.3). Bots using it would never clash.
+- Bots pick from a shared snapshot of free seats about 1 s old, as a real seat map would show
+  (read again at the conductor's first look 1 s of show time or more after the last, so up to a
+  look's gap older; Section 8 has the measured ages. M4's third review found "up to 1 s old"
+  untrue.) That is why their clashes are real. `SKIP LOCKED` is used only where any qualifying
+  row will do: the reconciler's lease, the visitor's next-best fallback and, since M2's review, the
+  sweep (6.3). Bots using it would never clash.
 
 ### 6.6 End-of-show check
 
@@ -1372,8 +1386,10 @@ SELECT count(*) FROM (
   interpolation) over |first estimate - real wait| of the admitted buyers, by the fast-forward flag;
   `noEstimate` counts every buyer who joined the queue without an estimate, admitted or not (since
   M4's review, Section 5); the end of the sale is the moment the conductor stopped the bots (the
-  seat counts it stops on are read at least every 250 ms of show time, so it can be up to that late
-  after the last sale), or the show's end if they had not stopped. `ShowCheckTests` plants buyer
+  seat counts it stops on are read whenever the gate may admit, and otherwise at the first look
+  250 ms of show time or more after their last read, 6.2, so it can be up to that late after the
+  last sale, and a look's gap more; corrected after M4's third review, where this said "at least
+  every 250 ms"), or the show's end if they had not stopped. `ShowCheckTests` plants buyer
   rows past the queue's code to show that both parts of `outOfOrderAdmissions`, the estimate errors
   and `noEstimate` can be non-zero.
 
@@ -1458,7 +1474,7 @@ the salt that makes them unlinkable is deleted after a day.
   internet path (browser, Worker, Durable Object, HTTP into the container). Their payments still
   go through the loopback HTTP call to Pretend Bank.
 - Seat choice: front and centre preferred, with seeded randomness, from a snapshot of free seats
-  up to 1 s old (6.5). A failed hold makes the bot try the next best seat, at most 3 times; then it
+  about 1 s old (6.5). A failed hold makes the bot try the next best seat, at most 3 times; then it
   leaves.
 - 8 in 100 bot payments are staged to time out; those bots retry with the same key after 1 to 3 s.
 - Caps: 3,000 bots a show and 2 shows at once, so at most 6,000 bot threads. Database work is
@@ -1480,21 +1496,29 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
 - Plans: each bot's own stream, split from the show's seed. The first 360 are in the waiting room
   at doors open; the other 2,640 arrive at show times spread evenly over the 60 s after the doors
   open (`bots.arrivalsOverMs`, a feel number for M11). Think time 1 to 4 s; staged payment 8 in 100;
-  retry after 1 to 3 s, all of show time.
+  retry after 1 to 3 s, all of show time. `BotPlanTests` (since M4's third review) holds these on
+  the shipped settings for three seeds: the same seed gives the same plans, each draw stays in its
+  range and spreads across it, and a plan does not change with another's draws (in a show with
+  nobody in the waiting room, whose first 360 bots draw an arrival time too, or with fewer bots).
 - A bot's thread starts when it joins the queue, then waits for its admission (or for the show to
   stop its bots). Its first seat is at the position u squared of its snapshot (u from its plan, so
   the best seats far more often than the worst); after a failed hold it tries the next seat of the
   snapshot ranked after the one that failed (or the best one left), up to 3 attempts in all, then
   leaves (`gave_up`); an empty snapshot means `sold_out` for it. A payment answered `202` is retried
   with the same key after its pause, at most 5 times; a `hold_expired` ends its show (`hold_lost`).
-- The snapshot is the free seats (a run-out hold counts) best first, read by the conductor at most
-  1 s of show time apart, not wall time: the bots act on show time, and while the visitor
-  fast-forwards a map a wall-clock second old would be 8 s of their time stale.
+- The snapshot is the free seats (a run-out hold counts) best first, read by the conductor at its
+  first look 1 s of show time or more after its last read (`bots.snapshotEveryMs`), not by wall
+  time: the bots act on show time, and while the visitor fast-forwards a map a wall-clock second old
+  would be 8 s of their time stale. A look can come later than a tick after the last (6.1), so the
+  reads can be a little more than 1 s apart: on the seeded show's three runs of 2026-12-06, at most
+  1,047, 1,057 and 1,063 ms apart, and the bots picked from snapshots at most 1,026 ms old at speed
+  1 and 1,027 ms at speed 8. (Corrected after M4's third review, which measured reads 1,048 ms apart
+  and a snapshot 1,046 ms old where this said "at most 1 s of show time apart".)
 - Counted for the visitor's view and the engineer view: bots' failed attempts at seats that were
   held when they read them (`botAttemptsOnHeldSeats`) and at the visitor's held seat
   (`botAttemptsOnYourSeat`), from the attempt's own read of the seat (6.3).
-- On the seeded show of `TASKS.md` ("Verified in M4"), at 12 admissions a second with snapshots up
-  to a second old, the bots met few taken seats (45 to 52 failed attempts per show in four runs)
+- On the seeded show of `TASKS.md` ("Verified in M4"), at 12 admissions a second with snapshots
+  about a second old, the bots met few taken seats (45 to 52 failed attempts per show in four runs)
   and no race; so the engineer view's "at least {37} times two went for the same seat" will often
   read 0.
 
@@ -2242,6 +2266,19 @@ carrier threads, as the engine does (Surefire's `argLine`; `ShippedSettingsTests
   queued visitor's wait, `sold_out`, and the show). Each of the show tests holds one request up with
   a stand-in for a service (a subclass whose method waits for the test) on a wall clock moved by
   hand.
+- From M4's third review (`TASKS.md`, "Third review of M4"), which found turns, the bots' plans and
+  the gate's rate from below untested: `TurnTests` (one seat and one bot that never buys, on a wall
+  clock moved by hand: a turn that runs out makes the visitor done, `turn_lost`, and lets the next
+  buyer in; each extension adds a turn's length, up to the extensions allowed, then
+  `no_extensions_left`; a turn extension while holding and a payment from the queue are
+  `not_your_turn`, the payment answered at once on a thread of its own, so that a payment let
+  through to wait for an admission fails the test instead of hanging it); `BotPlanTests` (no
+  database: the same seed gives the same plans, every draw within its range and spread across it,
+  and each plan from its own stream); and in `ShowQueueTests`, the gate's admissions at exactly 12
+  a second, from the doors and after a wait for seats (a gate that moved each next token on from its
+  admission, 84 ms apart, passed every other test). `ApiContractTests` covers the rest over HTTP:
+  a hold and a turn extension before the doors open (`not_your_turn`), a skip during the turn
+  (`not_in_queue`) and the shipped cap of 10 turn extensions.
 - From M5's review: `ExtendWhileAwayTests` (the visitor's hold extension, held up after its
   statement while the page goes away: the hold's end in memory is the pushed end the database has,
   the visitor still holds the seat past the extension's end within the pause, and the first poll

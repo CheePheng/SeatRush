@@ -241,10 +241,19 @@ public final class LiveShow implements Bot.Stage {
 			long secondTicketsRefused) {
 	}
 
-	/** How often the conductor looks at the show, at most this many ms of show time apart. */
+	/**
+	 * The conductor looks at the show again this many ms of show time after a look began, or sooner if
+	 * the gate's next token or the next arrival is due. A look's own work takes wall time, and during a
+	 * fast-forward each wall millisecond is 8 of show time, so two looks can be further apart than this
+	 * (ARCHITECTURE.md 6.1; changed after M4's third review, which found "at most this many ms apart"
+	 * untrue).
+	 */
 	static final long TICK_MS = 50;
 
-	/** The seat counts are read at least this often (show time), and whenever the gate may admit. */
+	/**
+	 * The seat counts are read whenever the gate may admit, and otherwise at the first look this many
+	 * ms of show time or more after their last read, so up to a look's gap later (6.2).
+	 */
 	static final long COUNTS_EVERY_MS = 250;
 
 	/**

@@ -28,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code SOLD}: the index no longer covers it, and the seat service gives the visitor, who has a
  * ticket, a second hold. The conductor looks at a {@code paying} visitor's hold once a second of show
  * time (every look once the hold's time is up), and does not look while the visitor's own request
- * runs, so the window is up to a second of show time after each capture.
+ * runs, so the window is about a second of show time after each capture.
  *
  * <p>On a wall clock moved by hand: three seats, no bots; the doors at 500 ms; the visitor holds seat
  * 1 (2:00, as shipped) and pays: the staged timeout, {@code 202}. Show time moves on to 600 ms, so

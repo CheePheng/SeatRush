@@ -1,8 +1,8 @@
 # TASKS
 
 Last updated: 2026-12-06 (the two should-fix and two minor problems of M6's fifth review fixed,
-under "Fifth review of M6"; M7 next, and the earlier reviews' minors are to be closed before its
-first public push).
+under "Fifth review of M6"; M4's third review recorded and its three minor problems fixed, under
+"Third review of M4"; M7 next).
 
 ## Status
 
@@ -115,18 +115,18 @@ first public push).
   the waiting room and its shuffle, the gate (12 a second, 40 choosing, free seats counted with
   run-out holds), places, first estimates and admissions in `buyers`, estimates with
   `estimateBasis` and the rate-0 case, skip (8 times until the visitor's turn) and the wait log's
-  fast-forward flag, turns, bots on virtual threads with seeded plans and a seat snapshot up to 1 s
-  (of show time) old, the scheduler's parallelism set to 2 in the engine and the tests, the show's
-  end and the full `result` of 6.6 in `show_results` (migration V6). From M3's reviews: the
-  concurrency test's buyers pay through `PaymentService`, and the model test has a run with pay,
-  retry, callback and reconcile steps. Every "Done when" item passed (Verified in M4). One finding
-  changed the design (`ARCHITECTURE.md` 6.6): a mutation run showed that the designed out-of-order
-  statement cannot see a buyer passed over and never admitted (a gate that let the second buyer in
-  before the head, again and again, passed a whole show with `outOfOrderAdmissions: 0`); the check
-  now counts such buyers as well, and the same mutation then failed the show test. Two more mutation
-  runs failed the tests meant to catch them. The record's test count includes 6 tests of four
-  `Review*` classes that a third review of M3 left untracked in the working tree; M4 did not commit
-  them ("Found in M4"). Next: M5.
+  fast-forward flag, turns, bots on virtual threads with seeded plans and a seat snapshot about 1 s
+  (of show time) old ("up to 1 s" until M4's third review found it untrue), the scheduler's
+  parallelism set to 2 in the engine and the tests, the show's end and the full `result` of 6.6 in
+  `show_results` (migration V6). From M3's reviews: the concurrency test's buyers pay through
+  `PaymentService`, and the model test has a run with pay, retry, callback and reconcile steps.
+  Every "Done when" item passed (Verified in M4). One finding changed the design (`ARCHITECTURE.md`
+  6.6): a mutation run showed that the designed out-of-order statement cannot see a buyer passed
+  over and never admitted (a gate that let the second buyer in before the head, again and again,
+  passed a whole show with `outOfOrderAdmissions: 0`); the check now counts such buyers as well, and
+  the same mutation then failed the show test. Two more mutation runs failed the tests meant to
+  catch them. The record's test count includes 6 tests of four `Review*` classes that a third review
+  of M3 left untracked in the working tree; M4 did not commit them ("Found in M4"). Next: M5.
 - 2026-12-04: M4 reviewed and fixed. An independent review re-ran every check (all matched) and
   found no false number here, but failed M4 on one must-fix problem: a payment that a callback or
   the reconciler captured just before the visitor's hold ran out (or after, before the sweep) left a
@@ -383,6 +383,24 @@ first public push).
   tests passed (the engine did not change); through `wrangler dev`, `play.mjs` played a whole show
   (the dev engine again on 18080), the idle stop came 5 minutes after the show's end, and the log
   check with the object's own hash found none of the 8 values. Next: M7.
+- 2026-12-06: M4's third review recorded, and its three minor problems fixed (details under "Third
+  review of M4"). The review (on a4ec44c, 4 Dec) passed M4 and found no false number here, but
+  reported three minor problems that no session had recorded: sentences that said the conductor
+  looks "at least every 50 ms" of show time and reads the bots' snapshot "at most 1 s" apart, where
+  a look's own work can make looks further apart (its probe: up to 51 ms at speed 1 and 212 ms at
+  speed 8, and a snapshot 1,046 ms old); no test of turns or of the bots' plans; and no test that
+  failed without the gate's carry (with each next token moved on from its admission, 11.9 a second,
+  every gate test passed). Each was checked on 308015a first: the review's probe, on three runs of
+  the seeded show, gave looks up to 52 ms apart at speed 1 and 217 ms at speed 8, snapshot reads up
+  to 1,063 ms apart, and seat counts, said to be read "at least every 250 ms", up to 263 ms apart
+  in a fast-forward; on HEAD only the API tests touched turns (refusals before the doors open and
+  during the turn, and the cap of 10 extensions); and the break passed HEAD's 12 gate tests.
+  Corrected: those sentences in `ARCHITECTURE.md` (6.1, 6.2, 6.5, 6.6 and Section 8), Javadoc in
+  five files and this file's M4 entry; the code did not change. New: `TurnTests` (3 tests),
+  `BotPlanTests` (4) and a test of the gate's exact rate in `ShowQueueTests`. Each of 10
+  deliberately broken copies fails at least the test written for it; the test of a payment from
+  the queue, which hung on its break at first, now fails it in 10 s. All of M4's "Done when" checks
+  passed again in a clean verify: 256 tests and 1 integration test, 0 failures. Next: M7.
 
 ### Verified in M6
 
@@ -2532,6 +2550,156 @@ M4"). A clean verify between the two (06:12:52 to 06:17:14: 220 tests, 0 failure
    the engine logged "every seat sold at 2550 ms of show time, after the bots stopped"; the visitor
    `done`, `sold_out`, at 3,000 ms; the show ended (`time_cap`, 2 sold). `ARCHITECTURE.md` 6.1.
 
+### Third review of M4 (2026-12-04, recorded 2026-12-06): passed; its three minor problems reproduced, then fixed
+
+An independent review of M4 on a4ec44c (the second review's fixes) passed it on 4 Dec and found no
+false number here. Its clean verify ran from 06:33:48 to 06:38:03 (221 tests, 0 failures). It
+reported three minor problems, which no session recorded until this one; they are closed here,
+before M7's first public push. The review's probe files are under `.tools/m4-review-probe/`
+(untracked).
+
+1. Minor: sentences about the conductor's timing were not quite true. This file's M4 Status entry
+   ("a seat snapshot up to 1 s (of show time) old"), `ARCHITECTURE.md` Section 8 ("read by the
+   conductor at most 1 s of show time apart"), 6.1 ("at least every 50 ms of show time"), 6.2
+   ("every 50 ms of show time") and the Javadoc of `LiveShow.TICK_MS` ("at most this many ms of
+   show time apart"). A look's own work takes wall time, and the next look comes a tick after the
+   last one began, so looks can be further apart, most of all while the visitor fast-forwards. The
+   review's probe (a copy of `LiveShow` with counters) on the seeded show, twice: the bots read
+   snapshots up to 1,046 and 1,040 ms old, read by the conductor up to 1,048 and 1,046 ms apart; in
+   the second run, 2,313 looks, 103 of them more than 50 ms after the last, at most 51 ms apart at
+   speed 1 and 212 ms at speed 8. No guarantee rests on the stricter bounds (`ShowQueue`,
+   `LiveShow.admit`): the gate admits at most one buyer a look and carries no late look's lateness
+   (since M4's second review), so a late look can only slow it.
+2. Minor: no test of turns or of the bots' plans. No test made a turn run out (`turn_lost`, and the
+   next buyer let in), moved a turn's end by an extension, reached the extensions' cap, or was
+   refused `not_in_queue` or `not_your_turn` in-process; no test named `BotPlan` (the seeded show
+   uses its plans, but no test checks them). The review's probe of turns found the code right: the
+   visitor `done`, `turn_lost`, when looked at 1,600 ms, and the next buyer admitted at 1,500 ms.
+3. Minor: no test failed without the gate's carry (`ShowQueue`: an admission less than a
+   millisecond after its token's due time moves the next token on from that due time). With the
+   next token moved on from the admission instead (`tokenDue = now + TOKEN`), the review's run
+   passed all 12 gate tests: admissions came 84 ms apart, 11.9 a second (`ReviewGateRateTests`
+   printed 5,000, 5,084, 5,168 ...), and the fast-forward test admitted 358 buyers, the last at
+   32,988 ms, where the code admits 360, the last at 32,917 ms: it compares the two speeds with each
+   other, not with the rate. The other tests bound the rate from above only.
+
+Found on 308015a (today's HEAD; all times +08:00, on this machine; scratch copies of the engine made
+by `.tools/cu1-m4-copy.mjs`, the working tree untouched; logs `.tools/cu1-m4-*`, UTF-16):
+
+1. The review's probe, adapted to today's code (the same counters, and from the second run the seat
+   counts' reads too), on the seeded show (`InProcessShowTests`) three times (17:58:39, 18:00:39
+   and 18:01:31; each sold out, every check 0): the snapshot read at most 1,047, 1,057 and 1,063 ms
+   apart; the bots' reads of it at most 1,006, 1,026 and 1,007 ms old at speed 1, 1,015, 1,011 and
+   1,027 ms at speed 8; 2,306, 2,306 and 2,310 looks, of which 46, 49 and 49 at speed 1 and 55, 55
+   and 57 at speed 8 came more than 50 ms after the last; the largest gap 51, 52 and 51 ms at speed
+   1, 217, 203 and 199 ms at speed 8. Found here too, by the same probe: "at least every 250 ms of
+   show time", said of the seat counts (`ARCHITECTURE.md` 6.2 and 6.6, and the Javadoc of
+   `LiveShow.COUNTS_EVERY_MS`), was untrue as well: in the second and third runs (828 and 825
+   reads) they were read at most 86 and 85 ms apart at speed 1, but 203 and 263 ms apart at speed 8.
+2. `ApiContractTests` (M5) covers part of it, over HTTP: a hold and a turn extension before the
+   doors open (`not_your_turn`), a skip during the turn (`not_in_queue`) and the cap of the shipped
+   10 turn extensions (`no_extensions_left`); `CrowdRoutesTests` a crowd buyer's `leave`
+   (`not_your_turn`) and skip (`not_in_queue`). Still untested on HEAD: a turn that runs out
+   (`turn_lost`, and the next buyer let in), an extension moving the turn's end, a turn extension
+   while holding a seat, a payment before the buyer's admission, and `BotPlan` (`git grep BotPlan
+   308015a -- engine/src/test`: nothing).
+3. With the same break in a copy of the code (18:04:04 to 18:04:12), HEAD's 12 gate tests passed
+   with the review's numbers (admissions after a wait at 5,000, 5,084, 5,168 ... ms; the
+   fast-forward test's 358, the last at 32,988 ms).
+
+Fixed:
+
+1. Each sentence now says what the code does, with the measured numbers: `ARCHITECTURE.md` 6.1 (the
+   next look comes a tick after the last began, or sooner for a token or an arrival; the looks'
+   gaps above; and why no guarantee rests on them), 6.2 (the counts are read whenever the gate may
+   admit, otherwise at the first look 250 ms or more after their last read; "a tick apart" for
+   "every 50 ms"), 6.5 and Section 8 (the snapshot about 1 s old, read at the first look 1 s or
+   more after the last; the ages above), 6.6 (the end of the sale can be up to 250 ms and a look's
+   gap late), and 6.1's note on the payment look ("about a second", for "up to a second"); the
+   Javadoc of `LiveShow.TICK_MS` and `COUNTS_EVERY_MS`, of `ShowSettings.Bots`' `snapshotEveryMs`,
+   two in `Bot`, `SeatService.FREE_SEATS` and `ReviewHoldAfterCaptureTests`' window; and this
+   file's M4 Status entry. The code did not change.
+2. `TurnTests` (new; one seat and one bot that never buys, on a wall clock moved by hand): a turn
+   that runs out makes the visitor done, `turn_lost`, at the end (still `turn` at 1,450 ms, `done`
+   by 1,600 ms) and lets the next buyer in (the bot's `admission_seq` 2, admitted at 1,500 ms), and
+   `turn_lost` is the visitor's outcome in `buyers`; each extension adds a turn's length to the
+   turn's end (2,500 ms, then 3,500 ms), the third is refused `no_extensions_left`, and the turn
+   runs to its new end and no further; a turn extension while holding a seat is `not_your_turn`
+   (2 extensions still left), and so is a payment from the queue (place 2), answered at once on a
+   thread of its own. `BotPlanTests` (new; no database; seeds 1, 81273 and -4005695991290365209):
+   the same seed gives the same plans and another seed other ones (fewer than 30 of 3,000 think
+   times alike); every plan within the shipped settings (the first 360 in the waiting room, the
+   others arriving from 1 ms to 60 s after the doors, think 1 to 4 s, retry 1 to 3 s, seat choice in
+   [0, 1)); the draws spread as the settings say (each 6 s tenth of the arrivals 200 to 330 of the
+   2,640, mean think 2,430 to 2,570 ms, mean retry 1,950 to 2,050 ms, mean seat choice 0.47 to
+   0.53, 180 to 300 staged); and each plan from its own stream (with nobody in the waiting room, the
+   bots after the first 360 have the same plans; with 400 bots, the first 400 are the same). Printed
+   on the tree (18:03:06 to 18:03:24): arrivals per 6 s between 239 and 296, mean think 2,491, 2,514
+   and 2,504 ms, mean retry 1,989, 1,999 and 1,991 ms, mean seat choice 0.490, 0.498 and 0.493,
+   staged 249, 234 and 251.
+3. `ShowQueueTests.theGateAdmitsTwelveASecondFromItsTokensDueTimes` (new; no database): a conductor
+   looking whenever the next token is due, at whole milliseconds, as `LiveShow` does; the
+   admissions from the doors are at exactly the doors plus k twelfths of a second, rounded up
+   (3,000, 3,084, 3,167, 3,250 ...), 36 in 3 s, and after the gate waited 2 s for seats the same
+   from the first admission (8,010, 8,094, 8,177 ...).
+
+Each new test fails on a deliberately broken copy of the code (`.tools/cu1-m4-copy.mjs`: the working
+tree with one edit; the named tests run offline in it; `.tools/cu1-m4-mutruns.ps1` from 18:04:04 to
+18:11:03, summary `.tools/cu1-m4-mutruns.txt`):
+
+- The gate's next token moved on from the admission (item 3): 13 tests, the new one failed
+  (admissions at 3,000, 3,084, 3,168 ... 5,940 ms, where 3,000, 3,084, 3,167 ... 5,917 ms); the
+  other 12 passed, as in the review.
+- A turn that runs out making the visitor done as `stopped`: 2 of `TurnTests`' 3 failed ("expected
+  turn_lost but was stopped"). An extension counted from now, not from the turn's end: 1 failed (the
+  first extension's end 1,500 ms, where 2,500). One extension more than allowed: 1 failed (the third
+  not refused). A turn extension allowed while holding a seat: 1 failed (not refused).
+- A payment from the queue let through to the payment service: the test as first written hung, not
+  failed. The payment waited for the buyer's admission, which never came, since show time moves only
+  when the test moves it (a thread dump, `.tools/cu1-m4-pay-from-queue-threads.txt`: the test's
+  thread in `LiveShow.awaitAdmissionWritten`). That run was stopped after 5 minutes by its test
+  JVM's process id (18:10:26), and its embedded PostgreSQL with `pg_ctl -m fast stop` (18:10:33);
+  its data folder was removed. The test now makes that payment on a thread of its own and waits 10
+  s for the answer. Run again with the changed test (`.tools/cu1-m4-mutruns2.ps1`, 18:11:44 to
+  18:13:40, summary `.tools/cu1-m4-mutruns2.txt`): on the tree, 3 passed; with this break, 1
+  failed (a `TimeoutException` after 10 s, where `not_your_turn`), and the run ended in 28 s; the
+  other four turn breaks failed as before.
+- The bots' plans (item 2): all drawn in turn from the show's stream, none split: 1 of
+  `BotPlanTests`' 4 failed (each plan from its own stream). Each plan's stream from its index, not
+  the seed: 1 failed (another seed, the same plans; all three seeds printed the same draws). The
+  arrivals over the 60 s from show time 0, not from the doors: 2 failed (bot 400 arriving before the
+  doors, and the arrivals no longer spread evenly over the 60 s after them). 92 staged payments in
+  100, not 8: 1 failed (2,751 staged).
+
+All of M4's "Done when" checks again, in a clean verify of the fixed code (the working tree on
+308015a, as this round commits it): `.\mvnw.cmd -B clean verify` after `. .\scripts\env.ps1`,
+18:14:24.034 to 18:19:41.705: BUILD SUCCESS, 256 tests (the 248 before this round, and its 8) and
+1 integration test, 0 failures (Maven's total 05:16 min); no "terminating connection" line, and no
+`postgres` process left (18:20:08). Log `.tools/cu1-m4-verify-1.log`.
+
+- The shuffle: master seed 20261204; chi-squared 367.63 with 360 degrees of freedom, p = 0.3793;
+  each place 10 to 47 times (expected 27.70). Admission order: 600 admissions in place order, the
+  12th after any at least 1 s of show time later. The fast-forward: 360 admissions at both speeds,
+  the same buyers in the same order at the same show times, the last at 32,917 ms (33,000 ms of wall
+  time against 7,625 ms). `ReviewGateRateTests`: 5,000, 5,084, 5,167, 5,250 ... ms; the new gate
+  test: 3,000, 3,084, 3,167, 3,250 ... and 8,010, 8,094, 8,177 ... ms, 36 and 36 in 3 s.
+- The estimate cases passed (`WaitEstimatorTests`, 5); the rate of 0 (`LiveShowTests`): 19 bots
+  marked `none` with no estimate, 6 `measured`, and the result's `noEstimate` 19.
+- The seeded show (seed 81273): the visitor's place 178 (first estimate 14,750 ms, `gate_rate`),
+  the skip at 4,000 ms of show time with 165 ahead, the turn at 18,733 ms, seat 58 (row C, seat
+  10), `202` staged, then `201` with `chargeCount` 1, `recoveredFromTimeout` true, `settledBy`
+  "retry" and `retryFoundCharge` true. The result: `sold_out`, sold 432 of 432;
+  `secondTicketsRefused`, `seatLedgerMismatches`, `chargedTwice`, `chargesWithoutTicketOrRefund`,
+  `ticketsWithoutOneCharge` and `outOfOrderAdmissions` 0; `durationWallMs` 33,160, `durationShowMs`
+  46,046; `triedTakenSeats` 46, `races` 0, `paymentsRetried` 46; estimate errors 12 buyers (median
+  15 ms, 90th percentile 16 ms) and fast-forwarded 423 (991 ms and 1,072 ms); the visitor's wait
+  14,750 ms said and 15,724 ms taken; `checkComplete` true. 36,232 ms from creating the show to the
+  checked result; peak heap in use 188 MiB, peak committed 212 MiB.
+- The concurrency test's five seeds: captured payments equal tickets (79, 74, 85, 98 and 92), and
+  every seat and money count 0. The model test: the paying run's master seed -165449125449870871
+  (300 sequences, every step matched, among them 1,774 pay, 900 callback and 894 reconcile steps),
+  the seat-only run's -4225062311099152990 (1,000 sequences, 30,000 steps).
+
 ### Found in M4, for later sessions
 
 - The out-of-order check (`ARCHITECTURE.md` 6.6). The statement as designed counts buyers admitted
@@ -3824,9 +3992,10 @@ callbacks, the reconciler stopped mid-step and rerun) prints charges, tickets an
 
 ### M4. Queue, gate, show clock, estimate and bots (in-process)
 
-Built and checked 2026-12-04, then reviewed twice and fixed the same day (Status, "Verified in M4",
-"Review of M4", "Second review of M4", "Found in M4"). Away, quiet, the show cap and one show per
-visitor are M5's, as its "Do" says.
+Built and checked 2026-12-04, then reviewed twice and fixed the same day; a third review passed it
+the same day, and its three minor problems were fixed and checked again on 2026-12-06 (Status,
+"Verified in M4", "Review of M4", "Second review of M4", "Third review of M4", "Found in M4"). Away,
+quiet, the show cap and one show per visitor are M5's, as its "Do" says.
 
 Do: `shared/show-settings.json` (seats, bots, waiting, gate rate, choosing cap, speed-up, hold and
 turn lengths, extensions, away limit, price, bot think times, staged timeout share, bank timeouts,

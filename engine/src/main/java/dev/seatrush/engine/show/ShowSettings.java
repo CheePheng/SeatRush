@@ -80,7 +80,8 @@ public record ShowSettings(int settingsVersion, HallSize hall, int priceCoins, Q
 	 * @param stagedPaymentsPer100 how many bot payments in 100 are staged to time out
 	 * @param retryMinMs the shortest wait before a bot retries a payment that timed out
 	 * @param retryMaxMs the longest
-	 * @param snapshotEveryMs how old the bots' snapshot of free seats can be
+	 * @param snapshotEveryMs the conductor reads the bots' snapshot of free seats again at its first look
+	 * this long (show time) or more after its last read, so the snapshot can be a look's gap older
 	 * @param stopAfterWallMs the bots stop this long after the doors open (wall time, D21), if the
 	 * show has not sold out
 	 */

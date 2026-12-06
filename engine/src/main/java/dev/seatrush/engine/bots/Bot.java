@@ -13,7 +13,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * A bot: a simulated buyer running a buyer's script on its own virtual thread (ARCHITECTURE.md
- * Section 8, D16). It waits for its turn, thinks, picks a seat from a snapshot of free seats up to
+ * Section 8, D16). It waits for its turn, thinks, picks a seat from a snapshot of free seats about
  * a second old, holds it, and pays; a failed hold makes it try the next best seat, at most 3 times in
  * all, then it leaves. A payment that times out is retried with the same key after a pause. It calls
  * the same booking code as the visitor's requests, in-process, through its show ({@link Stage}), and
@@ -42,7 +42,7 @@ public final class Bot implements Runnable {
 		/** Whether the show has stopped its bots. */
 		boolean botsStopped();
 
-		/** The free seats, best first, as the show saw them up to a second of show time ago. */
+		/** The free seats, best first, as the show saw them about a second of show time ago (Section 8). */
 		int[] freeSeats();
 
 		/** Each seat's rank, 1 for the best, indexed by seat id. */

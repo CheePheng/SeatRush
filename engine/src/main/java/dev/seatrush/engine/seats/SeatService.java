@@ -246,7 +246,7 @@ public class SeatService {
 			  FROM seats s
 			 WHERE s.show_id = :showId AND s.seat_id = :seatId""";
 
-	/** The free seats now, best first: the bots' snapshot (6.5), up to a second old when they read it. */
+	/** The free seats now, best first: the bots' snapshot (6.5), about a second old when they read it. */
 	static final String FREE_SEATS = """
 			SELECT seat_id FROM seats
 			 WHERE show_id = :showId
