@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { imagesToDelete, jsonFrom, tagInUse } from "../cleanup-images.mjs";
+import { imagesToDelete, jsonFrom, passwordFrom, tagInUse } from "../cleanup-images.mjs";
 
 const at = (iso) => Date.parse(iso);
 
@@ -38,4 +38,11 @@ test("reads wrangler's JSON after any lines before it, and the app's image tag",
     { name: "seat-rush-enginehost", image: "registry.cloudflare.com/acct/seat-rush-engine:0123456789ab" }];
   assert.equal(tagInUse(apps), "0123456789ab");
   assert.equal(tagInUse([{ name: "other", image: "registry.cloudflare.com/acct/other:1" }]), null);
+});
+
+test("reads the registry password, and never quotes wrangler's output in its error", () => {
+  assert.equal(passwordFrom("{\n  \"username\": \"v1\",\n  \"password\": \"s3cret-pass\"\n}\n"), "s3cret-pass");
+  for (const output of ["s3cret-pass\n", "{ \"username\": \"v1\" }\n", "{ \"password\": \"\" }\n"]) {
+    assert.throws(() => passwordFrom(output), (error) => !error.message.includes("s3cret") && /no registry/.test(error.message));
+  }
 });

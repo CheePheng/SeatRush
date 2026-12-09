@@ -35,6 +35,21 @@ export function jsonFrom(output) {
   return JSON.parse(lines.slice(start).join("\n"));
 }
 
+/**
+ * The password in what `wrangler containers registries credentials --json` printed. Its error never quotes the
+ * output, which may hold the password, since the workflow's log and annotations are public.
+ */
+export function passwordFrom(output) {
+  let password;
+  try {
+    password = jsonFrom(output).password;
+  } catch {
+    password = undefined;
+  }
+  if (typeof password !== "string" || password === "") throw new Error("wrangler printed no registry credentials");
+  return password;
+}
+
 /** The tag of this repository's image that an app of `wrangler containers list --json` runs, or null. */
 export function tagInUse(apps) {
   for (const app of apps) {
@@ -78,8 +93,9 @@ async function main() {
   const tags = jsonFrom(wrangler(["containers", "images", "list", "--json"]))
     .find((entry) => entry.name === REPOSITORY)?.tags ?? [];
   const inUse = tagInUse(jsonFrom(wrangler(["containers", "list", "--json"])));
-  const { password } = jsonFrom(wrangler(["containers", "registries", "credentials", "--pull",
+  const password = passwordFrom(wrangler(["containers", "registries", "credentials", "--pull",
     "--expiration-minutes", "5", "--json"]));
+  if (process.env.GITHUB_ACTIONS === "true") console.log(`::add-mask::${password}`);
   const auth = `Basic ${Buffer.from(`v1:${password}`).toString("base64")}`;
   const images = [];
   for (const tag of tags) {
