@@ -1961,8 +1961,8 @@ describe("the day's known show time from the askings of reports, never an answer
     // At T0 + 70 s a report that comes back sooner may still move the end: a minute at most.
     setNow(T0 + 70 * SECOND);
     const first = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-1" }));
-    // The container crashes at T0 + 75 s. No report of it is read any more, so the end counts in full: 00:00 UTC (before
-    // the fix, a minute again, at each try for the rest of the day).
+    // The container crashes at T0 + 75 s. No report of it is read any more, so the end counts in full: 00:00 UTC (a first
+    // draft of the sixth review's fix gave a minute again, at each try for the rest of the day).
     setNow(T0 + 75 * SECOND);
     h.container.stopNow(137);
     await flush();

@@ -151,8 +151,10 @@ export class HostStore {
    * running), and a show listed as ended ran until `askedAt - endedForMs` at least (it ended no sooner, since the answer
    * came after the asking). The end written from an ended listing, `now - endedForMs`, is later than the engine's end by
    * the answer's time, and a later report whose answer came back sooner moves it earlier, but never below `seen_ms`: no
-   * end written here is earlier, so a report answered before an end but read after it does not move it (in development,
-   * nor does the next wake's report: the engine runs on through a stop the object believes in). An end counts in full
+   * end written here is earlier. A report answered before an end but read after it writes no end below `seen_ms`
+   * either, though it lists the show running and so re-opens it until the next report (`ARCHITECTURE.md` Section 9).
+   * In development the next wake's report writes none below `seen_ms` too, and re-opens a show the engine still
+   * runs after a stop the object believes in, as the show ran on (M6's seventh review, item 2). An end counts in full
    * once no later report can move it: a show still open that a report no longer lists (above); an ended show that a
    * report asked after its end no longer lists, when the engine lists ended shows (it lists every show that ended in its
    * last 10 minutes, so it has forgotten this one, or the report is another container's); and every show at the

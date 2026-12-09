@@ -1,9 +1,9 @@
 # TASKS
 
-Last updated: 2026-12-09 (the should-fix and the minor problem of M6's sixth review, which also
-covered M4's changes, fixed, under "Sixth review of M6"; a seventh review of those fixes passed M6,
-with three minor problems in the text left open under "Seventh review of M6"; M7 next, and those
-three are to be closed before its first public push).
+Last updated: 2026-12-09 (a seventh review passed M6, and its three minor problems, all in the
+text, were closed the same day, under "Seventh review of M6"; the owner's decisions before M7's
+first push carried out: GitHub's noreply address in every commit, two `CLAUDE.md` lines reworded,
+the MIT licence; a short README; the owner confirmed M7's first push).
 
 ## Status
 
@@ -446,6 +446,18 @@ three are to be closed before its first public push).
   random search of 60,000 scenarios of the store found no broken rule on ac880d4 and fails at once
   on c15e4b9. The sentences the review shows untrue are marked. This ends the review rounds of M6.
   Next: M7, with the three minor problems closed before its first public push.
+- 2026-12-09: before M7's first push, without agents: the seventh review's three minor problems
+  closed (item 1 in the docs, the owner's choice; items 2 and 3 in a Javadoc, this file and a
+  test comment; details under "Seventh review of M6"). The owner's decisions carried out (under
+  "Owner decisions before M7's first push"): every commit's author and committer email set to
+  GitHub's noreply address, names and dates kept; the `CLAUDE.md` line reworded in every commit;
+  the 1,229 citations of a commit ID in the 27 commits' files and messages replaced by the new
+  IDs. Each rewritten commit was checked against its original: same names, dates and parents, and
+  no change but those; no old ID, email or wording is left in the history. The MIT licence and a
+  short README added, and `origin` set to the empty public repo. At the owner's request, a second
+  pass the same day reworded the examples of the rule "Keep personal context out of tracked
+  files" in `CLAUDE.md` in all 28 commits, mapping the 1,366 citations of a commit ID again, and
+  was checked the same way. The owner confirmed the first push.
 
 ### Verified in M6
 
@@ -1638,9 +1650,9 @@ Fixed:
    an ended show that a report asked after its end no longer lists, when the engine lists ended
    shows (it lists each for 10 minutes after its end; a report asked before that end says nothing
    of it); and every show at its container's exit (no report of that container is read after it,
-   and in development the next wake's report then moves no end). (Seventh review of M6, item 2,
-   open: when the development engine still runs a show the stop ended, that report re-opens it,
-   which is right, as the show ran on; it writes no end below `seen_ms`.) The review's candidate (a show
+   and in development the next wake's report writes no end below `seen_ms`, though it re-opens a
+   show the development engine still runs, which is right, as the show ran on; M6's seventh
+   review, item 2). The review's candidate (a show
    listed as ended known until the asking less `endedForMs`, at the `MAX`, and ends no report can
    move counted in full) is the first part; the final ends of ended shows close the third case
    above, which it would leave until 00:00 UTC: in that corner a retry is now told a minute until
@@ -1784,7 +1796,7 @@ this round commits it; the engine changed in its Javadoc only, and its clean ver
   18080, 8081, 8090 or 8080 (Node `fetch`). The two folders this run's `wrangler dev` made under
   `.wrangler/tmp`, and its PostgreSQL's data folder, were removed (12:42:52).
 
-### Seventh review of M6 (2026-12-09): passed; three minor problems in the text left open
+### Seventh review of M6 (2026-12-09): passed; three minor problems in the text, closed the same day
 
 An independent review of the sixth review's fixes only (c15e4b9 to ac880d4; the rounds before were
 reviewed already) re-ran M6's "Done when" checks on ac880d4 and passed M6. Its numbers: 177 Vitest
@@ -1803,11 +1815,12 @@ no end falls before the engine's, an end is late by one round trip at most, and 
 after an exit. The same search fails at once on c15e4b9 ("known went down"). The "a minute" corner
 keeps Section 9's rule: each such `Retry-After` was a true lower bound, and the end became final
 610 to 640 s after it. No must-fix, no should-fix, and no Review test, since none of its problems
-is in the code. It reported three minor problems, left open, as this session's last fix round was
-used; the sentences they show untrue are marked. The 5-hour usage limit stopped the review once
+is in the code. It reported three minor problems, left open at first, as that session's last fix
+round was used, and closed the same day, before M7's first push (below). The 5-hour usage limit
+stopped the review once
 (13:27 to 14:39). Its logs and scratch files are under `.tools/` (`vcu2-*`, `vcu2-fuzz/`).
 
-1. Minor, open: `ARCHITECTURE.md` Section 9's sentences on the day's stricter cases (a show the
+1. Minor, closed: `ARCHITECTURE.md` Section 9's sentences on the day's stricter cases (a show the
    engine has ended counts as running until the next report; a stale report re-opens an ended show
    until the next one) and Section 10's "Visitor limits" row leave out the container's exit. If the
    container exits before that next report, the exit ends the show there, and that end is final, so
@@ -1816,16 +1829,19 @@ used; the sentences they show untrue are marked. The 5-hour usage limit stopped 
    31 s of true show time). The count is stricter, never looser, and the code follows Section 9's
    rule that the exit's end counts in full; the gap predates the sixth round (the probes behave the
    same on c15e4b9). To close it, name the exit case in both places, or, in the code, keep a
-   re-opened show's earlier end at the exit; which one is the owner's choice.
-2. Minor, open: "Sixth review of M6", item 1, says that in development the next wake's report "then
+   re-opened show's earlier end at the exit; which one is the owner's choice. Closed on 2026-12-09
+   in the docs, the owner's choice: Section 9 and the row now name the exit case.
+2. Minor, closed: "Sixth review of M6", item 1, says that in development the next wake's report "then
    moves no end". When the development engine still runs a show that the stop ended, that report
    re-opens it (probe P4), which is right, since the show ran on. `endRunningShows`' Javadoc says it
    precisely ("no end below `seen_ms`"); `applyReportedShows`' Javadoc ("does not move it") is as
-   loose as that sentence.
-3. Minor, open: in `worker/test/engine-host.test.ts`, the comment of the test "counts an ended
+   loose as that sentence. Closed on 2026-12-09: both now say that this report writes no end below
+   `seen_ms` and re-opens a show the development engine still runs.
+3. Minor, closed: in `worker/test/engine-host.test.ts`, the comment of the test "counts an ended
    show's end in full once its container exits" says that before the fix a retry got "a minute
    again, at each try for the rest of the day". On c15e4b9 the first try already got 00:00 UTC
-   (`Retry-After` 57530): the comment describes the first version of the sixth round's fix.
+   (`Retry-After` 57530): the comment describes the first version of the sixth round's fix. Closed
+   on 2026-12-09: the comment now says so.
 
 ### Found in M6, for later sessions
 
@@ -4009,7 +4025,7 @@ code; copies of `engine/` with one change were built from the scratchpad with `-
    `catch (RuntimeException)` (copy, 18:38). (c) The dev engine's Javadoc stated Ctrl+C as tested
    when it was not; it now is (under "Found in M1"), by hand only, until the second review's
    item 1.
-8. Privacy before the repo is public: see "Open owner decisions before M7's first push". M15 and
+8. Privacy before the repo is public: see "Owner decisions before M7's first push". M15 and
    its row in `ARCHITECTURE.md` Section 13 were reworded to keep personal context out; `CLAUDE.md`
    is the owner's and was not changed.
 
@@ -4187,14 +4203,18 @@ Every "before" below was run on the code of 29a7e7d, every "after" on the fixed 
 - The Durable Object's location hint: `apac`, unless most visitors are expected from another
   region (D35). It cannot be changed later without renaming the object.
 
-### Open owner decisions before M7's first push (from the M1 review)
+### Owner decisions before M7's first push (from the M1 review; made 2026-12-09)
 
-- The local commits carry this machine's git identity, whose email address is not a GitHub
-  noreply address; a push makes it public. Rewrite their author to the noreply address before
-  the first push, or keep it. Agents do not change the git identity or rewrite history.
-- `CLAUDE.md` line 48 (Decisions by the owner) describes the first-time visitor in words that the
-  review counted as personal context. Agents do not edit `CLAUDE.md`; reword that line before the
-  repository is public if it should not stay.
+- The local commits carried this machine's git identity, whose email address is not a GitHub
+  noreply address; a push makes it public. Decided: the noreply address. Before the first push,
+  every commit's author and committer email was rewritten to it and every commit ID cited in the
+  files and messages replaced by its new one (Status, 2026-12-09); the repository's own git
+  config uses it from now on. Agents still do not change the git identity or rewrite history.
+- `CLAUDE.md` (Decisions by the owner) described the first-time visitor in words that the review
+  counted as personal context. Decided: reworded to "a first-time, non-technical visitor", in
+  every commit, by the same rewrite. At the owner's request, the examples in the rule "Keep
+  personal context out of tracked files" were reworded too, in every commit, by a second pass.
+  Agents still do not edit `CLAUDE.md`.
 
 ## Milestones
 
@@ -4417,7 +4437,7 @@ checked again on 2026-12-06; a fifth review passed it, and its two should-fix an
 fixed and checked again the same day; a sixth review (2026-12-07), which also covered M4's changes
 of 2026-12-06, passed it, and its one should-fix and one minor were fixed and checked again on
 2026-12-09; a seventh review of those fixes passed it the same day, with three minor problems in
-the text left open, to be closed before M7's first public push (Status, "Verified in M6", "Review
+the text, closed the same day, before M7's first push (Status, "Verified in M6", "Review
 of M6", "Second review of M6", "Third review of M6", "Fourth review of M6", "Fifth review of M6",
 "Sixth review of M6", "Seventh review of M6", "Found in M6"). One check
 could not run as written: the play runs through `wrangler dev` used the dev engine's API on 18080
@@ -4464,7 +4484,8 @@ Done when:
 
 ### M7. GitHub repo and CI
 
-Owner, before this session:
+Owner, before this session (done 2026-12-09: the empty public repo `CheePheng/SeatRush`, set as
+`origin`; the MIT licence; the first push confirmed):
 
 - Create the GitHub repo, public if possible (free 4-CPU, 16 GB runners, and required reviewers on
   environments with GitHub Free), tell the session its name, and confirm the first push.
@@ -4474,7 +4495,8 @@ Do: remote and first push; `ci.yml` (engine `./mvnw -B verify -Dseatrush.test.db
 with Java 25 from `setup-java`; Worker tests; game build once it exists); `native.yml`
 (`./mvnw -PnativeTest test` with GraalVM Community 25 and a `postgres:18` service, weekly and on
 `pom.xml` changes), so native-only failures show up now and not after six milestones of JVM-only
-code; actions pinned to commit SHAs; a short README with no numbers yet; `REPO_URL` for the
+code; actions pinned to commit SHAs; a short README with no numbers yet (a first one went in on 2026-12-09, before the first push);
+`REPO_URL` for the
 engineer view's code links.
 
 From M1's second review: the native job needs a test database branch for its already-running
