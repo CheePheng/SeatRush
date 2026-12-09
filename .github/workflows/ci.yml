@@ -1,9 +1,10 @@
 # Continuous integration (ARCHITECTURE.md Section 13, "Workflows"; TASKS.md, M7).
 #
 # On every push to main and every pull request: the engine's tests on PostgreSQL 18 in Docker
-# (Testcontainers), then the Worker's type check and tests and the scripts' tests. Each job ends by
-# printing what TASKS.md records as annotations (scripts/ci-report.mjs): the run's page shows them,
-# and GitHub's public API serves them to anyone, where job logs need a signed-in account.
+# (Testcontainers), the Worker's type check and tests and the scripts' tests, and the engine's
+# container image, built, checked and played one show (Step 2). Each job ends by printing what
+# TASKS.md records as annotations (scripts/ci-report.mjs, scripts/check-image.sh): the run's page shows
+# them, and GitHub's public API serves them to anyone, where job logs need a signed-in account.
 #
 # Every action is pinned to a full commit SHA, with its release tag in a comment; find a newer one
 # with `git ls-remote https://github.com/<owner>/<action> 'refs/tags/<tag>*'` (for an annotated
@@ -103,3 +104,35 @@ jobs:
           node scripts/ci-report.mjs
           "Worker tests (Vitest)=$RUNNER_TEMP/vitest.xml"
           "Script tests (node --test)=$RUNNER_TEMP/node-tests.xml"
+
+  # The engine's container image (TASKS.md, M8a as re-planned in Step 2; ARCHITECTURE.md Section 9): built
+  # by scripts/build-image.sh with the command wrangler deploy runs, then checked inside and played one
+  # whole show (scripts/check-image.sh). Its facts are notices, like the other jobs'.
+  image:
+    name: Engine image (build, checks, smoke-test show)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # For scripts/play.mjs, the smoke test.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.3.1"
+
+      - name: Build the image (scripts/build-image.sh)
+        run: |
+          started=$(date +%s)
+          if bash scripts/build-image.sh seat-rush-engine:ci 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "::notice title=Image build::scripts/build-image.sh built seat-rush-engine:ci in $(( $(date +%s) - started )) s on $(nproc) CPUs; Docker $(docker version --format '{{.Server.Version}}'); image $(docker image inspect -f '{{.Id}}' seat-rush-engine:ci)"
+          else
+            text=$(grep -E '\[ERROR\]|Error:|error:|Exception|FAILURE|failed' "$RUNNER_TEMP/build.log" | head -n 50; echo '...'; tail -n 40 "$RUNNER_TEMP/build.log")
+            text=${text//'%'/'%25'}; text=${text//$'\r'/'%0D'}; text=${text//$'\n'/'%0A'}
+            echo "::error title=Image build failed::$text"
+            exit 1
+          fi
+
+      - name: Checks inside the image and the smoke-test show (scripts/check-image.sh)
+        run: bash scripts/check-image.sh seat-rush-engine:ci

@@ -1,0 +1,12 @@
+# The engine image's build context is the repository root (wrangler.jsonc's build_context ".", and
+# scripts/build-image.sh, which builds as wrangler does; ARCHITECTURE.md Section 9). Everything is left
+# out but what engine/Dockerfile copies, so .git, .private, .tools, node_modules, target and the
+# rest never reach a build.
+*
+!mvnw
+!pom.xml
+!.mvn/
+!shared/show-settings.json
+!engine/pom.xml
+!engine/src/main/
+!engine/entrypoint.sh
