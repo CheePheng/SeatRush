@@ -3,6 +3,7 @@ package dev.seatrush.engine.web;
 import java.net.InetAddress;
 
 import org.apache.catalina.connector.Connector;
+import org.apache.coyote.AbstractProtocol;
 import org.apache.coyote.http11.Http11NioProtocol;
 import org.jspecify.annotations.Nullable;
 
@@ -43,8 +44,9 @@ public class PretendBankConnector implements WebServerFactoryCustomizer<TomcatSe
 	public void customize(TomcatServletWebServerFactory factory) {
 		Connector bank = new Connector(Http11NioProtocol.class.getName());
 		bank.setPort(this.port);
-		// Tomcat's endpoint takes the address as a property of the protocol handler.
-		bank.setProperty("address", ADDRESS);
+		// Tomcat's endpoint takes the address from the protocol handler, set here directly: Connector.setProperty
+		// reaches it by reflection, which the native image refused at start-up (Step 2's first image, 2026-12-09).
+		protocol(bank).setAddress(InetAddress.ofLiteral(ADDRESS));
 		factory.addAdditionalConnectors(bank);
 		this.connector = bank;
 	}
@@ -63,8 +65,12 @@ public class PretendBankConnector implements WebServerFactoryCustomizer<TomcatSe
 	/** The address the connector's endpoint binds, such as {@code 127.0.0.1}; null before the web server was made. */
 	public @Nullable String boundAddress() {
 		Connector bank = this.connector;
-		Object address = (bank != null) ? bank.getProperty("address") : null;
-		return (address instanceof InetAddress inet) ? inet.getHostAddress() : (address != null) ? address.toString() : null;
+		InetAddress address = (bank != null) ? protocol(bank).getAddress() : null;
+		return (address != null) ? address.getHostAddress() : null;
+	}
+
+	private static AbstractProtocol<?> protocol(Connector connector) {
+		return (AbstractProtocol<?>) connector.getProtocolHandler();
 	}
 
 }
