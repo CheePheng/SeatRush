@@ -1,0 +1,99 @@
+# Continuous integration (ARCHITECTURE.md Section 13, "Workflows"; TASKS.md, M7).
+#
+# On every push to main and every pull request: the engine's tests on PostgreSQL 18 in Docker
+# (Testcontainers), then the Worker's type check and tests and the scripts' tests. Each job ends by
+# printing what TASKS.md records as annotations (scripts/ci-report.mjs): the run's page shows them,
+# and GitHub's public API serves them to anyone, where job logs need a signed-in account.
+#
+# Every action is pinned to a full commit SHA, with its release tag in a comment; find a newer one
+# with `git ls-remote https://github.com/<owner>/<action> 'refs/tags/<tag>*'` (for an annotated
+# tag, the peeled ^{} line).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Engine on Testcontainers postgres:18
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      # Pulled before the tests, so the log names the image's digest and the tests' time leaves out
+      # the download.
+      - name: Pull postgres:18
+        run: |
+          docker pull postgres:18
+          echo "::notice title=Docker::postgres:18 is $(docker image inspect --format '{{index .RepoDigests 0}}' postgres:18); Docker $(docker version --format '{{.Server.Version}}')"
+
+      # .mvn/maven.config gives this run the Maven Central settings (.mvn/settings.xml). No -ntp:
+      # every "Downloading from" line stays in the log for the report.
+      - name: Verify (unit tests, then the packaged jar's integration test)
+        run: |
+          set -o pipefail
+          ./mvnw -B verify -Dseatrush.test.db=testcontainers 2>&1 | tee "$RUNNER_TEMP/maven.log"
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: >-
+          node scripts/ci-report.mjs
+          --database testcontainers
+          --require dev.seatrush.engine.PackagedJarIT
+          --show "SELECT version() = "
+          --show "packaged jar: health"
+          --maven-log "$RUNNER_TEMP/maven.log"
+          "Engine tests (Surefire)=engine/target/surefire-reports"
+          "Engine integration tests (Failsafe)=engine/target/failsafe-reports"
+
+  worker:
+    name: Worker and scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Node version this project is developed and measured with (TASKS.md, "Verified in M6").
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.3.1"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Worker tests (Vitest)
+        run: npm test -- --reporter=default --reporter=github-actions --reporter=junit "--outputFile.junit=$RUNNER_TEMP/vitest.xml"
+
+      - name: Script tests (node --test)
+        run: >-
+          node --test
+          --test-reporter=spec --test-reporter-destination=stdout
+          --test-reporter=junit "--test-reporter-destination=$RUNNER_TEMP/node-tests.xml"
+          "scripts/tests/*.test.mjs"
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: >-
+          node scripts/ci-report.mjs
+          "Worker tests (Vitest)=$RUNNER_TEMP/vitest.xml"
+          "Script tests (node --test)=$RUNNER_TEMP/node-tests.xml"

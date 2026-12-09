@@ -1,5 +1,7 @@
 # Seat Rush
 
+[![CI](https://github.com/CheePheng/SeatRush/actions/workflows/ci.yml/badge.svg)](https://github.com/CheePheng/SeatRush/actions/workflows/ci.yml)
+
 A ticket rush built to be played as a small game: one visitor and a queue of bots go after the
 same seats at once, and the booking engine must never sell a seat twice, however the requests
 race. Work in progress: the engine and its Cloudflare host are built and tested; the game's
@@ -38,6 +40,9 @@ The Worker and the scripts need Node.js:
     npm test
     npm run typecheck
     node --test "scripts/tests/*.test.mjs"
+
+CI ([`ci.yml`](.github/workflows/ci.yml)) runs all of these on every push to `main` and every pull
+request, the engine's tests on Docker.
 
 ## Licence
 
