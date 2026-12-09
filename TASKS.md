@@ -1,9 +1,9 @@
 # TASKS
 
-Last updated: 2026-12-09 (a seventh review passed M6, and its three minor problems, all in the
-text, were closed the same day, under "Seventh review of M6"; the owner's decisions before M7's
-first push carried out: GitHub's noreply address in every commit, two `CLAUDE.md` lines reworded,
-the MIT licence; a short README; the owner confirmed M7's first push).
+Last updated: 2026-12-09 (M7 built and checked: the first push; `ci.yml`, green on `main` with the
+engine's 256 tests and 1 integration test on Testcontainers `postgres:18`, the same counts as
+locally; actions pinned to commit SHAs; `REPO_URL`; the owner dropped `native.yml`. Details under
+"Verified in M7").
 
 ## Status
 
@@ -458,6 +458,96 @@ the MIT licence; a short README; the owner confirmed M7's first push).
   pass the same day reworded the examples of the rule "Keep personal context out of tracked
   files" in `CLAUDE.md` in all 28 commits, mapping the 1,366 citations of a commit ID again, and
   was checked the same way. The owner confirmed the first push.
+- 2026-12-09: the first push, at 17:25: `main` at 74d68bf, 28 commits, to the public repository
+  https://github.com/CheePheng/SeatRush (`origin`; `main` tracks `origin/main`). GitHub's own first
+  commit there, a LICENSE-only "Initial commit" (e736bc8) made by the create-repo form, was
+  replaced, with the owner's OK, by a force push with lease (`--force-with-lease=main:e736bc8`).
+- 2026-12-09: M7 built and checked (no separate review was planned): `.github/workflows/ci.yml`,
+  two jobs on `ubuntu-24.04`, the engine's `./mvnw -B verify -Dseatrush.test.db=testcontainers` on
+  Temurin 25 and the Worker's type check and Vitest tests with the scripts' `node --test` tests,
+  each action pinned to a commit SHA; `scripts/ci-report.mjs`, which turns the test reports into
+  notices, since the public API gives no job log without credentials; `REPO_URL` in
+  `shared/repo.ts`; a CI badge and one sentence in the README. CI's first run (439103f) failed on
+  one test that needed a folder a fresh clone lacks; fixed in 3559840. CI is green on `main`:
+  https://github.com/CheePheng/SeatRush/actions/runs/48277947635 (3559840), with the engine's 256
+  tests and 1 integration test (`PackagedJarIT`) on Testcontainers `postgres:18` (PostgreSQL 18.7),
+  177 Vitest tests and 39 `node --test` tests, the same counts as locally. Maven recorded each of
+  the 798 files it downloaded there as from `central`. The owner dropped `native.yml` on 2026-12-09
+  to keep the project simple; the native image is first checked when the container image is
+  built, the step after M7, which is to be re-planned. Details under "Verified in M7".
+
+### Verified in M7
+
+Runs of 2026-12-09 from 17:42 to 18:18 on this machine (Windows 11, Node v26.3.1, Temurin
+25.0.5.1+2, Maven 3.10.2 through the wrapper) and on GitHub Actions (`ubuntu-24.04`, Docker
+28.0.4). Times are local (+08:00); the API's, marked Z, are UTC.
+
+- Actions pinned to commit SHAs. `git ls-remote --tags` on each action's repository (18:09:01 to
+  18:09:03, as when they were chosen): `actions/checkout` v7.0.1 and v7 are both
+  3d3c42e5aac5ba805825da76410c181273ba90b1, `actions/setup-java` v6.3.0 and v6 both
+  d1374f8ac74474200d16ef8ecee22c7ae7a51880, `actions/setup-node` v7.2.0 and v7 both
+  8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce; no `^{}` line, so each tag is lightweight and the SHA
+  is the commit. `.github/workflows/` holds `ci.yml` only; its four `uses:` lines name these SHAs.
+- `REPO_URL`: the public API (09:47:46Z) gives the repository's `html_url` as
+  https://github.com/CheePheng/SeatRush, public, default branch `main`; `shared/repo.ts` holds the
+  same address. `scripts/tests/repo-url.test.mjs` checks its form (no `.git`, no trailing slash).
+- `scripts/ci-report.mjs`: the 13 tests of `scripts/tests/ci-report.test.mjs` pass; broken copies
+  of the script fail some (18:08:36 to 18:08:41): without its CDATA handling 3 of 13, without the
+  Maven Central address check 1, without the database check 1, and ignoring the repository named
+  in `_remote.repositories` 1.
+- Local, before the first CI push (17:48:53 to 17:49:01): `npm run typecheck` exit 0; Vitest 177
+  tests passed; `node --test "scripts/tests/*.test.mjs"` 37 passed; `ci-report.mjs` on the reports
+  of ac880d4's clean verify: 256 tests and 1 integration test, `PackagedJarIT` ran.
+- CI's first run, on 439103f (pushed 17:49:33 to 17:49:35):
+  https://github.com/CheePheng/SeatRush/actions/runs/48274762859, failed. The Worker job passed
+  (09:49:43Z to 09:50:12Z: 177 Vitest tests, 37 `node --test` tests). In the engine job (09:49:44Z
+  to 09:56:07Z) Surefire ran 256 tests with 1 error, so Failsafe did not run:
+  `ZonkyDatabaseTests.theServersLiveOutsideTheBuildDirectory`, `NoSuchFileException` for
+  `/home/runner/work/SeatRush/SeatRush/.tools/embedded-pg`. AssertJ's `endsWith(Path)` first
+  resolves the folder on disk, and a fresh clone has no `.tools/embedded-pg` until zonky first
+  starts, which it never does in CI. Reproduced here at 17:59:38 with `-Dseatrush.test.pg.dir` set
+  to a missing folder; with `endsWithRaw` the test passes (17:59:56 to 18:00:02) and creates no
+  folder. Fixed in 3559840. The job's log, asked for once through the API (09:56:17Z): 403, "Must
+  have admin rights to Repository.", so these facts come from the run's annotations.
+- That run also showed no "Downloading from" lines, while Maven 3.10.2 with `-B` here, into an
+  empty repository, printed 171 (17:57:53 to 17:58:00), also with `CI=true` and
+  `GITHUB_ACTIONS=true` (17:58:10 to 17:58:16). 3559840 added the step "Maven before the build"
+  and `ci-report.mjs --maven-repo`, which reads Maven's `_remote.repositories` records and fails
+  unless every downloaded file came from `central` (on the repositories of those two runs, 18:18:15:
+  171 files in 139 folders each, all from `central`). The cause, from the second run and
+  `setup-java`'s README at v6.3.0
+  (read through the API, 10:15:37Z): `setup-java` adds `-ntp` to `MAVEN_ARGS` unless its
+  `show-download-progress` is `true`. Left so, with the records as the check (`ARCHITECTURE.md`
+  Section 13).
+- Local clean verify on the tree committed as 3559840, `.\mvnw.cmd -B clean verify` (18:02:16 to
+  18:07:32, exit 0, Maven's total 05:15 min): 256 tests and 1 integration test, no failure, error
+  or skip; `ci-report.mjs` on its reports: 72 Surefire report files, `seatrush.test.db=zonky`,
+  `PackagedJarIT` ran 1 test, passed. On the same tree (18:08:47 to 18:08:54): `npm run
+  typecheck` exit 0; `npm test -- --reporter=default` 14 files, 177 tests passed; `node --test
+  "scripts/tests/*.test.mjs"` 39 of 39.
+- CI's second run, on 3559840 (pushed 18:07:55 to 18:07:58):
+  https://github.com/CheePheng/SeatRush/actions/runs/48277947635, success (created 10:08:00Z,
+  updated 10:14:35Z; read at 10:14:47Z). The Worker job (10:08:04Z to 10:08:35Z): Vitest 177
+  tests and `node --test` 39 tests, no failure. The engine job (10:08:03Z to 10:14:34Z; the verify
+  step 10:08:20Z to 10:14:21Z), from its notices:
+  - Surefire: 256 tests, 0 failures, 0 errors, 0 skipped, in 72 report files;
+    `seatrush.test.db=testcontainers`; `SELECT version()` = "PostgreSQL 18.7 (Debian
+    18.7-1.pgdg13+5) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit";
+    Java 25.0.5.1+2-LTS (Eclipse Adoptium), Linux amd64;
+  - Failsafe: 1 test, `PackagedJarIT`, passed, in 2 report files; `seatrush.test.db=testcontainers`;
+    the packaged jar's health `{"groups":["liveness","readiness"],"status":"UP"}` and "Started
+    EngineApplication in 2.967 seconds";
+  - Testcontainers started `testcontainers/ryuk:0.14.0` once and `postgres:18` once under
+    `surefire:test (default-test)`, and the same under `failsafe:integration-test (default)`;
+    `postgres:18` was `postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328`;
+  - Maven: before the build `MAVEN_ARGS=[-ntp]`, and `~/.m2` held only `settings.xml` and
+    `toolchains.xml`, no repository; after it, 798 files in 532 folders, each recorded as downloaded
+    from `central`; no "Downloading from" lines.
+- The "Done when" items: CI is green on `main` (the second run, above); the engine's tests ran on
+  Testcontainers `postgres:18`, 256 and 1 in CI as in the local clean verify of 18:02:16; the
+  `native.yml` item was dropped with it; `git ls-files` (18:17:16) lists 261 paths, none under
+  `.tools/` or `.private/` and none named `.env*` or `.dev.vars`. Also: `mvnw` is tracked as
+  100755; no build file sets `rerunFailingTestsCount`, and `ci.yml` passes none.
 
 ### Verified in M6
 
@@ -4484,6 +4574,14 @@ Done when:
 
 ### M7. GitHub repo and CI
 
+Built and checked 2026-12-09, with no separate review planned (Status, "Verified in M7"). CI is
+green on `main`: https://github.com/CheePheng/SeatRush/actions/runs/48277947635 (3559840). The
+first run, https://github.com/CheePheng/SeatRush/actions/runs/48274762859 (439103f), failed on a
+test that needed a folder a fresh clone lacks, fixed in 3559840. The owner dropped `native.yml`
+(below). Maven prints no "Downloading from" lines in CI (`setup-java` passes `-ntp`), so the
+check that every download came from `central` reads Maven's `_remote.repositories` records
+instead.
+
 Owner, before this session (done 2026-12-09: the empty public repo `CheePheng/SeatRush`, set as
 `origin`; the MIT licence; the first push confirmed):
 
@@ -4492,20 +4590,23 @@ Owner, before this session (done 2026-12-09: the empty public repo `CheePheng/Se
 - Choose the licence.
 
 Do: remote and first push; `ci.yml` (engine `./mvnw -B verify -Dseatrush.test.db=testcontainers`
-with Java 25 from `setup-java`; Worker tests; game build once it exists); `native.yml`
-(`./mvnw -PnativeTest test` with GraalVM Community 25 and a `postgres:18` service, weekly and on
-`pom.xml` changes), so native-only failures show up now and not after six milestones of JVM-only
-code; actions pinned to commit SHAs; a short README with no numbers yet (a first one went in on 2026-12-09, before the first push);
-`REPO_URL` for the
-engineer view's code links.
+with Java 25 from `setup-java`; Worker tests; game build once it exists); actions pinned to commit
+SHAs; a short README with no numbers yet (a first one went in on 2026-12-09, before the first
+push); `REPO_URL` for the engineer view's code links.
+
+Dropped by the owner on 2026-12-09, to keep the project simple: `native.yml` (`./mvnw -PnativeTest
+test` with GraalVM Community 25 and a `postgres:18` service, weekly and on `pom.xml` changes), which
+was planned so that native-only failures would show up early, and with it the test database branch
+that only it needed (below). The native image is first checked when the container image is built,
+the step after M7, which is to be re-planned.
 
 From M1's second review: the native job needs a test database branch for its already-running
 `postgres:18` service (a URL and credentials given to the run, and a `close()` that leaves the
 service alone), since `RunDatabase.start` knows only `zonky` and `testcontainers`; decide which
-test classes run natively and keep zonky and Testcontainers out of that image. Leave Surefire's
-`rerunFailingTestsCount` off (a rerun hides a failure). `.mvn/maven.config` gives every run the
-Maven Central settings; check in the first CI log that every "Downloading from" line names
-`central`.
+test classes run natively and keep zonky and Testcontainers out of that image (dropped with
+`native.yml`, above). Leave Surefire's `rerunFailingTestsCount` off (a rerun hides a failure).
+`.mvn/maven.config` gives every run the Maven Central settings; check in the first CI log that
+every "Downloading from" line names `central`.
 
 From M5's review: `verify` also runs Failsafe's `PackagedJarIT`, which starts the packaged jar with
 `java -jar` against the run's test database (on Testcontainers in CI, the jar reaches the
@@ -4518,12 +4619,13 @@ Done when:
 - CI is green on `main`; the run URL is recorded here;
 - the CI log shows the engine tests ran on Testcontainers `postgres:18`, with the same test count
   as locally;
-- `native.yml` has run once by hand; if it failed, its failures (reflection hints for row mapping,
-  `@Retryable` proxies, Flyway resources, the management port, the second connector, and Jackson
-  on the bank's HTTP payloads, which Spring's AOT step left without hints: `BankClient.ChargeBody`,
-  `BankCharge`, `BankRefund`, `BankClient.PayerCharges`, `PretendBankOutbox.Event`, and the bank
-  controller's `ResponseEntity<?>` bodies `RefundAnswer` and `BankProblem`; "Review of M3", item 7)
-  are recorded here and fixed before M8a;
+- dropped with `native.yml` (above): "`native.yml` has run once by hand; if it failed, its failures
+  (reflection hints for row mapping, `@Retryable` proxies, Flyway resources, the management port,
+  the second connector, and Jackson on the bank's HTTP payloads, which Spring's AOT step left
+  without hints: `BankClient.ChargeBody`, `BankCharge`, `BankRefund`, `BankClient.PayerCharges`,
+  `PretendBankOutbox.Event`, and the bank controller's `ResponseEntity<?>` bodies `RefundAnswer`
+  and `BankProblem`; "Review of M3", item 7) are recorded here and fixed before M8a". Those are
+  first looked for when the container image is built;
 - `git ls-files` lists no `.env*`, `.dev.vars`, `.tools/` or `.private/` path.
 
 ### M8a. Container images build and run

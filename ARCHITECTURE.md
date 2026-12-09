@@ -49,7 +49,7 @@ saying why.
 | D2 | One container at most: every `/api/v1` request goes to the Durable Object named by one constant, `"engine"`, through one function that also gives the location hint (D35). A unit test asserts the name never comes from request input. | Under the `durable_object` policy there is no `max_instances` and no spend limit for Containers. A fixed name is the only cap on how many containers run. One engine also means one source of truth. |
 | D3 | `scheduling_policy: "durable_object"`, a plain `DurableObject` using `ctx.container`. No `@cloudflare/containers`. | The `default` policy and the `Container` class are deprecated (the class is maintained only to 31 Dec 2026). The policy cannot be changed later without a replacement app. |
 | D4 | Instance `basic` (1/4 vCPU, 1 GiB, 4 GB disk) to start. Fallback: `standard-1` (1/2 vCPU, 4 GiB, 8 GB), or a custom size if `start()` accepts a cheaper one, chosen from measurements in M8b and M9. Each size has its own daily budget (Section 10). | The smallest preset expected to fit a native engine plus PostgreSQL (to be measured). Past the included amounts, an awake hour costs about $0.010 with the CPU mostly idle and $0.028 at full CPU. |
-| D5 | Deploy a GraalVM native image (Community edition: Serial GC, no JIT). Keep the JVM build for development and tests, and measure both images in CI under a 1/4-CPU, 1 GiB limit before the first deploy (M8b). A weekly `nativeTest` job from M7 catches native-only failures early. If native blocks progress, ship the JVM build with an AOT cache and record why. The page says which one runs. | On 2 vCPU, the best JVM start was 1.4 to 2.0 s and native was 0.13 s; JVM start slows sharply with less CPU. Native also needs about half the memory. Its costs (Serial GC, no JIT, slow builds) are stated, not hidden. |
+| D5 | Deploy a GraalVM native image (Community edition: Serial GC, no JIT). Keep the JVM build for development and tests, and measure both images in CI under a 1/4-CPU, 1 GiB limit before the first deploy (M8b). Native-only failures first show when the container image is built, the step after M7 (changed 2026-12-09: the owner dropped the weekly `nativeTest` job planned for M7, to keep the project simple). If native blocks progress, ship the JVM build with an AOT cache and record why. The page says which one runs. | On 2 vCPU, the best JVM start was 1.4 to 2.0 s and native was 0.13 s; JVM start slows sharply with less CPU. Native also needs about half the memory. Its costs (Serial GC, no JIT, slow builds) are stated, not hidden. |
 | D6 | PostgreSQL 18 runs inside the same container, with `synchronous_commit=off`, and is thrown away when the container sleeps. The page says so. | No network hop, no secret, no outside free tier. PostgreSQL transactions, locks and constraints are what the guarantees should rest on, and what a reviewer expects to see. The disk is wiped on sleep anyway, so waiting for each commit to reach it would spend scarce CPU on nothing: the guarantees rest on isolation and constraints, not on surviving a crash. |
 | D7 | Hybrid engine: the queue and gate in memory; seats, holds, payments and tickets in PostgreSQL. | Bot numbers then never drive database load, and every guarantee that matters rests on database rules that tests can attack. |
 | D8 | Every guarantee in SQL uses explicit `JdbcClient` statements with Flyway migrations. No JPA. | Each guarantee is one visible statement that a reviewer can read. |
@@ -2078,7 +2078,7 @@ Run Java builds from PowerShell with the portable JDK (`scripts/env.ps1`). Run e
 | Fault injection | Bank answers late, connection dropped, callbacks duplicated and reordered, reconciler stopped mid-step and rerun | Here and CI |
 | Checker must fail | The end-of-show check run against a deliberately broken booking path must report seats with two tickets (6.5) | Here and CI |
 | API contract | Every endpoint and every error code over HTTP on random ports; `/bank/*` and `/actuator/*` are `404` on the API port and `/api/*` on the other two; the load-test routes are `404` without their profile; one example `/state` response, checked by the engine's tests and parsed by the game's tests | Here and CI |
-| Native | `./mvnw -PnativeTest test` with a `postgres:18` service container. The test database extension (M1) only starts zonky or Testcontainers; M7 adds a branch that uses an already-running database at a given URL | CI, weekly from M7 and on `pom.xml` changes |
+| Native | None for now. The `nativeTest` job planned for M7 (`./mvnw -PnativeTest test` with a `postgres:18` service, and a test database branch for an already-running database) was dropped by the owner on 2026-12-09, to keep the project simple; the native image is first built and run with the container image, the step after M7 | CI, with the image build |
 | Worker | Vitest on pure modules: routing, origin check, header allowlist, IPv6 /64 keys, limits, the budget from stored intervals, idle-stop decisions from engine reports (an open engineer view included), the uptime cap and drain, show-less wakes, a throwing alarm handler (the next alarm is still set; a request re-arms a missing one), salt and hash, header template, the constant name and location hint; a fake container port | Here and CI |
 | End to end, local | `wrangler dev` with the dev config, the engine on `localhost:8080` and `8081`, `node scripts/play.mjs http://localhost:8787` plays a full show and prints the result | Here |
 | Game | Type checks, state-machine unit tests, and browser checks in the installed Edge or Chrome (Playwright): 390x844, 844x390, 1440x900, reduced motion, a cross-origin frame with the portfolio's sandbox attributes, keyboard-only play, the first screen with the engine stopped, focus moves that don't scroll the host page, `away` and `leave` sent with `keepalive`, no console errors or CSP violations | Here and CI |
@@ -2499,11 +2499,12 @@ engine/            Spring Boot app: pom.xml, src/, Dockerfile, entrypoint.sh
 loadtest/          Java load generator
 worker/            Worker and Durable Object (TypeScript), Vitest tests
 game/              Vite + TypeScript + Preact game; public/_headers is generated
-shared/            show-settings.json, the example /state response (state.example.json, M5)
+shared/            show-settings.json, the example /state response (state.example.json, M5),
+                   repo.ts (REPO_URL, the repository the engineer view's code links use, M7)
 results/           startup/, load-tests/ and replays/ JSON, written by CI only
 scripts/           setup-jdk.ps1, env.ps1, build-image.sh, play.mjs, check-log.mjs (M5), check-live.mjs,
-                   results table generator
-.github/workflows/ ci.yml, image.yml, native.yml, deploy.yml, load-test.yml
+                   ci-report.mjs (M7), results table generator
+.github/workflows/ ci.yml, image.yml, deploy.yml, load-test.yml
 pom.xml            Maven aggregator (engine, loadtest), with mvnw, mvnw.cmd and .mvn/
 .dockerignore      keeps .git, .private, .tools, node_modules and target out of image builds
 wrangler.jsonc     production config; wrangler.dev.jsonc for local work
@@ -2649,11 +2650,40 @@ as the portfolio. M9 records the real one.
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| `ci.yml` | push, pull request | Engine `./mvnw -B verify -Dseatrush.test.db=testcontainers` (Java 25 via `setup-java`); Worker and game tests and builds; browser checks against the engine jar and a `postgres:18` service |
+| `ci.yml` | push to `main`, pull request | As built in M7, two jobs: the engine's `./mvnw -B verify -Dseatrush.test.db=testcontainers` (Temurin 25 via `setup-java`, `postgres:18` pulled first), and the Worker's type check and Vitest tests with the scripts' `node --test` tests (Node 26.3.1); each ends with `scripts/ci-report.mjs` (below). To come with the game: its tests and build, and browser checks against the engine jar and a `postgres:18` service |
 | `image.yml` | push to `main` touching `engine/`; by hand | Builds the native and JVM images with `scripts/build-image.sh`; smoke test (`scripts/play.mjs` against `docker run`) and port checks; from M8b, start-up and capacity measurement under `--cpus=0.25 --memory=1g`. By hand with `publish: true`, it commits `results/startup/*.json` |
-| `native.yml` | weekly, from M7; `pom.xml` changes | `./mvnw -PnativeTest test` with GraalVM Community 25 (`graalvm/setup-graalvm@v1`) and a `postgres:18` service |
 | `deploy.yml` | by hand only; environment `production` (owner must approve) | Builds the game; `cloudflare/wrangler-action@v4` with `command: deploy`, which builds `engine/Dockerfile` with the repository root as context, pushes it to `registry.cloudflare.com` and uploads the Worker; `WRANGLER_SEND_METRICS=false`; then deletes all but the two newest engine images; then `scripts/check-live.mjs` (headers, `/status`, no wake). With input `play: true` it also plays one show; with `record: true` it records that show and commits it to `results/replays/` |
 | `load-test.yml` | by hand | Section 12 |
+
+`native.yml`, a weekly `./mvnw -PnativeTest test` planned for M7, was dropped by the owner on
+2026-12-09 to keep the project simple (D5).
+
+`ci.yml` as built in M7:
+
+- Each action is pinned to a full commit SHA, with its tag in a comment: `actions/checkout` v7.0.1,
+  `actions/setup-java` v6.3.0, `actions/setup-node` v7.2.0 (found with `git ls-remote`; each was a
+  lightweight tag on the same commit as its major tag). The workflow asks for `contents: read`
+  only, and checks out without keeping the token.
+- Without credentials, the public API refuses a job's log (tried on M7's first run, 2026-12-09:
+  403, "Must have admin rights to Repository.") but gives anyone its annotations. So each job ends
+  with `scripts/ci-report.mjs`, which reads the JUnit XML reports of Surefire, Failsafe, Vitest and
+  `node --test` (and the Maven log and local repository) and prints as notices what `TASKS.md`
+  records: each run's test counts, the `seatrush.test.db` the engine's reports recorded, the
+  server's `SELECT version()`, that `PackagedJarIT` ran, the number of "Downloading from" lines, the
+  repository each downloaded file came from (Maven's `_remote.repositories` records) and the
+  containers Testcontainers started under each plugin run. A failed test, an empty run, a required
+  class that did not run, another database, a download that does not name `central` and a Maven
+  Central address, or a file recorded from another repository fails the step, with the first
+  failed tests' messages as error annotations.
+- Maven prints no "Downloading from" lines in CI: `setup-java` adds `-ntp` to `MAVEN_ARGS` unless
+  its `show-download-progress` is `true` (its README at v6.3.0; the step "Maven before the build"
+  shows `MAVEN_ARGS=[-ntp]`, and how many files `~/.m2/repository` holds before the build, so
+  whether the cache was restored). Maven's records are the check instead: on M7's second run, which
+  started with no file in `~/.m2/repository`, Maven recorded 798 downloaded files, each from
+  `central`, the mirror that `.mvn/settings.xml` puts in front of every repository.
+- `REPO_URL`, the repository the engineer view's code links are built from, is one constant in
+  `shared/repo.ts`: `https://github.com/CheePheng/SeatRush`, the address the public API gives for
+  the repository.
 
 Not used: Workers Builds (open Docker bug, no Java, token lacks Containers), GHCR (unsupported),
 Docker Hub (only under the deprecated policy).
@@ -2695,7 +2725,7 @@ deploy`. Test it once before relying on it.
 | Which remote address the engine sees for Durable Object traffic | M9 | The engine's once-per-start log line; no design decision depends on it (D37) |
 | Whether requests or alarms keep the container awake | M9 | Harmless by design (D23); M9 leaves the engineer view open and checks the container stops within 7 minutes of the last show |
 | Base image digests for the GraalVM builder and PostgreSQL 18 | M8a | Pull them in CI; the binary must run in the final image |
-| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M7, M8a | Weekly `nativeTest` from M7; the native smoke test in M8a. M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange. On those records, after M3's review: Spring's AOT step (`spring-boot:process-aot`, run on the JVM here on 4 Dec) wrote reflection hints for the controllers' declared types only (`PretendBank.ChargeRequest`, `PretendBankController.ChargeAnswer` and `PayerCharges`, `BankCallback`), none for the `RestClient` payloads (`BankClient.ChargeBody`, `BankCharge`, `BankRefund`, `BankClient.PayerCharges`, `PretendBankOutbox.Event`) or the `ResponseEntity<?>` bodies (`PretendBankController.RefundAnswer`, `BankProblem`). Whether a native image then fails was not run (no GraalVM here); if it does, `@RegisterReflectionForBinding` on those types. Added in M5, also not run natively: the buyer tokens' `HmacSHA256` and `SecureRandom` (made at run time, in a bean), the engine report's actuator endpoint, and the management server's filter, registered through `META-INF/spring/...ManagementContextConfiguration.imports`; the API writes its answers from maps, not records |
+| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M8a | The native smoke test when the container image is built (the weekly `nativeTest` planned from M7 was dropped by the owner on 2026-12-09, D5). M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange. On those records, after M3's review: Spring's AOT step (`spring-boot:process-aot`, run on the JVM here on 4 Dec) wrote reflection hints for the controllers' declared types only (`PretendBank.ChargeRequest`, `PretendBankController.ChargeAnswer` and `PayerCharges`, `BankCallback`), none for the `RestClient` payloads (`BankClient.ChargeBody`, `BankCharge`, `BankRefund`, `BankClient.PayerCharges`, `PretendBankOutbox.Event`) or the `ResponseEntity<?>` bodies (`PretendBankController.RefundAnswer`, `BankProblem`). Whether a native image then fails was not run (no GraalVM here); if it does, `@RegisterReflectionForBinding` on those types. Added in M5, also not run natively: the buyer tokens' `HmacSHA256` and `SecureRandom` (made at run time, in a bean), the engine report's actuator endpoint, and the management server's filter, registered through `META-INF/spring/...ManagementContextConfiguration.imports`; the API writes its answers from maps, not records |
 | `/dev/shm` size, the user and signals in Cloudflare's VM | M9 | Checked on the first live wake; `mmap` shared memory and `tini` make the first two harmless |
 | Registry storage price and limit | M9 | `wrangler containers images list` and the billing page |
 | zonky's Windows PostgreSQL 18 binaries on this machine | M1 | Settled 3 Dec 2026: PostgreSQL 18.7 (binaries 18.7.0, zonky 2.2.2) ran here, and the database tests pass |
