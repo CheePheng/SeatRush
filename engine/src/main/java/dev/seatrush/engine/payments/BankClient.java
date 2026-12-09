@@ -12,6 +12,7 @@ import java.util.function.Supplier;
 import dev.seatrush.engine.web.PretendBankConnector;
 import tools.jackson.databind.json.JsonMapper;
 
+import org.springframework.aot.hint.annotation.RegisterReflectionForBinding;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
@@ -34,8 +35,13 @@ import org.springframework.web.client.RestClient;
  *
  * <p>It does not retry: on the visitor's request a timeout must reach the visitor as {@code 202}.
  * The reconciler retries through {@link ReconcilerBank}.
+ *
+ * <p>The bodies it sends and reads are registered for JSON binding in the native image, which
+ * Spring's AOT step does not do for {@code RestClient} calls (ARCHITECTURE.md Section 14).
  */
 @Component
+@RegisterReflectionForBinding({ BankClient.ChargeBody.class, BankCharge.class, BankRefund.class,
+		BankClient.PayerCharges.class })
 public class BankClient {
 
 	/** The staging header (6.4, said on the page). */

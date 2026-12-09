@@ -20,6 +20,7 @@ import dev.seatrush.engine.web.PretendBankConnector;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.json.JsonMapper;
 
+import org.springframework.aot.hint.annotation.RegisterReflectionForBinding;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.http.MediaType;
@@ -44,8 +45,12 @@ import org.springframework.web.client.RestClientException;
  *
  * <p>It runs on its own every 250 ms once started ({@code seatrush.jobs.auto-startup}); tests call
  * {@link #deliverDue()} themselves.
+ *
+ * <p>The event it posts is registered for JSON binding in the native image, which Spring's AOT step
+ * does not do for {@code RestClient} calls (ARCHITECTURE.md Section 14).
  */
 @Component
+@RegisterReflectionForBinding(PretendBankOutbox.Event.class)
 public class PretendBankOutbox implements SmartLifecycle {
 
 	/** An event as posted to the engine. */

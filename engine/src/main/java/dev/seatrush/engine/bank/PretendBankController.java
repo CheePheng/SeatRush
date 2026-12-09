@@ -9,6 +9,7 @@ import dev.seatrush.engine.bank.PretendBank.ChargeRequest;
 import dev.seatrush.engine.bank.PretendBank.RefundResult;
 import org.jspecify.annotations.Nullable;
 
+import org.springframework.aot.hint.annotation.RegisterReflectionForBinding;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -23,9 +24,14 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Pretend Bank's routes, {@code /bank/**}. They are served on the loopback port only (D37): the
  * engine's port filter answers {@code 404} for them anywhere else.
+ *
+ * <p>The answers behind {@code ResponseEntity<?>} are registered for JSON binding in the native
+ * image: Spring's AOT step cannot see them (ARCHITECTURE.md Section 14).
  */
 @RestController
 @RequestMapping("/bank")
+@RegisterReflectionForBinding({ PretendBankController.ChargeAnswer.class, PretendBankController.RefundAnswer.class,
+		PretendBankController.BankProblem.class })
 class PretendBankController {
 
 	/** The staging header (6.4, said on the page): {@value #ANSWER_LATE} is the only scenario. */

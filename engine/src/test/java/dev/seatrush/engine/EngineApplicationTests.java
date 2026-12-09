@@ -3,6 +3,7 @@ package dev.seatrush.engine;
 import java.util.List;
 
 import dev.seatrush.engine.testdb.WithTestDatabase;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,8 +19,18 @@ class EngineApplicationTests {
 	@Autowired
 	private JdbcClient jdbc;
 
+	@Autowired
+	private Flyway flyway;
+
 	@Test
 	void contextLoads() {
+	}
+
+	@Test
+	void flywayTakesTheListedMigrationsAndScansForNone() {
+		// The native image cannot list a classpath folder (ListedMigrations, NativeImageTests).
+		assertThat(this.flyway.getConfiguration().getResourceProvider()).isInstanceOf(ListedMigrations.class);
+		assertThat(this.flyway.getConfiguration().getJavaMigrationClassProvider().getClasses()).isEmpty();
 	}
 
 	@Test
