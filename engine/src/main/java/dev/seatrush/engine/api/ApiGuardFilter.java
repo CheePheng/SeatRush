@@ -2,7 +2,6 @@ package dev.seatrush.engine.api;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -16,6 +15,7 @@ import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
+import dev.seatrush.engine.report.FirstApiRequest;
 import dev.seatrush.engine.web.LocalPortFilter;
 
 /**
@@ -24,7 +24,8 @@ import dev.seatrush.engine.web.LocalPortFilter;
  * request that names none) answers {@code 503 engine_restarting}, so the Durable Object drains and
  * restarts the container on the current image. And, once per start, the remote address of the first
  * API request is logged (Section 9: M9 records which address Durable Object traffic comes from; on
- * Cloudflare it is the platform's, never a visitor's, whose address the Worker does not forward).
+ * Cloudflare it is the platform's, never a visitor's, whose address the Worker does not forward), and since
+ * Step 2 also kept for the engine report ({@link FirstApiRequest}), as nothing the container logs can be read there.
  * Nothing else about any request is logged (Section 11).
  */
 @Component
@@ -41,12 +42,13 @@ class ApiGuardFilter extends OncePerRequestFilter {
 
 	private static final Logger logger = LoggerFactory.getLogger(ApiGuardFilter.class);
 
-	private final AtomicBoolean firstRequestLogged = new AtomicBoolean();
-
 	private final ActionKeys keys;
 
-	ApiGuardFilter(ActionKeys keys) {
+	private final FirstApiRequest firstRequest;
+
+	ApiGuardFilter(ActionKeys keys, FirstApiRequest firstRequest) {
 		this.keys = keys;
+		this.firstRequest = firstRequest;
 	}
 
 	@Override
@@ -57,7 +59,7 @@ class ApiGuardFilter extends OncePerRequestFilter {
 	@Override
 	protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
 			throws ServletException, IOException {
-		if (this.firstRequestLogged.compareAndSet(false, true)) {
+		if (this.firstRequest.record(request.getRemoteAddr())) {
 			logger.info("The first API request since the engine started came from {}", request.getRemoteAddr());
 		}
 		if (!API_VERSION.equals(request.getHeader(VERSION_HEADER))) {

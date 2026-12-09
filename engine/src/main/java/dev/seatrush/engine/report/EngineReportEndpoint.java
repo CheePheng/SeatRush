@@ -25,7 +25,9 @@ import org.springframework.stereotype.Component;
  *
  * <p>{@code stats}, since the engine started (M5): shows started and ended, buyers who joined a queue,
  * second tickets refused, seat requests and their 95th percentile in ms ({@link
- * dev.seatrush.engine.show.SeatRequestTimes}), and what the runtime sees ({@link RuntimeFacts}).
+ * dev.seatrush.engine.show.SeatRequestTimes}), and what the runtime sees ({@link RuntimeFacts}); since Step 2 (M9)
+ * also what the container says about itself ({@link ContainerFacts}) and where the first API request came from
+ * ({@link FirstApiRequest}), since nothing of the container's output can be read on Cloudflare.
  */
 @Component
 @Endpoint(id = "engine")
@@ -36,8 +38,11 @@ public class EngineReportEndpoint {
 
 	private final ShowService shows;
 
-	public EngineReportEndpoint(ShowService shows) {
+	private final FirstApiRequest firstApiRequest;
+
+	public EngineReportEndpoint(ShowService shows, FirstApiRequest firstApiRequest) {
 		this.shows = shows;
+		this.firstApiRequest = firstApiRequest;
 	}
 
 	@ReadOperation
@@ -82,6 +87,15 @@ public class EngineReportEndpoint {
 		facts.put("parallelism", runtime.parallelism());
 		facts.put("maxHeapMiB", runtime.maxHeapMiB());
 		facts.put("collectors", runtime.collectors());
+		ContainerFacts container = ContainerFacts.now();
+		Map<String, Object> containerFacts = new LinkedHashMap<>();
+		containerFacts.put("checks", container.checks());
+		containerFacts.put("memoryPeakMiB", container.memoryPeakMiB());
+		containerFacts.put("cpuSeconds", container.cpuSeconds());
+		containerFacts.put("memoryTotalMiB", container.memoryTotalMiB());
+		containerFacts.put("memoryAvailableMiB", container.memoryAvailableMiB());
+		facts.put("container", containerFacts);
+		facts.put("firstApiRequestFrom", this.firstApiRequest.from());
 		stats.put("runtime", facts);
 		body.put("stats", stats);
 		return body;
