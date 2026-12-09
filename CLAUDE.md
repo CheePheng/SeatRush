@@ -34,8 +34,10 @@ that, and nothing else.
   the browser and which on the Java server).
 - Keep personal context out of tracked files: no private notes, conversations, personal details or
   other projects' private facts. Those live in `.private/`.
-- Ask the owner before: deploying anything publicly, any spend beyond what is approved below,
-  creating or publishing a GitHub repo (the owner creates repos), and adding or changing secrets.
+- Ask the owner before: deploying anything publicly other than Seat Rush itself, any spend
+  beyond what is approved below, creating or publishing a GitHub repo (the owner creates repos),
+  adding or changing secrets, and force pushes. Seat Rush's own deploys to Cloudflare and normal
+  pushes to `main` need no asking (2026-12-09).
 
 ## Decisions by the owner (2026-12-03)
 
@@ -52,6 +54,14 @@ that, and nothing else.
   reduced motion respected, no sign-up, and it must work inside an iframe on the owner's portfolio
   (https://portfolio.doctorwilddoctorwild.workers.dev), so its CSP `frame-ancestors` must allow
   that origin.
+
+## Decisions by the owner (2026-12-09)
+
+- Seat Rush costs nothing past the $5 Workers Paid plan: no other spend is approved. It stays
+  inside the plan's included amounts, with blocking spending limits on Workers and Durable
+  Objects and a budget alert (TASKS.md, "Owner decisions before M9's deploy").
+- The rest of the plan is simpler: three steps, each one builder session, with no separate
+  review agents (TASKS.md, "The rest, re-planned").
 
 ## Environment (Windows dev machine)
 

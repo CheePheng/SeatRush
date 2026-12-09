@@ -1,9 +1,10 @@
 # TASKS
 
-Last updated: 2026-12-09 (M7 built and checked: the first push; `ci.yml`, green on `main` with the
-engine's 256 tests and 1 integration test on Testcontainers `postgres:18`, the same counts as
-locally; actions pinned to commit SHAs; `REPO_URL`; the owner dropped `native.yml`. Details under
-"Verified in M7").
+Last updated: 2026-12-09 (the rest re-planned after M7: three steps, each one builder session with
+no separate review, and nothing spent past the $5 plan; see "The rest, re-planned", before M8a.
+M7 built and checked: the first push; `ci.yml`, green on `main` with the engine's 256 tests and 1
+integration test on Testcontainers `postgres:18`, the same counts as locally; actions pinned to
+commit SHAs; `REPO_URL`; the owner dropped `native.yml`. Details under "Verified in M7").
 
 ## Status
 
@@ -475,6 +476,15 @@ locally; actions pinned to commit SHAs; `REPO_URL`; the owner dropped `native.ym
   the 798 files it downloaded there as from `central`. The owner dropped `native.yml` on 2026-12-09
   to keep the project simple; the native image is first checked when the container image is
   built, the step after M7, which is to be re-planned. Details under "Verified in M7".
+- 2026-12-09: the rest re-planned with the owner, who asked for a simpler plan and for Seat Rush
+  to cost nothing past the $5 Workers Paid plan (details under "The rest, re-planned", before
+  M8a): M8a and M9 become Step 2, M10 and M11 Step 3 (with a short "How it works" panel instead
+  of M12), M14 and M15 Step 4; M8b, M12 and M13 are dropped; each step is one builder session that
+  runs its own checks, with no separate review. The daily awake budget becomes 45 minutes; the
+  owner sets blocking spending limits on Workers and Durable Objects and a $1 budget alert before
+  the first deploy; the location hint is `apac`. Seat Rush's own deploys and normal pushes to
+  `main` no longer need asking (`CLAUDE.md`). CI was green again on c2cf7af, the commit that
+  recorded M7: https://github.com/CheePheng/SeatRush/actions/runs/48304935805. Next: Step 2.
 
 ### Verified in M7
 
@@ -4270,10 +4280,12 @@ Every "before" below was run on the code of 29a7e7d, every "after" on the fixed 
 
 - Build and deploy route from this Docker-less machine: GitHub Actions with
   `cloudflare/wrangler-action@v4`, approved by the owner per deploy (D28). Not Workers Builds.
+  (Since 2026-12-09 deploys need no approval: "The rest, re-planned".)
 - Cloudflare Containers: `durable_object` scheduling policy, one container whose Durable Object is
   created with a location hint, `basic` instance, an idle stop decided from the engine's report, a
   daily budget of about 3 hours, a 45-minute uptime drain, and prices and worst cases at full CPU
-  (D2 to D4, D22 to D24, D35, Section 10).
+  (D2 to D4, D22 to D24, D35, Section 10). (Since 2026-12-09 the budget is 45 minutes, so that
+  nothing is spent past the $5 plan: "The rest, re-planned".)
 - Java stack: Java 25, Spring Boot 4.2.0, Maven Wrapper, PostgreSQL 18 inside the container,
   native image, tests on real PostgreSQL without Docker here (D1, D5 to D11, D29).
 - Payments: one `settle()` for the bank's answer, the retry, the callback and the reconciler; void
@@ -4284,14 +4296,19 @@ Every "before" below was run on the code of 29a7e7d, every "after" on the fixed 
   included amounts, is checked in M9.
 - The game: `ARCHITECTURE.md` Section 15 and Appendix A (copy deck).
 
-### Open owner decisions (both needed before M9's deploy)
+### Owner decisions before M9's deploy (made 2026-12-09)
 
-- How request floods are bounded (`ARCHITECTURE.md` Section 10): blocking spend limits on Workers
-  and on Durable Objects at a catastrophe level, for example $25 each, which would stop every
-  Worker on the account, the portfolio included, if reached (recommended); a separate Cloudflare
-  account for Seat Rush (another $5 plan); or alerts only.
-- The Durable Object's location hint: `apac`, unless most visitors are expected from another
-  region (D35). It cannot be changed later without renaming the object.
+- How request floods are bounded (`ARCHITECTURE.md` Section 10), now that nothing may be spent
+  past the $5 plan: blocking spending limits on Workers and on Durable Objects at the smallest
+  amount Cloudflare accepts ($0.01 a month each; they count only use past the included amounts),
+  and a $1 budget alert for the whole account, since spending limits do not cover Containers yet
+  (Cloudflare's billing docs, read 2026-12-09). A Workers block stops every Worker script on the
+  account until the next billing period or a change of the limit, though static assets still
+  serve; a Durable Objects block refuses new requests to every Durable Object. The owner sets them
+  in the Cloudflare dashboard before the first deploy. Not chosen: a separate Cloudflare account
+  (another $5 plan), alerts only, or limits at a catastrophe level such as $25.
+- The Durable Object's location hint: `apac` (D35). It cannot be changed later without renaming
+  the object.
 
 ### Owner decisions before M7's first push (from the M1 review; made 2026-12-09)
 
@@ -4313,9 +4330,9 @@ Each milestone is meant to fit one session. At the end of each:
 - Move what was verified into Status, with the commands run, the numbers and their dates.
 - Update `ARCHITECTURE.md` where a measurement or a finding changes a decision, and say why.
 - Never fabricate, round up or hand-edit a number. If something was not run, say so.
-- Ask the owner before any public deploy, any spend beyond the approved plan, creating or
-  publishing a repo, and adding or changing secrets (CLAUDE.md). Owner actions are listed in the
-  milestone that needs them.
+- Ask the owner before any spend beyond the approved plan (none past the $5 plan), creating or
+  publishing a repo, adding or changing secrets, force pushes, and any public deploy other than
+  Seat Rush's own (CLAUDE.md). Owner actions are listed in the milestone or step that needs them.
 - Run Java builds from PowerShell after `. .\scripts\env.ps1`. Write files with LF endings.
   Nothing from `.private/` goes into a tracked file.
 
@@ -4598,7 +4615,7 @@ Dropped by the owner on 2026-12-09, to keep the project simple: `native.yml` (`.
 test` with GraalVM Community 25 and a `postgres:18` service, weekly and on `pom.xml` changes), which
 was planned so that native-only failures would show up early, and with it the test database branch
 that only it needed (below). The native image is first checked when the container image is built,
-the step after M7, which is to be re-planned.
+in Step 2 of "The rest, re-planned" (below).
 
 From M1's second review: the native job needs a test database branch for its already-running
 `postgres:18` service (a URL and credentials given to the run, and a `close()` that leaves the
@@ -4627,6 +4644,44 @@ Done when:
   and `BankProblem`; "Review of M3", item 7) are recorded here and fixed before M8a". Those are
   first looked for when the container image is built;
 - `git ls-files` lists no `.env*`, `.dev.vars`, `.tools/` or `.private/` path.
+
+### The rest, re-planned (2026-12-09)
+
+After M7 the owner asked for a simpler plan, as Seat Rush is a showcase for their portfolio, and
+for it to cost nothing past the $5 Workers Paid plan. What is left becomes three steps, each one
+builder session that runs its own checks, with no separate review. The milestones below keep their
+"Do" and "Done when" lists except where this section says otherwise; where they differ, this
+section wins. `ARCHITECTURE.md` (D24, D28, Section 10) is brought in line in Step 2, with the code.
+
+- Step 2, the container image and the first deploy: M8a and M9 together.
+  - Owner, before the first deploy: the spending limits and the budget alert ("Owner decisions
+    before M9's deploy", above); a Cloudflare API token for this account only, with Account >
+    Workers Scripts > Edit and Account > Containers > Edit, and the account ID, as the repository
+    secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. No `production` environment and
+    no required reviewer: deploys need no approval.
+  - The image: the native one if it builds and plays its smoke-test show within a few CI runs,
+    else the JVM one; D5 records which and why. M8b is dropped, so the start-up and memory come
+    from what M9 records on Cloudflare. Dropped with it: M8a's "let workflows write contents" (CI
+    commits nothing) and "`native.yml` is green" (`native.yml` was dropped in M7).
+  - The deploy runs in GitHub Actions on pushes to `main` that change what is deployed, after the
+    tests pass, so a session deploys with `git push` alone (`workflow_dispatch` stays for the
+    owner); with the secrets missing, it says so and passes. Sessions have no Cloudflare login,
+    so whatever needs the account (`wrangler deploy`, `wrangler containers ...`) runs in that
+    workflow, which prints what it shows as notices.
+  - Nothing spent past the $5 plan: the daily awake budget becomes 45 minutes, closing to new
+    shows at 40 (45 minutes plus the 70 s stop lag, 31 times, is 23.9 hours a month, inside the
+    25 hours that the plan's included memory and CPU cover for one `basic` instance at full CPU);
+    `basic` only (if it runs short, record it and ask the owner, since a larger size needs a
+    smaller budget); the deploy's test show counts against the budget like a visitor's.
+- Step 3, the game: M10 and M11 together, with a short "How it works" panel (a few plain
+  sentences and the proof numbers from the show's own result) in place of M12's "For engineers"
+  view, which is dropped. The invented names (Pocket Thunder, Ninefold Hall, Pretend Bank, coins)
+  stay unless the owner changes them when shown the first screens.
+- Step 4, live and on the portfolio: M14 and M15. M13's load test is dropped, and with it every
+  load-test number (the page and the README publish none). M14's live check and recorded show
+  run inside the daily budget.
+- Seat Rush's own deploys and normal pushes to `main` (never forced) need no asking (`CLAUDE.md`).
+  The billing page is the owner's to read (M9, M14): no session can see it.
 
 ### M8a. Container images build and run
 
