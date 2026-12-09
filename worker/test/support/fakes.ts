@@ -311,14 +311,16 @@ export interface HostHarness {
  * An EngineHost with a fake container and real SQLite, at T0 unless the clock is set. With
  * `transport: "http"` it has no container, as in wrangler.dev.jsonc: it reaches an engine that is
  * already running (booted a minute earlier) at ENGINE_URL and ENGINE_MGMT_URL, through a stubbed fetch
- * (undo it with vi.unstubAllGlobals()).
+ * (undo it with vi.unstubAllGlobals()). `env` adds bindings (COLO_TRACE_URL, M9).
  */
-export async function hostHarness(options: { transport?: "container" | "http" } = {}): Promise<HostHarness> {
+export async function hostHarness(options: { transport?: "container" | "http"; env?: Partial<Env> } = {}):
+  Promise<HostHarness> {
   const engine = new FakeEngine();
   const container = new FakeContainer(engine);
   const storage = new FakeStorage();
   const http = options.transport === "http";
-  const env = (http ? { ENGINE_URL: "http://localhost:18080", ENGINE_MGMT_URL: "http://localhost:8081" } : {}) as Env;
+  const env = { ...(http ? { ENGINE_URL: "http://localhost:18080", ENGINE_MGMT_URL: "http://localhost:8081" } : {}),
+    ...options.env } as Env;
   if (http) {
     engine.boot(Date.now() - MINUTE);
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {

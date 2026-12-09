@@ -126,9 +126,10 @@ describe("waking", () => {
       typicalWakeMs: null,
       wakesMeasured: 0,
       latestWakeAt: null,
-      budget: { usedTodayMs: 0, closesAtMs: 2 * HOUR + 50 * MINUTE, stopsAtMs: 3 * HOUR },
+      latestWakeMs: null,
+      budget: { usedTodayMs: 0, closesAtMs: 40 * MINUTE, stopsAtMs: 45 * MINUTE },
       limits: { showsPerHourPerVisitor: 10, showMinutesPerDayPerVisitor: 30, sleepsAfterLastShowMs: 5 * MINUTE,
-        awakeHoursPerDay: 3 },
+        awakeMinutesPerDay: 45 },
       hostColo: null,
     });
     const stats = await h.request("GET", "/api/v1/engine/stats");
@@ -168,7 +169,7 @@ describe("waking", () => {
     expect(reached?.headers.get("x-visitor")).toBe(VISITOR_A);
     expect(reached?.headers.get("idempotency-key")).toBe("show-key-1");
     expect(await status(h)).toMatchObject({ engine: "ready", awakeForMs: 0, typicalWakeMs: 4_000, wakesMeasured: 1,
-      latestWakeAt: new Date(T0).toISOString() });
+      latestWakeAt: new Date(T0).toISOString(), latestWakeMs: 4_000 });
     expect(lastWake(h)).toMatchObject({ kind: "show", startedMs: T0, readyMs: T0 + 4 * SECOND, endedMs: null,
       showRan: true });
   });
@@ -185,6 +186,24 @@ describe("waking", () => {
     expect(ready.status).toBe(200);
     expect(await ready.json()).toEqual({ engine: "ready", prewake: true });
     expect(lastWake(h)).toMatchObject({ kind: "prewake", readyMs: T0 + 4 * SECOND });
+  });
+
+  it("gives the latest wake's time beside the median of the latest ones (M9 records three wakes)", async () => {
+    const h = await hostHarness();
+    const measured: number[] = [];
+    for (const readyAfterMs of [3 * SECOND, 7 * SECOND, SECOND]) {
+      h.engine.readyAfterMs = readyAfterMs;
+      const start = Date.now();
+      expect((await h.request("POST", "/api/v1/wake")).status).toBe(202);
+      await h.advanceTo(start + 10 * SECOND);
+      measured.push((lastWake(h).readyMs ?? 0) - lastWake(h).startedMs);
+      expect(await status(h)).toMatchObject({ latestWakeMs: measured.at(-1), wakesMeasured: measured.length });
+      await h.advanceTo(start + 5 * MINUTE);
+      expect(lastWake(h).stopReason).toBe("idle_no_show");
+    }
+    // Probed every 2 s while waking.
+    expect(measured).toEqual([4 * SECOND, 8 * SECOND, 2 * SECOND]);
+    expect(await status(h)).toMatchObject({ latestWakeMs: 2 * SECOND, typicalWakeMs: 4 * SECOND, wakesMeasured: 3 });
   });
 
   it("refuses POST /shows with no visitor", async () => {
@@ -332,18 +351,65 @@ describe("the alarm (Section 9)", () => {
   });
 });
 
+describe("where the object runs (hostColo, Section 14; M9)", () => {
+  const TRACE = "https://trace.test/cdn-cgi/trace";
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("asks the trace once and keeps its colo; with no COLO_TRACE_URL (development) it asks nothing", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      asked.push(String(input));
+      return Promise.resolve(new Response("fl=1\nh=trace.test\nts=1\nvisit_scheme=https\ncolo=SIN\nloc=SG\n"));
+    });
+    const plain = await hostHarness();
+    expect((await status(plain)).hostColo).toBeNull();
+    expect(asked).toEqual([]);
+    const h = await hostHarness({ env: { COLO_TRACE_URL: TRACE } });
+    expect((await status(h)).hostColo).toBe("SIN");
+    setNow(T0 + 2 * MINUTE);
+    expect((await status(h)).hostColo).toBe("SIN");
+    await h.restart();
+    expect((await status(h)).hostColo).toBe("SIN");
+    expect({ asked, starts: h.container.starts.length }).toEqual({ asked: [TRACE], starts: 0 });
+  });
+
+  it("after a failed ask, or a trace with no colo, asks again at most once a minute", async () => {
+    let answer = (): Promise<Response> => Promise.reject(new TypeError("network down (test)"));
+    const asked: number[] = [];
+    vi.stubGlobal("fetch", () => {
+      asked.push(Date.now());
+      return answer();
+    });
+    const h = await hostHarness({ env: { COLO_TRACE_URL: TRACE } });
+    expect((await status(h)).hostColo).toBeNull();
+    setNow(T0 + MINUTE - 1);
+    expect((await status(h)).hostColo).toBeNull();
+    answer = () => Promise.resolve(new Response("no colo here"));
+    setNow(T0 + MINUTE);
+    expect((await status(h)).hostColo).toBeNull();
+    answer = () => Promise.resolve(new Response("colo=NRT\n"));
+    setNow(T0 + 2 * MINUTE);
+    expect((await status(h)).hostColo).toBe("NRT");
+    expect(asked).toEqual([T0, T0 + MINUTE, T0 + 2 * MINUTE]);
+  });
+});
+
 describe("the daily budget (D24), from the stored intervals", () => {
-  it("with no alarm running, closes the box office at 2 h 50 min and stops the engine at 3 h", async () => {
+  it("with no alarm running, closes the box office at 40 minutes and stops the engine at 45", async () => {
+    // 2 h 50 min and 3 h until 2026-12-09, when the budget was lowered so that nothing is spent past the $5 plan.
     const h = await hostHarness();
-    storeInterval(h, T0 - 5 * HOUR, T0 - 2 * HOUR - 20 * MINUTE);
+    storeInterval(h, T0 - 5 * HOUR, T0 - 4 * HOUR - 30 * MINUTE);
     h.engine.stuck = true;
     const showId = await startShow(h);
-    // 2 h 40 min stored, and awake since T0. From here no alarm runs: only requests.
+    // 30 minutes stored, and awake since T0. From here no alarm runs: only requests.
     setNow(T0 + 10 * MINUTE - 1);
     expect((await status(h)).boxOffice).toBe("open");
     setNow(T0 + 10 * MINUTE);
     expect(await status(h)).toMatchObject({ engine: "ready", boxOffice: "closed", reopensAt: MIDNIGHT_ISO,
-      budget: { usedTodayMs: 2 * HOUR + 50 * MINUTE } });
+      budget: { usedTodayMs: 40 * MINUTE } });
     const refused = await h.request("POST", "/api/v1/shows", { visitor: VISITOR_B });
     expect(refused.status).toBe(503);
     expect(refused.headers.get("retry-after")).toBe(String((MIDNIGHT - T0 - 10 * MINUTE) / SECOND));
@@ -351,17 +417,18 @@ describe("the daily budget (D24), from the stored intervals", () => {
     const wake = await h.request("POST", "/api/v1/wake");
     expect(wake.status).toBe(503);
     expect(await bodyOf(wake)).toMatchObject({ code: "closed_for_today" });
-    // The show already running goes on until 3 h.
-    setNow(T0 + 20 * MINUTE - 1);
+    // The show already running goes on until 45 minutes.
+    setNow(T0 + 15 * MINUTE - 1);
     expect((await state(h, showId)).status).toBe(200);
     expect(h.container.running).toBe(true);
-    setNow(T0 + 20 * MINUTE);
+    setNow(T0 + 15 * MINUTE);
     const stopped = await state(h, showId);
     expect(stopped.status).toBe(503);
     expect(await bodyOf(stopped)).toMatchObject({ code: "closed_for_today" });
     expect(h.container.signals).toEqual([15]);
-    expect(lastWake(h)).toMatchObject({ stopReason: "budget", endedMs: T0 + 20 * MINUTE });
-    expect(await status(h)).toMatchObject({ engine: "asleep", boxOffice: "closed", budget: { usedTodayMs: 3 * HOUR } });
+    expect(lastWake(h)).toMatchObject({ stopReason: "budget", endedMs: T0 + 15 * MINUTE });
+    expect(await status(h)).toMatchObject({ engine: "asleep", boxOffice: "closed", budget: { usedTodayMs: 45 * MINUTE } });
+    expect(logs.some((line) => line.includes("the day's 45 minutes are used"))).toBe(true);
     expect(h.alarmErrors).toHaveLength(0);
   });
 
@@ -392,12 +459,17 @@ describe("the daily budget (D24), from the stored intervals", () => {
 });
 
 describe("the drains (Section 9)", () => {
+  // Since the daily budget became 45 minutes (2026-12-09), only a wake that runs across 00:00 UTC lives 45 minutes:
+  // these wakes start 35 minutes before it, so neither day's part reaches the budget's stop before the drain's.
+  const S = MIDNIGHT - 35 * MINUTE;
+
   it("drains at 45 minutes of uptime: no new shows, the running show goes on, and the engine stops when it ends", async () => {
     const h = await hostHarness();
+    setNow(S);
     const showId = await startShow(h);
-    await keepPlaying(h, showId, T0 + 45 * MINUTE - SECOND);
+    await keepPlaying(h, showId, S + 45 * MINUTE - SECOND);
     expect((await status(h)).engine).toBe("ready");
-    await h.advanceTo(T0 + 45 * MINUTE);
+    await h.advanceTo(S + 45 * MINUTE);
     expect((await status(h)).engine).toBe("restarting");
     const refused = await h.request("POST", "/api/v1/shows", { visitor: VISITOR_B });
     expect(refused.status).toBe(503);
@@ -407,12 +479,12 @@ describe("the drains (Section 9)", () => {
     expect(wake.status).toBe(200);
     expect(await wake.json()).toEqual({ engine: "restarting", prewake: false });
     expect((await state(h, showId)).status).toBe(200);
-    await h.advanceTo(T0 + 50 * MINUTE);
+    await h.advanceTo(S + 50 * MINUTE);
     expect(h.container.running).toBe(true);
     expect((await leave(h, showId)).status).toBe(200);
     // Stopped 3 minutes after the show's end (the drain's grace; a minute until M6's second review).
-    await h.advanceTo(T0 + 54 * MINUTE);
-    expect(lastWake(h)).toMatchObject({ stopReason: "drained", endedMs: T0 + 53 * MINUTE });
+    await h.advanceTo(S + 54 * MINUTE);
+    expect(lastWake(h)).toMatchObject({ stopReason: "drained", endedMs: S + 53 * MINUTE });
     const next = await h.request("POST", "/api/v1/shows", { visitor: VISITOR_B });
     expect(await bodyOf(next)).toMatchObject({ code: "engine_waking" });
     expect(h.container.starts).toHaveLength(2);
@@ -420,12 +492,13 @@ describe("the drains (Section 9)", () => {
 
   it("stops a drain 30 minutes after it began, even with a show still running", async () => {
     const h = await hostHarness();
+    setNow(S);
     h.engine.stuck = true;
     const showId = await startShow(h);
-    await keepPlaying(h, showId, T0 + 74 * MINUTE);
+    await keepPlaying(h, showId, S + 74 * MINUTE);
     expect(h.container.running).toBe(true);
-    await h.advanceTo(T0 + 80 * MINUTE);
-    expect(lastWake(h)).toMatchObject({ stopReason: "drained", endedMs: T0 + 75 * MINUTE });
+    await h.advanceTo(S + 80 * MINUTE);
+    expect(lastWake(h)).toMatchObject({ stopReason: "drained", endedMs: S + 75 * MINUTE });
   });
 
   it("drains when a deploy changes the image, and the next wake starts the new one", async () => {
@@ -465,11 +538,12 @@ describe("the drains (Section 9)", () => {
     // second review, minor 5: a minute was not enough either, since a page hidden when its show ended polls again
     // only when it is shown, which the engine waits for up to the 3 minutes of pause (D19, D21).
     const h = await hostHarness();
-    // Created at T0 + 4 s, when the engine is ready: the show ends by itself at T0 + 46 min 34 s.
+    setNow(S);
+    // Created at S + 4 s, when the engine is ready: the show ends by itself at S + 46 min 34 s.
     h.engine.showMs = 46 * MINUTE + 30 * SECOND;
-    const end = T0 + 4 * SECOND + 46 * MINUTE + 30 * SECOND;
+    const end = S + 4 * SECOND + 46 * MINUTE + 30 * SECOND;
     const showId = await startShow(h);
-    await keepPlaying(h, showId, T0 + 46 * MINUTE);
+    await keepPlaying(h, showId, S + 46 * MINUTE);
     expect((await status(h)).engine).toBe("restarting");
     // An alarm a second after the show's end, before the page polls again.
     setNow(end + SECOND);
@@ -699,11 +773,16 @@ describe("the visitor limits (D25)", () => {
 
 describe("the show-less wake cap (D22)", () => {
   it("after 20 wakes with no show today, an early wake starts nothing, but a show still wakes the engine", async () => {
+    // Since the budget became 45 minutes (2026-12-09), 20 show-less wakes stopped after their 2 minutes use the 40
+    // minutes that close the box office first; so the cap is met here by wakes whose container exits once ready.
     const h = await hostHarness();
     for (let i = 0; i < 20; i++) {
       const answer = await h.request("POST", "/api/v1/wake");
       expect(answer.status, `wake ${i + 1}`).toBe(202);
-      await h.advanceTo(Date.now() + 3 * MINUTE);
+      await h.advanceTo(Date.now() + 4 * SECOND);
+      h.container.stopNow(137);
+      await flush();
+      await h.advanceTo(Date.now() + MINUTE);
       expect(h.container.running).toBe(false);
     }
     expect(wakes(h).filter((wake) => !wake.showRan)).toHaveLength(20);
@@ -1012,13 +1091,13 @@ describe("what is done after an await is decided on the state after it (M6's sec
     expect({ status: answer.status, code: (await bodyOf(answer)).code }).toEqual({ status: 503, code: "engine_asleep" });
   });
 
-  it("a Join whose wait for readiness crosses 2 h 50 min of the day's budget gets closed_for_today", async () => {
+  it("a Join whose wait for readiness crosses 40 minutes of the day's budget gets closed_for_today", async () => {
     const h = await hostHarness();
-    // Earlier wakes today: 2 h 50 min less 3 s of awake time.
-    storeInterval(h, T0 - 4 * HOUR, T0 - 4 * HOUR + 2 * HOUR + 50 * MINUTE - 3 * SECOND);
+    // Earlier wakes today: 40 minutes less 3 s of awake time (2 h 50 min less 3 s until the budget was lowered).
+    storeInterval(h, T0 - 4 * HOUR, T0 - 4 * HOUR + 40 * MINUTE - 3 * SECOND);
     expect((await h.request("POST", "/api/v1/shows", { key: "late" })).status).toBe(503);
     await h.advanceTo(T0 + 2 * SECOND);
-    // The retry passes the budget at 2 h 49 min 59.5 s, and its readiness answer comes at 2 h 50 min 0.5 s.
+    // The retry passes the budget at 39 min 59.5 s, and its readiness answer comes at 40 min 0.5 s.
     setNow(T0 + 2 * SECOND + 500);
     const probe = holdPort(h, 8081, isReadiness, "hold-first");
     const pending = h.request("POST", "/api/v1/shows", { key: "late" });
@@ -1353,11 +1432,11 @@ describe("the engine report's failures, the stats copy and lost answers (M6's th
   });
 });
 
-/** A show that plays while the day's 3 hours run out, at T0 + 11 min; the stop signal does not end the container. */
+/** A show that plays while the day's 45 minutes run out, at T0 + 11 min; the stop signal does not end the container. */
 async function budgetRunsOutWhilePlaying(h: HostHarness): Promise<void> {
   h.container.exitsOnSignal = false;
-  // Earlier wakes today: 2 h 49 min of awake time.
-  storeInterval(h, T0 - 4 * HOUR, T0 - 4 * HOUR + 2 * HOUR + 49 * MINUTE);
+  // Earlier wakes today: 34 minutes of awake time (2 h 49 min until the budget was lowered on 2026-12-09).
+  storeInterval(h, T0 - 4 * HOUR, T0 - 4 * HOUR + 34 * MINUTE);
   const showId = await startShow(h);
   await keepPlaying(h, showId, T0 + 10 * MINUTE + 50 * SECOND, MINUTE);
   expect((await state(h, showId)).status).toBe(200);
@@ -1480,8 +1559,8 @@ describe("guards that M6's third review found with no test", () => {
   });
 });
 
-/** When each engine report was asked for, in seconds after T0, from now on. */
-function reportTimes(h: HostHarness): number[] {
+/** When each engine report was asked for, in seconds after `from` (T0 unless given), from now on. */
+function reportTimes(h: HostHarness, from = T0): number[] {
   const times: number[] = [];
   const original = h.container.getTcpPort.bind(h.container);
   h.container.getTcpPort = (port: number) => {
@@ -1490,7 +1569,7 @@ function reportTimes(h: HostHarness): number[] {
     return {
       fetch: (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init);
-        if (isEngineReport(new URL(request.url))) times.push((Date.now() - T0) / SECOND);
+        if (isEngineReport(new URL(request.url))) times.push((Date.now() - from) / SECOND);
         return inner.fetch(request);
       },
     };
@@ -1507,21 +1586,25 @@ describe("the alarm's failed reports a minute apart, the stats refresh and the l
   // that report, and a control. The rules themselves are in host-rules.test.ts.
 
   it("a report outage across the 45-minute drain's start takes three reads a minute apart; a Join meanwhile meets the drain", async () => {
+    // Since the daily budget became 45 minutes (2026-12-09), only a wake across 00:00 UTC lives 45 minutes: this one
+    // starts at S, 35 minutes before it.
+    const S = MIDNIGHT - 35 * MINUTE;
     const h = await hostHarness();
+    setNow(S);
     const showId = await startShow(h);
-    // Ready, and the show made, at T0 + 4 s: the alarm reads a report at T0 + 4 s + n minutes. The visitor plays on, so
-    // neither an idle stop nor the 10-minute rule falls due before T0 + 50 min.
-    await keepPlaying(h, showId, T0 + 44 * MINUTE);
-    const asked = reportTimes(h);
+    // Ready, and the show made, at S + 4 s: the alarm reads a report at S + 4 s + n minutes. The visitor plays on, so
+    // neither an idle stop nor the 10-minute rule falls due before S + 50 min.
+    await keepPlaying(h, showId, S + 44 * MINUTE);
+    const asked = reportTimes(h, S);
     h.engine.reportMode = "throw";
-    await h.advanceTo(T0 + 45 * MINUTE + SECOND);
+    await h.advanceTo(S + 45 * MINUTE + SECOND);
     // A Join after 45 minutes of uptime begins the drain itself, whenever the alarm runs.
     const join = await h.request("POST", "/api/v1/shows", { visitor: VISITOR_B });
     expect({ status: join.status, code: (await bodyOf(join)).code }).toEqual({ status: 503, code: "engine_restarting" });
-    await h.advanceTo(T0 + 50 * MINUTE);
-    // Before the fix the drain's start brought the alarm's second read to T0 + 45:00, and the third, which stopped the
-    // engine, to T0 + 46:00.
-    expect({ asked, stop: lastWake(h).stopReason, endedS: ((lastWake(h).endedMs ?? 0) - T0) / SECOND })
+    await h.advanceTo(S + 50 * MINUTE);
+    // Before the fix the drain's start brought the alarm's second read to S + 45:00, and the third, which stopped the
+    // engine, to S + 46:00.
+    expect({ asked, stop: lastWake(h).stopReason, endedS: ((lastWake(h).endedMs ?? 0) - S) / SECOND })
       .toEqual({ asked: [44 * 60 + 4, 45 * 60 + 4, 46 * 60 + 4], stop: "reports_failed", endedS: 46 * 60 + 4 });
   });
 
@@ -1703,21 +1786,21 @@ describe("the alarm's reads after a failed report and the day's refusal (M6's fi
   // The review's own tests are in ReviewPlannedStopAndDayRefusal.test.ts: an alarm planned for the 10-minute rule, which
   // a Join puts off, and a show the engine has ended that the day's refusal counted as running until 00:00 UTC.
 
-  it("an alarm planned for the 3 h stop, which 00:00 UTC cancels, reads no report: three failed reads stay a minute apart", async () => {
-    // The wake starts 614 s before midnight, with 2 h 49 min 26 s of the day used by earlier wakes, so the 3 h stop is due
-    // at 00:00:20 UTC. Ready, and A's show made, 4 s after the start: the alarm reads a report every minute from then,
+  it("an alarm planned for the budget's stop, which 00:00 UTC cancels, reads no report: three failed reads stay a minute apart", async () => {
+    // The wake starts 614 s before midnight, with 34 min 26 s of the day used by earlier wakes (2 h 49 min 26 s until the
+    // budget was lowered on 2026-12-09), so the budget's 45-minute stop is due at 00:00:20 UTC. Ready, and A's show made, 4 s after the start: the alarm reads a report every minute from then,
     // the 10th at 23:59:50 UTC. A plays on, so neither an idle stop nor the 10-minute rule falls due.
     const start = MIDNIGHT - 614 * SECOND;
     setNow(start);
     const h = await hostHarness();
-    storeInterval(h, MIDNIGHT - 5 * HOUR, MIDNIGHT - 5 * HOUR + 2 * HOUR + 49 * MINUTE + 26 * SECOND);
+    storeInterval(h, MIDNIGHT - 5 * HOUR, MIDNIGHT - 5 * HOUR + 34 * MINUTE + 26 * SECOND);
     const showA = await startShow(h);
     expect(Date.now()).toBe(start + 4 * SECOND);
     await h.advanceTo(start + 5 * MINUTE);
     expect((await state(h, showA)).status).toBe(200);
     await h.advanceTo(MIDNIGHT - 12 * SECOND);
     const asked = reportTimes(h);
-    // From 23:59:48 to 00:01:25 every report fails. The read at 23:59:50 fails, and the next alarm is the 3 h stop's.
+    // From 23:59:48 to 00:01:25 every report fails. The read at 23:59:50 fails, and the next alarm is the budget stop's.
     h.engine.reportMode = "throw";
     await h.advanceTo(MIDNIGHT - 5 * SECOND);
     expect(h.storage.alarmAt).toBe(MIDNIGHT + 20 * SECOND);

@@ -8,10 +8,17 @@ const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 
 export const HOST = {
-  /** D24: from this much awake time in a UTC day, no new wakes or shows (`503 closed_for_today`). */
-  budgetClosesAtMs: 2 * HOUR + 50 * MINUTE,
-  /** D24: at this much awake time in a UTC day, the container is stopped, whatever is running. */
-  budgetStopsAtMs: 3 * HOUR,
+  /**
+   * D24: from this much awake time in a UTC day, no new wakes or shows (`503 closed_for_today`). 40 minutes since
+   * 2026-12-09 (2 h 50 min before), so that nothing is spent past the $5 plan (Section 10).
+   */
+  budgetClosesAtMs: 40 * MINUTE,
+  /**
+   * D24: at this much awake time in a UTC day, the container is stopped, whatever is running. 45 minutes since
+   * 2026-12-09 (3 h before): 45 minutes and the 70 s stop lag, 31 times, are 23.9 hours a month, inside the 25 hours of
+   * memory and CPU that the plan includes for one `basic` instance at full CPU (Section 10).
+   */
+  budgetStopsAtMs: 45 * MINUTE,
   /** D23: stop this long after the last show ended. */
   idleStopMs: 5 * MINUTE,
   /** D22, D23: stop this long after a wake that started no show is ready. */

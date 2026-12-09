@@ -24,7 +24,7 @@ export function awakeTodayMs(intervals: readonly Interval[], now: number): numbe
 
 export type BudgetState = "open" | "closed" | "stop";
 
-/** D24: open; closed to new wakes and shows from 2 h 50 min; stop the container at 3 h. */
+/** D24: open; closed to new wakes and shows from 40 minutes; stop the container at 45 minutes (HOST, since 2026-12-09). */
 export function budgetState(awakeMs: number): BudgetState {
   if (awakeMs >= HOST.budgetStopsAtMs) return "stop";
   if (awakeMs >= HOST.budgetClosesAtMs) return "closed";
@@ -65,7 +65,7 @@ export interface StopInput {
 }
 
 /**
- * Whether to stop the container now, and why (D23, D24, Section 9). In order: the budget's 3 h, a wake
+ * Whether to stop the container now, and why (D23, D24, Section 9). In order: the budget's 45 minutes, a wake
  * not ready after 90 s; then, once ready, the stops that need no report (10 minutes with no request for a
  * show whatever the report says, a drain 30 minutes old), three failed reports in a row; then, from a report
  * that no show request overlapped, a drain once no show has run for its grace (3 minutes), and no show running
@@ -97,7 +97,7 @@ export function decideStop(input: StopInput): StopReason | null {
 
 /** Plain words for the log line of a stop (no visitor data). */
 export const STOP_WORDS: Readonly<Record<StopReason, string>> = {
-  budget: "the day's 3 hours are used",
+  budget: `the day's ${HOST.budgetStopsAtMs / 60_000} minutes are used`,
   wake_timeout: `not ready ${HOST.wakeTimeoutMs / 1000} s after the start`,
   reports_failed: `${HOST.failedReportsStop} engine reports failed in a row`,
   no_show_requests: `no request for a show for ${HOST.noShowRequestStopMs / 60_000} minutes`,
@@ -129,9 +129,9 @@ export interface DueInput {
  *
  * After a failed report the next read is a minute after it (M6's fourth review): the times projected from the last
  * good report (its idle stop, a drain's grace) wait for a good one, and so does the 45-minute drain's start, which
- * every request begins as well; only a stop that needs no report (3 h, 10 minutes with no show request, a drain's 30
- * minutes) comes sooner, and that alarm decides those stops without reading a report (EngineHost.tick, since M6's fifth
- * review; the stop may have been put off by then). A failed report leaves the copy as it was, so once its projection
+ * every request begins as well; only a stop that needs no report (the budget's 45 minutes, 10 minutes with no show
+ * request, a drain's 30 minutes) comes sooner, and that alarm decides those stops without reading a report
+ * (EngineHost.tick, since M6's fifth review; the stop may have been put off by then). A failed report leaves the copy as it was, so once its projection
  * had passed, every alarm after a failed read ran 1 s after the one before: three failed reads took about 2 s (or 17 s
  * of 5 s timeouts), not the two minutes from the first to the third that Section 9 gives, and stopped the engine under
  * a show made since the copy's report (201, then 404).

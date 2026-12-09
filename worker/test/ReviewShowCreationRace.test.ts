@@ -141,24 +141,28 @@ describe("review of M6: a show created while the alarm decides a stop", () => {
   });
 
   it("a drain does not cut short a show whose creation was under way when the drain began", async () => {
+    // Since the daily budget became 45 minutes (2026-12-09), only a wake across 00:00 UTC lives 45 minutes: this one
+    // starts at S, 35 minutes before it.
+    const S = Date.UTC(2026, 11, 5, 0, 0, 0) - 35 * MINUTE;
     const h = await hostHarness();
+    setNow(S);
     // The engine finishes the requests it has before it exits (a graceful shutdown), so the Join still gets its 201.
     h.container.exitsOnSignal = false;
     let first = await h.request("POST", "/api/v1/shows", { key: "first" });
-    await h.advanceTo(T0 + 4 * SECOND);
+    await h.advanceTo(S + 4 * SECOND);
     first = await h.request("POST", "/api/v1/shows", { key: "first" });
     expect(first.status).toBe(201);
     const firstId = await showIdOf(first);
-    // The first visitor plays until T0 + 41 min (a show request every 5 minutes), then leaves.
-    for (let at = T0 + 5 * MINUTE; at <= T0 + 40 * MINUTE; at += 5 * MINUTE) {
+    // The first visitor plays until S + 41 min (a show request every 5 minutes), then leaves.
+    for (let at = S + 5 * MINUTE; at <= S + 40 * MINUTE; at += 5 * MINUTE) {
       await h.advanceTo(at);
       expect((await h.request("GET", `/api/v1/shows/${firstId}/state?since=0`)).status).toBe(200);
     }
-    await h.advanceTo(T0 + 41 * MINUTE);
+    await h.advanceTo(S + 41 * MINUTE);
     expect((await h.request("POST", `/api/v1/shows/${firstId}/leave`)).status).toBe(200);
-    // No show runs: the uptime drain falls due at T0 + 45 min (the idle stop only at T0 + 46 min).
-    await h.advanceTo(T0 + 45 * MINUTE - SECOND);
-    expect(h.storage.alarmAt).toBe(T0 + 45 * MINUTE);
+    // No show runs: the uptime drain falls due at S + 45 min (the idle stop only at S + 46 min).
+    await h.advanceTo(S + 45 * MINUTE - SECOND);
+    expect(h.storage.alarmAt).toBe(S + 45 * MINUTE);
     expect(h.container.signals).toEqual([]);
 
     // A second visitor's Join reaches the engine a second before the drain begins; the engine is still
@@ -166,7 +170,7 @@ describe("review of M6: a show created while the alarm decides a stop", () => {
     const join = gatePort(h, 8080, isJoin, "hold-first");
     const pending = h.request("POST", "/api/v1/shows", { visitor: VISITOR_B, key: "second" });
     await join.reached;
-    setNow(T0 + 45 * MINUTE);
+    setNow(S + 45 * MINUTE);
     h.storage.alarmAt = null;
     await h.host.alarm();
     join.release();

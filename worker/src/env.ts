@@ -17,4 +17,6 @@ export interface Env {
   ENGINE_URL?: string;
   /** Dev only: the engine's management port. */
   ENGINE_MGMT_URL?: string;
+  /** Production only (wrangler.jsonc `vars`): the trace whose `colo` line says where the Durable Object runs (Section 14). */
+  COLO_TRACE_URL?: string;
 }

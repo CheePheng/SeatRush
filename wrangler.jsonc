@@ -1,5 +1,6 @@
-// Production config (ARCHITECTURE.md Section 13). Deployed only by GitHub Actions after the owner approves
-// (D28), never from this machine. Its keys were checked against wrangler 4.171.0's config schema in M6.
+// Production config (ARCHITECTURE.md Section 13). Deployed only by GitHub Actions (.github/workflows/deploy.yml,
+// after CI's tests pass on a push to main that changes what is deployed; with no approval step since 2026-12-09,
+// D28), never from this machine. Its keys were checked against wrangler 4.171.0's config schema in M6.
 // Local development uses wrangler.dev.jsonc, which has no container.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
@@ -30,6 +31,8 @@
     { "name": "STARTS_PER_VISITOR", "namespace_id": "7302", "simple": { "limit": 5, "period": 60 } },
     { "name": "STARTS_GLOBAL", "namespace_id": "7303", "simple": { "limit": 60, "period": 60 } }
   ],
+  // Section 14: the Durable Object fetches this once, for the colo it runs in (hostColo in /status). Production only.
+  "vars": { "COLO_TRACE_URL": "https://www.cloudflare.com/cdn-cgi/trace" },
   // D38: invocation logs off (they would record request headers, the visitor's IP among them).
   "observability": { "enabled": true, "logs": { "invocation_logs": false } },
   // Section 10, "Worker CPU": a cap on a runaway invocation, from M6's measurement (worker/test/cpu.test.ts,

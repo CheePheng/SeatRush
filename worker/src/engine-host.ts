@@ -93,6 +93,8 @@ const KEY = {
   failedReportAt: "failed_report_at_ms",
   lastShowRequest: "last_show_request_ms",
   stats: "stats",
+  /** Where this object runs (Section 14), once the trace has named it. */
+  hostColo: "host_colo",
 } as const;
 
 /** How often a request writes that it saw the container running (the end of a gone container's interval). */
@@ -140,6 +142,9 @@ export class EngineHost extends DurableObject<Env> {
 
   /** The last refresh of the stats copy that `/engine/stats` began, for one at a time and at most every 5 s. */
   private statsRefresh: StatsRefresh | null = null;
+
+  /** When this instance last asked the trace where it runs (hostColo), for at most one ask a minute. */
+  private coloAskedMs: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -241,6 +246,7 @@ export class EngineHost extends DurableObject<Env> {
   // GET /api/v1/status: the Durable Object's own state, never a wake (Section 4, Page load).
 
   private async status(ports: EnginePorts): Promise<Response> {
+    const hostColo = await this.hostColo(Date.now());
     const wake = this.store.openWake();
     // Probed while waking (Section 4, Wake), never while stopping. probe() would mark nothing then, but the probe
     // itself goes to an engine that is shutting down, often one stopped for not answering readiness in 90 s, and the
@@ -263,16 +269,42 @@ export class EngineHost extends DurableObject<Env> {
       typicalWakeMs: median(latest.map((entry) => entry.durationMs)),
       wakesMeasured: latest.length,
       latestWakeAt: latest[0] ? new Date(latest[0].startedMs).toISOString() : null,
+      latestWakeMs: latest[0]?.durationMs ?? null,
       budget: { usedTodayMs: awake, closesAtMs: HOST.budgetClosesAtMs, stopsAtMs: HOST.budgetStopsAtMs },
       limits: {
         showsPerHourPerVisitor: HOST.visitorShowsPerHour,
         showMinutesPerDayPerVisitor: HOST.visitorShowMsPerDay / TIME.MINUTE,
         sleepsAfterLastShowMs: HOST.idleStopMs,
-        awakeHoursPerDay: HOST.budgetStopsAtMs / TIME.HOUR,
+        awakeMinutesPerDay: HOST.budgetStopsAtMs / TIME.MINUTE,
       },
-      // Where this object runs (Section 14): recorded from M9, when it is first started on Cloudflare.
-      hostColo: null,
+      hostColo,
     });
+  }
+
+  /**
+   * Where this object runs (Section 14, M9): the `colo` line of the trace that Cloudflare answers the object's own
+   * fetch of `COLO_TRACE_URL` with (set in production only), stored once known. Best effort, and asked by `/status`
+   * at most once a minute until known; null until then, and always in development.
+   */
+  private async hostColo(now: number): Promise<string | null> {
+    const known = this.store.get(KEY.hostColo);
+    const url = this.env.COLO_TRACE_URL;
+    if (known !== null || url === undefined || url === "") return known;
+    if (this.coloAskedMs !== null && now - this.coloAskedMs < TIME.MINUTE) return null;
+    this.coloAskedMs = now;
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(HOST.managementTimeoutMs) });
+      const colo = /^colo=([A-Z]{3})$/m.exec(await response.text())?.[1] ?? null;
+      if (colo === null) {
+        console.warn(`engine host: the trace named no colo (${response.status})`);
+        return null;
+      }
+      this.store.set(KEY.hostColo, colo);
+      return colo;
+    } catch (error) {
+      console.warn(`engine host: the trace failed: ${describe(error)}`);
+      return null;
+    }
   }
 
   // POST /api/v1/wake: the early wake (D22).
@@ -529,7 +561,7 @@ export class EngineHost extends DurableObject<Env> {
     // After a failed report the alarm reads the next one a minute later (Section 9, item 3). An alarm that runs sooner,
     // one planned for a stop that needs no report or one a request or a retry set, decides those stops without a read,
     // and the next alarm is the minute's (nextAlarmAt). M6's fifth review: such a stop can be put off before its alarm
-    // runs (a show request puts off the 10-minute rule; 00:00 UTC cancels the 3 h stop), and that alarm then read a
+    // runs (a show request puts off the 10-minute rule; 00:00 UTC cancels the budget's stop), and that alarm then read a
     // report, which counted, a second after the failed one: three failed reads in 61 s stopped the engine under a show
     // made meanwhile (201, then 404).
     const failedAt = this.failedReports() > 0 ? this.failedReportAt() : null;

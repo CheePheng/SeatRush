@@ -23,20 +23,22 @@ describe("the daily budget, from the stored intervals alone", () => {
     expect(awakeTodayMs(intervals, now + 5 * MINUTE)).toBe(HOUR + 30 * MINUTE + 15 * MINUTE);
   });
 
-  it("is open below 2 h 50 min, closed from 2 h 50 min, and stops at 3 h", () => {
-    expect(budgetState(2 * HOUR + 50 * MINUTE - 1)).toBe("open");
-    expect(budgetState(2 * HOUR + 50 * MINUTE)).toBe("closed");
-    expect(budgetState(3 * HOUR - 1)).toBe("closed");
-    expect(budgetState(3 * HOUR)).toBe("stop");
+  it("is open below 40 minutes, closed from 40 minutes, and stops at 45 minutes", () => {
+    // 2 h 50 min and 3 h until 2026-12-09: lowered so that nothing is spent past the $5 plan (Section 10).
+    expect(budgetState(40 * MINUTE - 1)).toBe("open");
+    expect(budgetState(40 * MINUTE)).toBe("closed");
+    expect(budgetState(45 * MINUTE - 1)).toBe("closed");
+    expect(budgetState(45 * MINUTE)).toBe("stop");
   });
 
   it("closes and stops as an open interval runs on, with no alarm to update anything", () => {
-    const start = T0 - 2 * HOUR;
-    const earlier = [{ startedMs: T0 - 5 * HOUR, endedMs: T0 - 4 * HOUR }];
+    const start = T0 - 30 * MINUTE;
+    const earlier = [{ startedMs: T0 - 5 * HOUR, endedMs: T0 - 5 * HOUR + 15 * MINUTE }];
     const intervals = [...earlier, { startedMs: start, endedMs: null }];
-    expect(budgetState(awakeTodayMs(intervals, start + 110 * MINUTE - 1))).toBe("open");
-    expect(budgetState(awakeTodayMs(intervals, start + 110 * MINUTE))).toBe("closed");
-    expect(budgetState(awakeTodayMs(intervals, start + 120 * MINUTE))).toBe("stop");
+    expect(budgetState(awakeTodayMs(intervals, start + 25 * MINUTE - 1))).toBe("open");
+    expect(budgetState(awakeTodayMs(intervals, start + 25 * MINUTE))).toBe("closed");
+    expect(budgetState(awakeTodayMs(intervals, start + 30 * MINUTE - 1))).toBe("closed");
+    expect(budgetState(awakeTodayMs(intervals, start + 30 * MINUTE))).toBe("stop");
   });
 
   it("rolls over at 00:00 UTC: yesterday's time stops counting, and an interval across midnight counts its own part", () => {
@@ -110,12 +112,12 @@ describe("each stop decision, from engine reports", () => {
     expect(decideStop(input({ report: null, failedReports: 3, lastShowRequestMs: T0 - 10 * MINUTE })))
       .toBe("no_show_requests");
     expect(decideStop(input({ report: null, failedReports: 3, drainSinceMs: T0 - 30 * MINUTE }))).toBe("drained");
-    expect(decideStop(input({ report: null, failedReports: 3, awakeTodayMs: 3 * HOUR }))).toBe("budget");
+    expect(decideStop(input({ report: null, failedReports: 3, awakeTodayMs: 45 * MINUTE }))).toBe("budget");
   });
 
-  it("stops at 3 h of awake time today, whatever is running", () => {
-    expect(decideStop(input({ awakeTodayMs: 3 * HOUR - 1 }))).toBeNull();
-    expect(decideStop(input({ awakeTodayMs: 3 * HOUR }))).toBe("budget");
+  it("stops at 45 minutes of awake time today, whatever is running", () => {
+    expect(decideStop(input({ awakeTodayMs: 45 * MINUTE - 1 }))).toBeNull();
+    expect(decideStop(input({ awakeTodayMs: 45 * MINUTE }))).toBe("budget");
   });
 
   it("stops a wake that is not ready 90 s after the start", () => {
@@ -155,7 +157,7 @@ describe("each stop decision, from engine reports", () => {
     expect(decideStop(input({ ...starting, report: idle(2 * MINUTE, false) }))).toBeNull();
     expect(decideStop(input({ ...starting, drainSinceMs: T0 - MINUTE, report: idle(10 * MINUTE) }))).toBeNull();
     // The rules that do not rest on the report's idleness still stop the engine.
-    expect(decideStop(input({ ...starting, awakeTodayMs: 3 * HOUR }))).toBe("budget");
+    expect(decideStop(input({ ...starting, awakeTodayMs: 45 * MINUTE }))).toBe("budget");
     expect(decideStop(input({ ...starting, report: null, failedReports: 3 }))).toBe("reports_failed");
     expect(decideStop(input({ ...starting, lastShowRequestMs: T0 - 10 * MINUTE }))).toBe("no_show_requests");
     expect(decideStop(input({ ...starting, drainSinceMs: T0 - 30 * MINUTE }))).toBe("drained");
@@ -185,7 +187,7 @@ describe("when the alarm runs next", () => {
     expect(nextAlarmAt({ ...due, lastReport: { ...idle(4 * MINUTE + 30 * SECOND), atMs: T0 } })).toBe(T0 + 30 * SECOND);
     expect(nextAlarmAt({ ...due, lastReport: { ...idle(100 * SECOND, false), atMs: T0 } })).toBe(T0 + 20 * SECOND);
     expect(nextAlarmAt({ ...due, lastShowRequestMs: T0 - 9 * MINUTE - 50 * SECOND })).toBe(T0 + 10 * SECOND);
-    expect(nextAlarmAt({ ...due, awakeTodayMs: 3 * HOUR - 15 * SECOND })).toBe(T0 + 15 * SECOND);
+    expect(nextAlarmAt({ ...due, awakeTodayMs: 45 * MINUTE - 15 * SECOND })).toBe(T0 + 15 * SECOND);
     expect(nextAlarmAt({ ...due, wakeStartedMs: T0 - 44 * MINUTE - 30 * SECOND })).toBe(T0 + 30 * SECOND);
     expect(nextAlarmAt({ ...due, drainSinceMs: T0 - 29 * MINUTE - 45 * SECOND })).toBe(T0 + 15 * SECOND);
     expect(nextAlarmAt({ ...due, stoppingSinceMs: T0 - 9 * SECOND })).toBe(T0 + SECOND);
@@ -214,7 +216,7 @@ describe("when the alarm runs next", () => {
     expect(nextAlarmAt({ ...failed, lastReport: { ...idle(4 * MINUTE + 30 * SECOND), atMs: T0 } })).toBe(T0 + MINUTE);
     expect(nextAlarmAt({ ...failed, wakeStartedMs: T0 - 44 * MINUTE - 30 * SECOND })).toBe(T0 + MINUTE);
     // The stops that need no report still come on time: that alarm stops the engine whatever its read gives.
-    expect(nextAlarmAt({ ...failed, awakeTodayMs: 3 * HOUR - 15 * SECOND })).toBe(T0 + 15 * SECOND);
+    expect(nextAlarmAt({ ...failed, awakeTodayMs: 45 * MINUTE - 15 * SECOND })).toBe(T0 + 15 * SECOND);
     expect(nextAlarmAt({ ...failed, lastShowRequestMs: T0 - 9 * MINUTE - 50 * SECOND })).toBe(T0 + 10 * SECOND);
     expect(nextAlarmAt({ ...failed, drainSinceMs: T0 - 29 * MINUTE - 45 * SECOND })).toBe(T0 + 15 * SECOND);
     // With no failed report, a projection that has passed still brings the alarm back a second later (Section 9,
@@ -229,7 +231,7 @@ describe("when the alarm runs next", () => {
     expect(nextAlarmAt(failedAt)).toBe(T0 + 10 * SECOND);
     expect(nextAlarmAt({ ...failedAt, failedReports: 2 })).toBe(T0 + 10 * SECOND);
     // A stop that needs no report still comes first if it is sooner.
-    expect(nextAlarmAt({ ...failedAt, awakeTodayMs: 3 * HOUR - 5 * SECOND })).toBe(T0 + 5 * SECOND);
+    expect(nextAlarmAt({ ...failedAt, awakeTodayMs: 45 * MINUTE - 5 * SECOND })).toBe(T0 + 5 * SECOND);
     // Never sooner than 1 s from now; and with no failed report the time of an old failure means nothing.
     expect(nextAlarmAt({ ...failedAt, failedReportAtMs: T0 - 2 * MINUTE })).toBe(T0 + SECOND);
     expect(nextAlarmAt({ ...failedAt, failedReports: 0 })).toBe(T0 + MINUTE);
