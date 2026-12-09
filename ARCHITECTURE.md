@@ -1802,7 +1802,10 @@ health and nothing else):
   when a report answered before a show's end is read after the report that ended it (the alarm's
   report and a refresh of the stats copy can arrive in either order): the show counts as running
   again until the next report, which ends it again (an engine that lists no ended shows has it ended
-  then, about a minute late, for good; described since M6's sixth review).
+  then, about a minute late, for good; described since M6's sixth review). Open since M6's seventh
+  review: in these two cases, if the container exits before that next report, the exit's end is
+  final, and the day stays stricter, by up to about a minute, until 00:00 UTC (`TASKS.md`, "Seventh
+  review of M6", item 1).
 - A refusal's `Retry-After` is the earliest the refusal may end (changed after M6's fourth review).
   With the counted shows alone at the limit, it is when the oldest of them leaves the hour. For the
   day it is 00:00 UTC once the show time no report can take back uses up the 30 minutes: each show up
@@ -1878,7 +1881,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
 | Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
-| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and the day's count is stricter, for seconds to about a minute, while that Join counts its show's time twice, while a show the engine has ended counts as running until the next report, and while a stale report re-opens an ended show until the next one (with an engine that lists no ended shows, by up to about a minute for good); a show's end, from a report, is late by the answer's time, milliseconds as a rule); burst limits below (approximate) | Durable Object, Worker |
+| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and the day's count is stricter, for seconds to about a minute, while that Join counts its show's time twice, while a show the engine has ended counts as running until the next report, and while a stale report re-opens an ended show until the next one (with an engine that lists no ended shows, by up to about a minute for good; open since M6's seventh review: in these two cases, until 00:00 UTC if the container exits before the next report); a show's end, from a report, is late by the answer's time, milliseconds as a rule); burst limits below (approximate) | Durable Object, Worker |
 | No outbound internet | `enableInternet: false` | `start()` |
 | Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.jsonc` |
 | Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |

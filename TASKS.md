@@ -1,7 +1,9 @@
 # TASKS
 
 Last updated: 2026-12-09 (the should-fix and the minor problem of M6's sixth review, which also
-covered M4's changes, fixed, under "Sixth review of M6"; M7 next).
+covered M4's changes, fixed, under "Sixth review of M6"; a seventh review of those fixes passed M6,
+with three minor problems in the text left open under "Seventh review of M6"; M7 next, and those
+three are to be closed before its first public push).
 
 ## Status
 
@@ -435,6 +437,15 @@ covered M4's changes, fixed, under "Sixth review of M6"; M7 next).
   passed (256 tests and 1 integration test, 0 failures); through `wrangler dev`, `play.mjs` played
   a whole show (the dev engine again on 18080), the idle stop came 5 minutes after the show's end,
   and the log check with the object's own hash found none of the 8 values. Next: M7.
+- 2026-12-09: M6 reviewed a seventh time, the sixth review's fixes only (ac880d4): passed, with
+  three minor problems, all in the text, left open (details under "Seventh review of M6"). Every
+  "Done when" check of M6 matched again (177 Vitest tests; `play.mjs` through `wrangler dev`, 432
+  of 432 sold; the idle stop 5 min 0.019 s after the show's end; the dry run without the
+  `containers` block, 72.95 KiB; the log check, none of the 8 values), and the round's claims held:
+  10 of the 177 tests fail on c15e4b9's `worker/src`, and each of the 9 removals fails its tests. A
+  random search of 60,000 scenarios of the store found no broken rule on ac880d4 and fails at once
+  on c15e4b9. The sentences the review shows untrue are marked. This ends the review rounds of M6.
+  Next: M7, with the three minor problems closed before its first public push.
 
 ### Verified in M6
 
@@ -1627,7 +1638,9 @@ Fixed:
    an ended show that a report asked after its end no longer lists, when the engine lists ended
    shows (it lists each for 10 minutes after its end; a report asked before that end says nothing
    of it); and every show at its container's exit (no report of that container is read after it,
-   and in development the next wake's report then moves no end). The review's candidate (a show
+   and in development the next wake's report then moves no end). (Seventh review of M6, item 2,
+   open: when the development engine still runs a show the stop ended, that report re-opens it,
+   which is right, as the show ran on; it writes no end below `seen_ms`.) The review's candidate (a show
    listed as ended known until the asking less `endedForMs`, at the `MAX`, and ends no report can
    move counted in full) is the first part; the final ends of ended shows close the third case
    above, which it would leave until 00:00 UTC: in that corner a retry is now told a minute until
@@ -1770,6 +1783,49 @@ this round commits it; the engine changed in its Javadoc only, and its clean ver
   tree) was alive and no process named the run's folders; at 12:39:55 nothing answered on 8787,
   18080, 8081, 8090 or 8080 (Node `fetch`). The two folders this run's `wrangler dev` made under
   `.wrangler/tmp`, and its PostgreSQL's data folder, were removed (12:42:52).
+
+### Seventh review of M6 (2026-12-09): passed; three minor problems in the text left open
+
+An independent review of the sixth review's fixes only (c15e4b9 to ac880d4; the rounds before were
+reviewed already) re-ran M6's "Done when" checks on ac880d4 and passed M6. Its numbers: 177 Vitest
+tests and the typecheck (12:56:22), the 25 node tests; through `wrangler dev`, with the dev engine
+on 18080, `play.mjs` played a whole show (12:58:10 to 12:58:39, exit 0, 432 of 432 sold, 10 checks
+`ok`); the idle stop came 5 min 0.019 s after the show's end, which the container's exit made
+final; the dry run without the `containers` block gave 72.95 KiB; the log check found none of the
+8 values. The engine's change is Javadoc only, which it checked against the code, so the clean
+verify was not run again (the sixth round's, 12:26:45 to 12:32:08: 256 tests and 1 integration
+test, 0 failures). The round's claims reproduced exactly: on c15e4b9's `worker/src`, 10 of the 177
+tests fail with the values recorded above, and each of the 9 removals fails its tests. A random
+search of 30,000 production and 30,000 development scenarios (report answers late, stale or
+reordered; Joins, some answers lost; container exits; a development engine running on through a
+stop) found no broken rule on ac880d4: the known time never goes down or above the counted time,
+no end falls before the engine's, an end is late by one round trip at most, and every end is final
+after an exit. The same search fails at once on c15e4b9 ("known went down"). The "a minute" corner
+keeps Section 9's rule: each such `Retry-After` was a true lower bound, and the end became final
+610 to 640 s after it. No must-fix, no should-fix, and no Review test, since none of its problems
+is in the code. It reported three minor problems, left open, as this session's last fix round was
+used; the sentences they show untrue are marked. The 5-hour usage limit stopped the review once
+(13:27 to 14:39). Its logs and scratch files are under `.tools/` (`vcu2-*`, `vcu2-fuzz/`).
+
+1. Minor, open: `ARCHITECTURE.md` Section 9's sentences on the day's stricter cases (a show the
+   engine has ended counts as running until the next report; a stale report re-opens an ended show
+   until the next one) and Section 10's "Visitor limits" row leave out the container's exit. If the
+   container exits before that next report, the exit ends the show there, and that end is final, so
+   the visitor is refused until 00:00 UTC with up to about a minute of their 30 minutes left (the
+   review's scratch probes P3 and P5: `Retry-After` 57500 and 57480, with 29 min 26 s and 29 min
+   31 s of true show time). The count is stricter, never looser, and the code follows Section 9's
+   rule that the exit's end counts in full; the gap predates the sixth round (the probes behave the
+   same on c15e4b9). To close it, name the exit case in both places, or, in the code, keep a
+   re-opened show's earlier end at the exit; which one is the owner's choice.
+2. Minor, open: "Sixth review of M6", item 1, says that in development the next wake's report "then
+   moves no end". When the development engine still runs a show that the stop ended, that report
+   re-opens it (probe P4), which is right, since the show ran on. `endRunningShows`' Javadoc says it
+   precisely ("no end below `seen_ms`"); `applyReportedShows`' Javadoc ("does not move it") is as
+   loose as that sentence.
+3. Minor, open: in `worker/test/engine-host.test.ts`, the comment of the test "counts an ended
+   show's end in full once its container exits" says that before the fix a retry got "a minute
+   again, at each try for the rest of the day". On c15e4b9 the first try already got 00:00 UTC
+   (`Retry-After` 57530): the comment describes the first version of the sixth round's fix.
 
 ### Found in M6, for later sessions
 
@@ -4360,8 +4416,10 @@ the same day; a fourth review passed it too, and its two should-fix and three mi
 checked again on 2026-12-06; a fifth review passed it, and its two should-fix and two minor were
 fixed and checked again the same day; a sixth review (2026-12-07), which also covered M4's changes
 of 2026-12-06, passed it, and its one should-fix and one minor were fixed and checked again on
-2026-12-09 (Status, "Verified in M6", "Review of M6", "Second review of M6", "Third review of M6",
-"Fourth review of M6", "Fifth review of M6", "Sixth review of M6", "Found in M6"). One check
+2026-12-09; a seventh review of those fixes passed it the same day, with three minor problems in
+the text left open, to be closed before M7's first public push (Status, "Verified in M6", "Review
+of M6", "Second review of M6", "Third review of M6", "Fourth review of M6", "Fifth review of M6",
+"Sixth review of M6", "Seventh review of M6", "Found in M6"). One check
 could not run as written: the play runs through `wrangler dev` used the dev engine's API on 18080
 (management on 8081), because another program holds `127.0.0.1:8080`; rerun it with the engine on
 8080 when the port is free (the dev config's `ENGINE_URL` already points there). In the three
