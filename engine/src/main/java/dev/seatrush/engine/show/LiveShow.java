@@ -242,11 +242,14 @@ public final class LiveShow implements Bot.Stage {
 	}
 
 	/**
-	 * The conductor looks at the show again this many ms of show time after a look began, or sooner if
-	 * the gate's next token or the next arrival is due. A look's own work takes wall time, and during a
-	 * fast-forward each wall millisecond is 8 of show time, so two looks can be further apart than this
-	 * (ARCHITECTURE.md 6.1; changed after M4's third review, which found "at most this many ms apart"
-	 * untrue).
+	 * The conductor looks at the show again this many ms of show time after a look began, or sooner:
+	 * when the gate's next token or the next arrival is due, and at once when a crowd buyer waits to be
+	 * placed. An end asked for (the visitor leaves, or a new show replaces this one) cuts the wait
+	 * short, and the show then ends with no further look. A look's own work takes wall time, and during
+	 * a fast-forward each wall millisecond is 8 of show time, so two looks can be further apart than
+	 * this (ARCHITECTURE.md 6.1; changed after M4's third review, which found "at most this many ms
+	 * apart" untrue, and after M6's sixth review, which found the crowd buyer and the end asked for
+	 * left out).
 	 */
 	static final long TICK_MS = 50;
 
@@ -364,8 +367,11 @@ public final class LiveShow implements Bot.Stage {
 	private volatile boolean abandoned;
 
 	/**
-	 * The end a request asked for ({@link #VISITOR_LEFT}, {@link #REPLACED}): set once, under the lock;
-	 * the conductor ends the show at its next look. Nothing is admitted after it is set.
+	 * The end a request asked for ({@link #VISITOR_LEFT}, {@link #REPLACED}): set once, under the lock.
+	 * Setting it wakes the conductor, which ends the show as soon as it sees it: at once if it was
+	 * waiting, for the doors or for its next look, or else when the look under way is done, with no
+	 * further look (corrected after M6's sixth review: this said "at its next look"). Nothing is
+	 * admitted after it is set.
 	 */
 	private volatile @Nullable String endRequested;
 

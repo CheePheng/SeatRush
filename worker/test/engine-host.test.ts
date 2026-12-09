@@ -4,8 +4,9 @@
 // limits, the show-less wake cap, the stats copy, what reaches the engine, (since M6's review) a show
 // created while the alarm decides a stop, what is decided after an await (its second review), (its third)
 // failed engine reports, the stats copy's refreshes, Joins whose answer was lost, and a test for each guard
-// that had none, (its fourth) failed reports a minute apart and the limits' Retry-After, and (its fifth) an
-// alarm sooner than a minute after a failed report and the day's refusal for a show the engine may have ended.
+// that had none, (its fourth) failed reports a minute apart and the limits' Retry-After, (its fifth) an alarm
+// sooner than a minute after a failed report and the day's refusal for a show the engine may have ended, and
+// (its sixth) the day's known show time from the askings of reports, never an answer's arrival.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HostStore } from "../src/host-store";
@@ -1857,6 +1858,211 @@ describe("the alarm's reads after a failed report and the day's refusal (M6's fi
     const again = await h.request("POST", "/api/v1/shows", { key: "reload-2" });
     expect({ refused, again: again.status }).toEqual({
       refused: { status: 429, code: "visitor_daily_limit", header: "20", reopensAt: MIDNIGHT_ISO }, again: 201,
+    });
+  });
+});
+
+/** A's shows today from an earlier wake: one show of `ms`, from 07:20 UTC, ended (an end no report moves). */
+function earlierShowTime(h: HostHarness, ms: number): void {
+  h.storage.sql.rows("INSERT INTO visitor_shows (show_id, visitor, started_ms, ended_ms, seen_ms) VALUES (?, ?, ?, ?, ?)",
+    "earlier", VISITOR_A, T0 - 40 * MINUTE, T0 - 40 * MINUTE + ms, T0 - 40 * MINUTE + ms);
+}
+
+describe("the day's known show time from the askings of reports, never an answer's arrival (M6's sixth review)", () => {
+  // The review's own tests are in ReviewKnownTimeFromArrival.test.ts: an ended show's end from a slow answer, and a show
+  // first learned from the ended list that a stale report re-opened, each counted as known and then taken back.
+  afterEach(() => vi.unstubAllGlobals());
+
+  const known = (store: HostStore, at: number): number => store.visitorKnownShowMsToday(VISITOR_A, at);
+
+  const newStore = (): HostStore => {
+    const store = new HostStore(sqlStorage() as unknown as SqlStorage);
+    store.migrate();
+    return store;
+  };
+
+  it("knows an ended show to run until the asking less endedForMs, and until its end once a later report pins it", async () => {
+    // 29 min 5 s of A's shows today; A's show made and counted at T0 + 4 s, and ended by the engine at T0 + 60 s (A
+    // leaves): 30 min 1 s in truth.
+    const h = await hostHarness();
+    earlierShowTime(h, 29 * MINUTE + 5 * SECOND);
+    const showId = await startShow(h);
+    setNow(T0 + 60 * SECOND);
+    expect((await leave(h, showId)).status).toBe(200);
+    await h.advanceTo(T0 + 63 * SECOND);
+    expect(h.storage.alarmAt).toBe(T0 + 64 * SECOND);
+    // The alarm asks for its report at T0 + 64 s; the engine gets the request at T0 + 66 s and answers at once: the show
+    // ended 6 s ago. The object has its end exactly (T0 + 60 s), but knows only that it ran until T0 + 58 s: from the
+    // answer alone, the engine may have answered at T0 + 64 s, with the show ended at T0 + 58 s.
+    const report = holdPort(h, 8081, isEngineReport, "hold-first");
+    setNow(T0 + 64 * SECOND);
+    h.storage.alarmAt = null;
+    const alarm = h.host.alarm();
+    await report.reached;
+    setNow(T0 + 66 * SECOND);
+    report.release();
+    await alarm;
+    // At T0 + 70 s, counted 30 min 1 s; known 29 min 59 s: a minute at most (before the fix, 00:00 UTC from the end
+    // counted in full, which was true here only because this answer came back at once).
+    setNow(T0 + 70 * SECOND);
+    const first = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-1" }));
+    // The next report (T0 + 126 s), answered at once, shows the show ran until T0 + 60 s: known 30 min 1 s, 00:00 UTC.
+    await h.advanceTo(T0 + 130 * SECOND);
+    const second = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-2" }));
+    expect([first, second]).toEqual([
+      { status: 429, code: "visitor_daily_limit", header: "60", reopensAt: iso(T0 + 130 * SECOND) },
+      { status: 429, code: "visitor_daily_limit", header: String((MIDNIGHT - T0) / SECOND - 130), reopensAt: MIDNIGHT_ISO },
+    ]);
+  });
+
+  it("counts in full a show its container's exit ended: 00:00 UTC, and again after another container's first report", async () => {
+    // 28 min 57 s of A's shows today; A's show made at T0 + 4 s, and listed running by the report asked at T0 + 64 s.
+    const h = await hostHarness();
+    earlierShowTime(h, 28 * MINUTE + 57 * SECOND);
+    const showId = await startShow(h);
+    await h.advanceTo(T0 + 65 * SECOND);
+    expect((await state(h, showId)).status).toBe(200);
+    // The container crashes at T0 + 70 s, and the exit ends A's show: 30 min 3 s counted. From the reports alone the show
+    // is known to run until T0 + 64 s (29 min 57 s), but no report gives it another end: the exit's end counts in full.
+    setNow(T0 + 70 * SECOND);
+    h.container.stopNow(137);
+    await flush();
+    const first = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-1" }));
+    // B wakes a new container at T0 + 100 s, whose first report (T0 + 164 s) knows nothing of A's show.
+    await h.advanceTo(T0 + 100 * SECOND);
+    await startShow(h, VISITOR_B);
+    await h.advanceTo(T0 + 170 * SECOND);
+    const second = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-2" }));
+    expect([first, second]).toEqual([
+      { status: 429, code: "visitor_daily_limit", header: String((MIDNIGHT - T0) / SECOND - 70), reopensAt: MIDNIGHT_ISO },
+      { status: 429, code: "visitor_daily_limit", header: String((MIDNIGHT - T0) / SECOND - 170), reopensAt: MIDNIGHT_ISO },
+    ]);
+  });
+
+  it("counts an ended show's end in full once its container exits: a minute before, 00:00 UTC after", async () => {
+    // 29 min 3 s of A's shows today; A's show made and counted at T0 + 4 s, and ended by the engine at T0 + 60 s (A
+    // leaves).
+    const h = await hostHarness();
+    earlierShowTime(h, 29 * MINUTE + 3 * SECOND);
+    const showId = await startShow(h);
+    setNow(T0 + 60 * SECOND);
+    expect((await leave(h, showId)).status).toBe(200);
+    await h.advanceTo(T0 + 63 * SECOND);
+    // The alarm asks for its report at T0 + 64 s and the engine answers at once (the show ended 4 s ago), but the answer
+    // arrives at T0 + 66 s: the object ends the show at T0 + 62 s (30 min 1 s counted), and knows it ran until T0 + 60 s.
+    const report = holdPort(h, 8081, isEngineReport, "answer-first");
+    setNow(T0 + 64 * SECOND);
+    h.storage.alarmAt = null;
+    const alarm = h.host.alarm();
+    await report.reached;
+    setNow(T0 + 66 * SECOND);
+    report.release();
+    await alarm;
+    // At T0 + 70 s a report that comes back sooner may still move the end: a minute at most.
+    setNow(T0 + 70 * SECOND);
+    const first = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-1" }));
+    // The container crashes at T0 + 75 s. No report of it is read any more, so the end counts in full: 00:00 UTC (before
+    // the fix, a minute again, at each try for the rest of the day).
+    setNow(T0 + 75 * SECOND);
+    h.container.stopNow(137);
+    await flush();
+    const second = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-2" }));
+    expect([first, second]).toEqual([
+      { status: 429, code: "visitor_daily_limit", header: "60", reopensAt: iso(T0 + 130 * SECOND) },
+      { status: 429, code: "visitor_daily_limit", header: String((MIDNIGHT - T0) / SECOND - 75), reopensAt: MIDNIGHT_ISO },
+    ]);
+  });
+
+  it("keeps the end a stop gave a show when, in development, the next wake's report gives an earlier one", async () => {
+    // In development the engine runs on through a stop the object believes in, so the next wake's report can still list
+    // a show the stop ended. That end counts in full as known, as in production (no report of another container lists the
+    // show), so no report may move it.
+    const h = await hostHarness({ transport: "http" });
+    earlierShowTime(h, 28 * MINUTE);
+    const showId = await startShow(h);
+    expect(Date.now()).toBe(T0);
+    // A leaves at T0 + 30 s; the engine ends the show then. Its reports fail from T0 + 60 s: the third failed read, at
+    // T0 + 180 s, stops the engine, and the stop ends A's show (the object never learnt of its end).
+    setNow(T0 + 30 * SECOND);
+    expect((await leave(h, showId)).status).toBe(200);
+    h.engine.reportMode = "throw";
+    await h.advanceTo(T0 + 185 * SECOND);
+    expect(lastWake(h)).toMatchObject({ stopReason: "reports_failed", endedMs: T0 + 180 * SECOND });
+    // 31 min 0 s counted and known: 00:00 UTC.
+    const before = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-1" }));
+    // B wakes the engine at T0 + 200 s. Its first report (T0 + 260 s) lists A's show among the ended shows, ended at
+    // T0 + 30 s. Before the fix it moved the show's end there: 28 min 30 s, and A's next Join got 201.
+    h.engine.reportMode = "ok";
+    await h.advanceTo(T0 + 200 * SECOND);
+    await startShow(h, VISITOR_B);
+    await h.advanceTo(T0 + 270 * SECOND);
+    const after = await refusal(await h.request("POST", "/api/v1/shows", { key: "again-2" }));
+    const ended = h.storage.sql.rows("SELECT ended_ms FROM visitor_shows WHERE show_id = ?", showId)[0]?.ended_ms;
+    expect({ before, after, ended }).toEqual({
+      before: { status: 429, code: "visitor_daily_limit", header: String((MIDNIGHT - T0) / SECOND - 185), reopensAt: MIDNIGHT_ISO },
+      after: { status: 429, code: "visitor_daily_limit", header: String((MIDNIGHT - T0) / SECOND - 270), reopensAt: MIDNIGHT_ISO },
+      ended: T0 + 180 * SECOND,
+    });
+  });
+
+  it("keeps the end of a show no report lists any more, against a report answered before that one and read after it", () => {
+    const store = newStore();
+    store.countShow("show-1", VISITOR_A, T0 + 4 * SECOND);
+    store.applyReportedShows([{ showId: "show-1", visitor: VISITOR_A, runningForMs: 56 * SECOND }], [],
+      T0 + 60 * SECOND, T0 + 60 * SECOND);
+    // The show ends at T0 + 61 s, and no report is read for 10 minutes (while awake the alarm reads one a minute, so only
+    // if it did not run). One asked at T0 + 662 s and read at T0 + 663 s no longer lists it: the show ends then.
+    store.applyReportedShows([], [], T0 + 663 * SECOND, T0 + 662 * SECOND);
+    const at = (ms: number) => ({ known: known(store, ms), counted: store.visitorShowMsToday(VISITOR_A, ms) });
+    const first = at(T0 + 663.5 * SECOND);
+    // One asked at T0 + 660.5 s, answered then (the show had ended 599.5 s before, inside the engine's 10 minutes), and
+    // read at T0 + 664 s. Before the fix it moved the end to T0 + 64.5 s and took back 598.5 s of known time.
+    store.applyReportedShows([], [{ showId: "show-1", visitor: VISITOR_A, ranForMs: 57 * SECOND, endedForMs: 599.5 * SECOND }],
+      T0 + 664 * SECOND, T0 + 660.5 * SECOND);
+    expect({ first, later: at(T0 + 665 * SECOND) }).toEqual({
+      first: { known: 659 * SECOND, counted: 659 * SECOND }, later: { known: 659 * SECOND, counted: 659 * SECOND },
+    });
+  });
+
+  it("keeps the known time of a show no report lists any more when a report answered before its end re-opens it", () => {
+    // An engine that lists no ended shows (one from before M6's review, during a deploy).
+    const store = newStore();
+    store.countShow("show-1", VISITOR_A, T0 + 4 * SECOND);
+    store.applyReportedShows([{ showId: "show-1", visitor: VISITOR_A, runningForMs: 56 * SECOND }], null,
+      T0 + 60 * SECOND, T0 + 60 * SECOND);
+    // The show ends at T0 + 119.5 s. The report asked at T0 + 120 s and read at T0 + 120.5 s no longer lists it.
+    store.applyReportedShows([], null, T0 + 120.5 * SECOND, T0 + 120 * SECOND);
+    const first = known(store, T0 + 121 * SECOND);
+    // One asked at T0 + 119 s, answered then with the show running, read at T0 + 121.5 s: the show runs again until the
+    // next report. Before the fix it was known to run only until T0 + 119 s then: 1.5 s taken back.
+    store.applyReportedShows([{ showId: "show-1", visitor: VISITOR_A, runningForMs: 115 * SECOND }], null,
+      T0 + 121.5 * SECOND, T0 + 119 * SECOND);
+    const reopened = known(store, T0 + 122 * SECOND);
+    // The next report (T0 + 180 s) no longer lists it: it ends then.
+    store.applyReportedShows([], null, T0 + 180 * SECOND, T0 + 180 * SECOND);
+    expect({ first, reopened, later: known(store, T0 + 181 * SECOND) })
+      .toEqual({ first: 116.5 * SECOND, reopened: 116.5 * SECOND, later: 176 * SECOND });
+  });
+
+  it("counts an ended show's end in full once a report asked after that end no longer lists the show, and not before", () => {
+    const store = newStore();
+    store.countShow("show-1", VISITOR_A, T0 + 4 * SECOND);
+    // Asked at T0 + 64 s, answered at once (the show ended 4 s ago, after 56 s), read at T0 + 66 s: the show ended at
+    // T0 + 62 s by the answer, and is known to run until T0 + 60 s.
+    store.applyReportedShows([], [{ showId: "show-1", visitor: VISITOR_A, ranForMs: 56 * SECOND, endedForMs: 4 * SECOND }],
+      T0 + 66 * SECOND, T0 + 64 * SECOND);
+    const at = (ms: number) => ({ known: known(store, ms), counted: store.visitorShowMsToday(VISITOR_A, ms) });
+    const first = at(T0 + 67 * SECOND);
+    // A stats report asked at T0 + 3 s, before the show existed, and read now, lists no show: that says nothing of its end.
+    store.applyReportedShows([], [], T0 + 68 * SECOND, T0 + 3 * SECOND);
+    const stale = at(T0 + 69 * SECOND);
+    // The engine lists a show for 10 minutes after its end: the report asked at T0 + 670 s no longer lists it, and no
+    // later report moves its end.
+    store.applyReportedShows([], [], T0 + 671 * SECOND, T0 + 670 * SECOND);
+    expect({ first, stale, forgotten: at(T0 + 672 * SECOND) }).toEqual({
+      first: { known: 56 * SECOND, counted: 58 * SECOND },
+      stale: { known: 56 * SECOND, counted: 58 * SECOND },
+      forgotten: { known: 58 * SECOND, counted: 58 * SECOND },
     });
   });
 });

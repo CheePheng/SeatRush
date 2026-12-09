@@ -120,9 +120,11 @@ export class HostStore {
   // Shows counted for visitors (D25).
 
   /**
-   * Counts a show the engine created for a visitor (its `201`, not a replay). `wakeEndedMs` is the end of its
-   * container's awake interval when the `201` is read after the container exited (M6's review): the show ended
-   * by then, so it is counted with no show time rather than as running for good.
+   * Counts a show the engine created for a visitor, from its `201`'s arrival: a new show, or the replay of one whose
+   * answer was lost (since M6's third review; a show counted already is not counted again). `wakeEndedMs` is the end of
+   * its container's awake interval when the `201` is read after the container exited (M6's review): the show ended by
+   * then, so it is counted with no show time rather than as running for good. Its `seen_ms` is its start, so it adds no
+   * known time (`applyReportedShows`) until a report asked later lists it.
    */
   countShow(showId: string, visitor: string, now: number, wakeEndedMs: number | null = null): void {
     this.sql.exec(
@@ -141,9 +143,22 @@ export class HostStore {
    * minutes of them), unless it was counted at or after `askedAt`: the report may have been answered before that
    * show existed (M6's review). Returns how many shows ended.
    *
-   * `seen_ms` (since M6's fifth review): the latest moment the object knows the show was running, its `201`'s
-   * arrival or the asking of a report that listed it running. The engine answered that report later, with the show
-   * still running if it existed by then, so whatever end a later report gives it is no earlier.
+   * `seen_ms`: up to when the show's time is known, which no later report can take back (M6's fifth review; as fixed
+   * after its sixth). The engine answered the report at some moment between `askedAt` and `now`, and gave its times as
+   * durations back from that moment; so `now` less a duration is late by the time the answer took to arrive, and a later
+   * report whose answer came back sooner gives an earlier time. `seen_ms` therefore comes from the asking, never from
+   * an answer's arrival: a show listed running ran until `askedAt` at least (the engine answered later, with the show
+   * running), and a show listed as ended ran until `askedAt - endedForMs` at least (it ended no sooner, since the answer
+   * came after the asking). The end written from an ended listing, `now - endedForMs`, is later than the engine's end by
+   * the answer's time, and a later report whose answer came back sooner moves it earlier, but never below `seen_ms`: no
+   * end written here is earlier, so a report answered before an end but read after it does not move it (in development,
+   * nor does the next wake's report: the engine runs on through a stop the object believes in). An end counts in full
+   * once no later report can move it: a show still open that a report no longer lists (above); an ended show that a
+   * report asked after its end no longer lists, when the engine lists ended shows (it lists every show that ended in its
+   * last 10 minutes, so it has forgotten this one, or the report is another container's); and every show at the
+   * container's exit (`endRunningShows`). Since M6's fifth review until its sixth, an ended show counted in full as
+   * known and a show first learned from the ended list was known to run until the answer's arrival, so a later report
+   * took back known time, and a visitor told 00:00 UTC was let through at the next report.
    */
   applyReportedShows(running: readonly RunningShowFacts[], ended: readonly EndedShowFacts[] | null, now: number,
     askedAt: number): number {
@@ -163,27 +178,45 @@ export class HostStore {
       if (show.visitor === null) continue;
       listed.add(show.showId);
       const endedMs = now - show.endedForMs;
+      const ranUntil = askedAt - show.endedForMs;
       const known = this.rows("SELECT ended_ms FROM visitor_shows WHERE show_id = ?", show.showId)[0];
       if (known === undefined) {
         this.sql.exec("INSERT INTO visitor_shows (show_id, visitor, started_ms, ended_ms, seen_ms) VALUES (?, ?, ?, ?, ?)",
-          show.showId, show.visitor, endedMs - show.ranForMs, endedMs, now);
+          show.showId, show.visitor, endedMs - show.ranForMs, endedMs, ranUntil);
         endedCount++;
-      } else if (known.ended_ms === null || num(known.ended_ms) > endedMs) {
+        continue;
+      }
+      this.sql.exec("UPDATE visitor_shows SET seen_ms = MAX(seen_ms, ?) WHERE show_id = ?", ranUntil, show.showId);
+      if (known.ended_ms === null || num(known.ended_ms) > endedMs) {
         if (known.ended_ms === null) endedCount++;
-        this.sql.exec("UPDATE visitor_shows SET ended_ms = MAX(started_ms, ?) WHERE show_id = ?", endedMs, show.showId);
+        this.sql.exec("UPDATE visitor_shows SET ended_ms = MAX(started_ms, seen_ms, ?) WHERE show_id = ?", endedMs,
+          show.showId);
       }
     }
     for (const [showId, startedMs] of open) {
       if (listed.has(showId) || startedMs >= askedAt) continue;
-      this.sql.exec("UPDATE visitor_shows SET ended_ms = ? WHERE show_id = ?", now, showId);
+      this.sql.exec("UPDATE visitor_shows SET ended_ms = ?, seen_ms = ? WHERE show_id = ?", now, now, showId);
       endedCount++;
+    }
+    if (ended !== null) {
+      for (const row of this.rows("SELECT show_id FROM visitor_shows WHERE seen_ms < ended_ms AND ended_ms <= ?",
+        askedAt)) {
+        if (!listed.has(String(row.show_id))) {
+          this.sql.exec("UPDATE visitor_shows SET seen_ms = ended_ms WHERE show_id = ?", row.show_id);
+        }
+      }
     }
     return endedCount;
   }
 
-  /** The container has stopped: every show still running ended then. */
+  /**
+   * The container has stopped: every show still running ended then. From now on every show's end counts in full
+   * (`seen_ms` is its end): no report of that container is read after its exit (`readReport`), and in development, where
+   * the engine runs on through a stop the object believes in, the next wake's report moves no end below `seen_ms`.
+   */
   endRunningShows(endedMs: number): void {
     this.sql.exec("UPDATE visitor_shows SET ended_ms = MAX(?, started_ms) WHERE ended_ms IS NULL", endedMs);
+    this.sql.exec("UPDATE visitor_shows SET seen_ms = ended_ms WHERE seen_ms <> ended_ms");
   }
 
   /** The start times of a visitor's shows since `sinceMs`, oldest first. */
@@ -204,9 +237,11 @@ export class HostStore {
   }
 
   /**
-   * The part of `visitorShowMsToday` that no later report can take back (M6's fifth review): a show still open counts
-   * only up to the latest moment it is known to have run (`seen_ms`), since the engine may have ended it since, and its
-   * next report then gives the end. An ended show counts in full, as there.
+   * The part of `visitorShowMsToday` that no later report can take back (M6's fifth review): each show counts only up to
+   * `seen_ms`, up to when its time is known (`applyReportedShows`). A show still open may have ended since, and the next
+   * report gives the end; a show ended by a report may have ended sooner than the end its answer gave, and a report that
+   * comes back sooner moves it (an ended show counted in full here until M6's sixth review). Every end that no report
+   * moves (the container's exit, a show no report lists any more) counts in full, as `seen_ms` is that end.
    */
   visitorKnownShowMsToday(visitor: string, now: number): number {
     let total = 0;
@@ -214,8 +249,8 @@ export class HostStore {
       "SELECT started_ms, ended_ms, seen_ms FROM visitor_shows WHERE visitor = ? AND (ended_ms IS NULL OR ended_ms > ?)",
       visitor, dayStartMs(now))) {
       const started = num(row.started_ms);
-      const until = row.ended_ms === null ? Math.max(started, Math.min(num(row.seen_ms), now)) : num(row.ended_ms);
-      total += overlapToday(started, until, now);
+      const end = row.ended_ms === null ? now : num(row.ended_ms);
+      total += overlapToday(started, Math.max(started, Math.min(num(row.seen_ms), end)), now);
     }
     return total;
   }

@@ -811,7 +811,11 @@ export class EngineHost extends DurableObject<Env> {
    * a minute (or 00:00 UTC, if sooner). Since M6's fifth review that time counts a show still open only up to when it was
    * last known to run: the engine may have ended it since, which the alarm's next report says, and until then the object
    * counts it as running. A visitor who finished a show near their 30 minutes and tapped Play again before that report
-   * was told 00:00 UTC, though a Join after it got 201.
+   * was told 00:00 UTC, though a Join after it got 201. Since its sixth review an ended show too counts only up to when
+   * it is known to have run, taken from the asking of reports, never from an answer's arrival
+   * (`HostStore.applyReportedShows`), since a report whose answer comes back sooner can move its end earlier. Until that
+   * end is final, it is known to run until a little before it (by the report's round trip), so a visitor whose count
+   * passes 30 minutes by less than that is told a minute at each try meanwhile.
    */
   private visitorLimit(visitor: string, key: string, now: number): Response | null {
     const starts = this.store.visitorShowStarts(visitor, now - TIME.HOUR);

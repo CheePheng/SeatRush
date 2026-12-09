@@ -543,9 +543,10 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   show was made (Section 9, Joins whose answer was lost). Since M6's fourth review a refusal's
   `Retry-After`, and the day's `reopensAt`, is the earliest the refusal may end: a minute at most
   when such requests tip the count, and (since its fifth review) when the day's count reaches 30
-  minutes only with a show's time since the object last knew it ran, which the next engine report
-  may take back; so a retry then may meet a second `429` that gives the counted shows' time
-  (Section 9).
+  minutes only with show time that a later engine report may take back: a show's time since the
+  object last knew it ran, known from the asking of reports and never from an answer's arrival
+  (since its sixth review); so a retry then may meet a second `429` that gives the counted shows'
+  time, or, in one corner, a minute again (Section 9).
 
 ## 6. Engine rules and how each guarantee is enforced
 
@@ -587,8 +588,12 @@ limits, away and quiet are M5's):
   the queue: it waits for the doors, shuffles the waiting room, lets arrivals join, admits through
   the gate, ends turns that ran out, follows the visitor's hold as the database has it (below),
   keeps the bots' snapshot (6.5), stops the bots, and ends the show. It looks when the gate's
-  next token or the next arrival is due, and otherwise 50 ms of show time after the last look began
-  (a tick, `LiveShow.TICK_MS`). A look's own work takes wall time, which during the visitor's
+  next token or the next arrival is due, at once when a crowd buyer waits to be placed ("HTTP
+  buyers" below), and otherwise 50 ms of show time after the last look began (a tick,
+  `LiveShow.TICK_MS`); an end asked for (`leave`, a new show: "Ending early" below) cuts the wait
+  short, and the show then ends with no further look. (Completed after M6's sixth review, which
+  also covered M4's changes: the crowd buyer and the end asked for were left out.) A look's own
+  work takes wall time, which during the visitor's
   fast-forward is 8 times as much show time, so looks can be further apart than a tick. On the
   seeded show (`InProcessShowTests`, three runs on 2026-12-06, 2,306 to 2,310 looks each), 46 to 49
   looks a run came more than 50 ms after the last at speed 1, at most 51 or 52 ms, and 55 to 57 at
@@ -671,13 +676,17 @@ with the shipped limits, and a live run on the dev engine repeated them in real 
   on; otherwise it ends (`replaced`) and the new one takes its slot. (Ending it first would leave a
   visitor of a full server with no show at all.) The engine report's `runningShows`, which idleness
   reads, counts every show until its check is done (Section 9).
-- Ending early: `leave` (`visitor_left`), a new show (`replaced`) and the quiet rule (`quiet`). The
-  end is set under the show's lock; from then on the gate admits nobody, every action answers
-  `show_ended`, and the conductor ends the show at its next look (or at once while it waits for the
-  doors). So the admissions made by then are those made "before the bots stopped" of 6.6, and a
-  visitor who leaves the queue (outcome `left`) is never counted as passed over. A show that ends
-  before its doors open reports `durationWallMs` and `durationShowMs` 0 (found in M5: a show replaced
-  at once reported `durationShowMs: -3000`).
+- Ending early: `leave` (`visitor_left`), a new show (`replaced`) and the quiet rule (`quiet`).
+  `leave` and a new show set the end under the show's lock; from then on the gate admits nobody,
+  every action answers `show_ended`, and the conductor ends the show as soon as it sees the end: at
+  once if it was waiting, for the doors or for its next look (setting the end wakes it), or else
+  when the look under way is done, with no further look. The quiet rule is the conductor's own: the
+  look that finds the page quiet ends the show. So the admissions made by then are those made
+  "before the bots stopped" of 6.6, and a visitor who leaves the queue (outcome `left`) is never
+  counted as passed over. A show that ends before its doors open reports `durationWallMs` and
+  `durationShowMs` 0 (found in M5: a show replaced at once reported `durationShowMs: -3000`).
+  (Corrected after M6's sixth review, which also covered M4's changes: this said the conductor ends
+  the show "at its next look", and counted the quiet rule among the ends set under the lock.)
 - Quiet (D21). Only a show created through the API watches its page (`LiveShow.watchPolls`); the
   in-process shows of M4's tests have none, and some move their clocks minutes on. A poll is
   `GET /state`. The show ends `quiet` 60 s (wall time) after the last poll; while the page has said it
@@ -1744,7 +1753,18 @@ health and nothing else):
 - Each visitor's shows, as fixed after M6's review. A show runs from the `201`'s arrival to the
   engine's end of it (`endedShows`); a show the object never counted is added from the report's own
   times; an engine that lists no ended shows (an old container during a deploy) has a show ended at
-  the first report that no longer lists it, as before. A report does not end a show the object
+  the first report that no longer lists it, as before. A report's times are durations back from when
+  the engine answered, so the end it gives (its arrival less `endedForMs`) is late by the time the
+  answer took to arrive, milliseconds as a rule and at most the management port's 5 s; a later report
+  whose answer came back sooner moves it earlier, but never below the time the object knows the show
+  ran (the `Retry-After` bullet below). An end is final once no later report can move it: a show
+  still open that a report no longer lists; an ended show that a report asked after its end no
+  longer lists, when the engine lists ended shows (it lists every show that ended in its last 10
+  minutes, so it has forgotten this one, or the report is another container's); and every show when
+  its container exits (no report of that container is read after the exit). (Changed after M6's
+  sixth review: a report answered before such an end but read after it moved it earlier, and in
+  development so did the next wake's report, since the engine runs on through a stop the object
+  believes in.) A report does not end a show the object
   counted at or after the moment it asked for that report, which may predate the show. A `201` read
   after its container exited (a crash, or a stop the engine finished the request through: Spring
   Boot 4.2 shuts down gracefully by default) counts as a show of that hour, ended with its container:
@@ -1778,23 +1798,40 @@ health and nothing else):
   engine has ended still counts as running: the object learns a show's end from the alarm's next
   report, so a visitor near their 30 minutes who finishes a show and taps Play again before it can
   be refused, and a Join after it is let through (both described since M6's fifth review; the
-  refusal's `Retry-After` below says when to try again).
+  refusal's `Retry-After` below says when to try again). And it is stricter by up to about a minute
+  when a report answered before a show's end is read after the report that ended it (the alarm's
+  report and a refresh of the stats copy can arrive in either order): the show counts as running
+  again until the next report, which ends it again (an engine that lists no ended shows has it ended
+  then, about a minute late, for good; described since M6's sixth review).
 - A refusal's `Retry-After` is the earliest the refusal may end (changed after M6's fourth review).
   With the counted shows alone at the limit, it is when the oldest of them leaves the hour. For the
-  day it is 00:00 UTC once the show time no report can take back uses up the 30 minutes: the shows
-  that ended, and each show still open up to the latest moment the object knows it ran (its
-  `201`'s arrival, or the asking of a report that listed it running; the engine answered that report
-  later, so whatever end a later report gives the show is no earlier). When Joins not counted yet
-  (on their way, or lost) tip the count, or an open show's time since then does, the object learns
+  day it is 00:00 UTC once the show time no report can take back uses up the 30 minutes: each show up
+  to the latest moment the object knows it ran, taken from the asking of reports, never from an
+  answer's arrival (the engine answered some time after it was asked, and gave its times as
+  durations back from then). A show a report listed running ran until that report was asked for; one
+  a report listed as ended ran until that asking less the time since its end, since it ended no
+  sooner; and a final end (above) counts in full. When Joins not counted yet (on their way, or lost)
+  tip the count, or a show's time after the moment the object knows it ran does, the object learns
   within about a minute (a report the alarm asks for, a minute apart while awake; a Join on its way
   is answered within 30 s) whether they made shows and when the show ended, so it is a minute at
   most (for the hour, sooner if a counted show leaves it first; for the day, 00:00 UTC if sooner),
   and the day's `reopensAt` is that same time. A retry then is let through, or told the counted
-  shows' time. It gave that time even then: up to an hour, or until 00:00 UTC, for a refusal that a
-  lost Join that made no show kept for about a minute. Changed again after M6's fifth review: the
-  day's 00:00 UTC rested on the show time counted up to now, which counts a show the engine has
-  ended as running until the next report, so a visitor who finished a show near their 30 minutes
-  and tapped Play again before that report was told 00:00 UTC, and a Join after it got `201`.
+  shows' time, but for one corner: an ended show is known to run until a little before its counted
+  end, by up to the round trip of the report that gave the end (milliseconds as a rule, at most 5 s),
+  so a visitor whose count passes 30 minutes by less than that is told a minute at each try until
+  that end is final: about 10 minutes after it while the engine runs, or at the container's exit,
+  which the idle stop brings 5 minutes after the last show if no other runs. It gave the counted
+  shows' time even then: up to an hour, or until 00:00 UTC, for a refusal that a lost Join that made
+  no show kept for about a minute. Changed again after M6's fifth review: the day's 00:00 UTC rested
+  on the show time counted up to now, which counts a show the engine has ended as running until the
+  next report, so a visitor who finished a show near their 30 minutes and tapped Play again before
+  that report was told 00:00 UTC, and a Join after it got `201`. Changed again after M6's sixth
+  review: an ended show counted in full, though a report whose answer came back sooner can move its
+  end earlier, and a show first learned from the ended list was marked as known to run until that
+  answer's arrival, after its end, which counted once a stale report re-opened the show; in both, a
+  visitor told 00:00 UTC was let through at the next report. The minute corner above is the cost of
+  that fix; without an ended show's end made final (forgotten by the engine, or at the exit) it
+  would last until 00:00 UTC.
 
 ### What the visitor sees meanwhile
 
@@ -1841,7 +1878,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
 | Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
-| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and the day's count is stricter, for seconds to about a minute, while that Join counts its show's time twice and while a show the engine has ended counts as running until the next report); burst limits below (approximate) | Durable Object, Worker |
+| Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and the day's count is stricter, for seconds to about a minute, while that Join counts its show's time twice, while a show the engine has ended counts as running until the next report, and while a stale report re-opens an ended show until the next one (with an engine that lists no ended shows, by up to about a minute for good); a show's end, from a report, is late by the answer's time, milliseconds as a rule); burst limits below (approximate) | Durable Object, Worker |
 | No outbound internet | `enableInternet: false` | `start()` |
 | Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.jsonc` |
 | Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |
@@ -2400,7 +2437,17 @@ still made on time without a read, the day's refusal for a show the last report 
 minute before that report, 00:00 UTC after it), a show known to run until its report was asked for
 (not answered) and never earlier than already known, and the two branches of the fourth review's
 `Retry-After` rule that no test held (the hour's sooner end when a counted show leaves it, and the
-day's minute capped at 00:00 UTC).
+day's minute capped at 00:00 UTC). Added in M6's sixth review: `ReviewKnownTimeFromArrival` (the
+reviewer's four tests: a show whose end came in a slow answer, and a lost Join's show first learned
+from the ended list and re-opened by a stale report, each told 00:00 UTC and then let through, and
+the known time of each never taken back) and, in `engine-host`, an ended show known to run until the
+asking less the time since its end, then pinned by a later report (a minute, then 00:00 UTC); a show
+its container's exit ended counting in full, before and after another container's first report; an
+ended show's end made final by the exit (a minute before it, 00:00 UTC after); the end a stop gave a
+show kept against the next wake's report in development; and, on the store, a show's final end and
+known time kept against a report answered before them and read after them (an ended listing; a
+running one that re-opens the show), and an ended show's end made final by the first report asked
+after it that no longer lists the show, not by one asked before.
 
 ### Load test (D33, D34)
 

@@ -1,8 +1,7 @@
 # TASKS
 
-Last updated: 2026-12-06 (the two should-fix and two minor problems of M6's fifth review fixed,
-under "Fifth review of M6"; M4's third review recorded and its three minor problems fixed, under
-"Third review of M4"; M7 next).
+Last updated: 2026-12-09 (the should-fix and the minor problem of M6's sixth review, which also
+covered M4's changes, fixed, under "Sixth review of M6"; M7 next).
 
 ## Status
 
@@ -375,14 +374,19 @@ under "Fifth review of M6"; M4's third review recorded and its three minor probl
   running); else a minute at most, as when Joins not counted yet tip the count. Before, it counted
   a show the engine had ended as running until the next report. (The review's suggestion, a minute
   whenever a counted show is open, would tell a visitor whose known time already uses up the day a
-  minute, again and again.) The two branches have tests, and `ARCHITECTURE.md` Sections 5, 9, 10
-  and 12 describe the day's inexact cases as well as the hour's (details under "Fifth review of
-  M6"). The review's two tests are committed as written, with 8 new ones; on 6bd0d2e's `worker/src`
-  8 of the 166 Vitest tests fail, and each of 10 removals (the fix's parts, and the two branches)
-  fails at least the test written for it. All of M6's "Done when" checks were run again: 166 Vitest
-  tests passed (the engine did not change); through `wrangler dev`, `play.mjs` played a whole show
-  (the dev engine again on 18080), the idle stop came 5 minutes after the show's end, and the log
-  check with the object's own hash found none of the 8 values. Next: M7.
+  minute, again and again.) (Added after M6's sixth review: not in two corners, where time it
+  counted as known could still be taken back: an ended show counted in full, though a report whose
+  answer came back sooner moves its end earlier, and a lost Join's show first learned from the
+  ended list was known to run until that answer's arrival, which counted once a stale report
+  re-opened it; see "Sixth review of M6", fixed since.) The two branches have tests, and
+  `ARCHITECTURE.md` Sections 5, 9, 10 and 12 describe the day's inexact cases as well as the hour's
+  (details under "Fifth review of M6"). The review's two tests are committed as written, with 8 new
+  ones; on 6bd0d2e's `worker/src` 8 of the 166 Vitest tests fail, and each of 10 removals (the
+  fix's parts, and the two branches) fails at least the test written for it. All of M6's "Done
+  when" checks were run again: 166 Vitest tests passed (the engine did not change); through
+  `wrangler dev`, `play.mjs` played a whole show (the dev engine again on 18080), the idle stop came
+  5 minutes after the show's end, and the log check with the object's own hash found none of the 8
+  values. Next: M7.
 - 2026-12-06: M4's third review recorded, and its three minor problems fixed (details under "Third
   review of M4"). The review (on a4ec44c, 4 Dec) passed M4 and found no false number here, but
   reported three minor problems that no session had recorded: sentences that said the conductor
@@ -402,6 +406,35 @@ under "Fifth review of M6"; M4's third review recorded and its three minor probl
   the test of a payment from the queue, which hung on its break at first, now fails it in 10 s. All
   of M4's "Done when" checks passed again in a clean verify: 256 tests and 1 integration test, 0
   failures. Next: M7.
+- 2026-12-09: M6 reviewed a sixth time (on c15e4b9, 2026-12-07), with M4's changes of 2026-12-06:
+  passed both, with one should-fix and one minor problem, both fixed now (details under "Sixth
+  review of M6"). Each was reproduced on c15e4b9 first; the review's four tests failed with its
+  values. Two times on the store's path for ended shows came from an answer's arrival, where the
+  day's refusal needs the asking: an ended show counted in full, though a later report whose answer
+  came back sooner moves its end earlier, and a lost Join's show first learned from the ended list
+  was known to run until that answer's arrival, which counted once a stale report re-opened it. So
+  a visitor was told 00:00 UTC (`Retry-After` 57530 and 57535 in the review's tests), and the next
+  report let them through. Now the object's known time comes from the asking of reports only: a
+  show listed as ended ran until that asking less the time since its end, no end is written below
+  the known time, and an end that no later report can move is final (a show no report lists any
+  more, an ended show that a report asked after its end no longer lists, and every show at its
+  container's exit). Looking for the same flaw found three more corners, each now with a test: an
+  end that no later report should move, moved earlier by a stale report; in development, the next
+  wake's report moving the end a stop gave a show; and, from the first fix, an ended show known to
+  run until a little before its counted end (by the report's round trip), where a retry is now
+  told a minute until that end is final, about 10 minutes after it while the engine runs, or at the
+  container's exit. The minor: 6.1's look sentence and `LiveShow.TICK_MS`'s Javadoc now say that a
+  crowd buyer waiting to be placed brings the look at once, and that an end asked for cuts the
+  wait, with no further look (`endRequested`'s Javadoc and 6.1's "Ending early" said "at its next
+  look"); Javadoc only. The review's four tests are committed as written, with 7 new ones; on
+  c15e4b9's `worker/src` 10 of the 177 Vitest tests fail, and each of 9 removals of the fix's parts
+  fails at least the test written for it. The untrue sentences are marked or corrected (this
+  file's entry of 2026-12-06 above, the fifth review's fix 2, the third review of M4's fix 1, the
+  store's Javadoc), and `ARCHITECTURE.md` Sections 5, 6.1, 9, 10 and 12 say what changed and why.
+  All of M6's "Done when" checks were run again: 177 Vitest tests passed; the engine's clean verify
+  passed (256 tests and 1 integration test, 0 failures); through `wrangler dev`, `play.mjs` played
+  a whole show (the dev engine again on 18080), the idle stop came 5 minutes after the show's end,
+  and the log check with the object's own hash found none of the 8 values. Next: M7.
 
 ### Verified in M6
 
@@ -1386,7 +1419,12 @@ Fixed:
    is now when it was asked for, and never earlier than already stored, since the alarm's report and
    a stats refresh can be answered out of order. Not the review's suggestion as it stands: with a
    minute whenever a counted show is open, a visitor whose known time already uses up the day, and
-   who is still playing, would be told a minute, again and again, until the show ends.
+   who is still playing, would be told a minute, again and again, until the show ends. (Added after
+   M6's sixth review: "the shows that ended" were not all known in full, and "whatever end a later
+   report gives the show is no earlier" held only for a show seen running: an ended show's end comes
+   from the answer's arrival, and a report whose answer came back sooner moves it earlier; a show
+   first learned from the ended list was marked seen at that answer's arrival, after its end, which
+   counted once a stale report re-opened it. See "Sixth review of M6", item 1, fixed since.)
 3. Tests for the two branches (below), each failing with its branch removed.
 4. `ARCHITECTURE.md` Section 9 ("Joins whose answer was lost") describes the day's two stricter
    cases, and Section 10's row names them.
@@ -1505,6 +1543,234 @@ it is committed with this round; the engine did not change:
   17:50:20 nothing answered on 8787, 18080, 8081, 8090 or 8080 (Node `fetch`). The two folders this
   run's `wrangler dev` made under `.wrangler/tmp`, and its PostgreSQL's data folder, were removed.
 
+### Sixth review of M6 (2026-12-07): passed, with M4's changes; its two problems reproduced, then fixed
+
+An independent review of the clean-up round of 2026-12-06 (6bd0d2e to c15e4b9: 308015a closed
+M6's fifth review, cece27b and c15e4b9 M4's third) re-ran every "Done when" check of M6 and M4 on
+c15e4b9 and passed both milestones. It reported, all as recorded here: the engine's clean verify,
+256 tests and 1 integration test, 0 failures; 166 Vitest tests; `play.mjs` ok; the idle stop
+300.012 s after the show's end; the log check, none of the 8 values; the dry run, 69.48 KiB. The
+round's claims held: 8 of the 166 tests fail on 6bd0d2e's `worker/src`, and each of M6's 10
+removals and M4's 11 breaks fails its tests, as did 4 breaks of the reviewer's own. No must-fix;
+one should-fix (M6, the Worker's store) and one minor (in M4's changes), both fixed here in one
+round, which the 5-hour usage limit stopped on 2026-12-07 at about 02:12 and which went on on
+2026-12-09. Its tests, `worker/test/ReviewKnownTimeFromArrival.test.ts`, are committed as written.
+The review's logs and scratch files are under `.tools/` (`vcu1-*`); this round's are `.tools/cu2-*`.
+
+1. Should-fix: two times on `applyReportedShows`' ended path came from the answer's arrival
+   (`now`), where the fifth review's fix 2 needs the asking. (a) An ended show's end is
+   `now - endedForMs`, late by the time the answer took to arrive; a later report whose answer came
+   back sooner moved it earlier, and as an ended show counted in full as known, that took back
+   known show time. (b) A show first learned from the ended list (a lost Join's show) was stored as
+   seen at that answer's arrival, after its end; a stats refresh asked before the end and read after
+   the alarm's report re-opened it (`ended_ms` NULL, `seen_ms` kept at the `MAX`), and it then
+   counted as known to run until that arrival. In both a visitor whose true show time today is
+   under 30 minutes was told `Retry-After` of about 57,500 s and `reopensAt` 00:00 UTC, and the next
+   report let them through. The review's tests: a slow answer (29 min 56 s true, 30 min 0.5 s
+   "known": `Retry-After` 57530, then `201` at T0 + 130 s); a lost Join's show re-opened (29 min
+   57.2 s true, 30 min 2 s "known": 57535, then `201` at T0 + 125 s); and two store tests (known
+   60500 ms, then 56000 ms; 60000 ms, then 55200 ms). It made untrue, in this corner, this file's
+   Status entry of 2026-12-06 and the fifth review's fix 2, `ARCHITECTURE.md` Section 9 ("whatever
+   end a later report gives the show is no earlier") and the Javadoc of `visitorKnownShowMsToday`.
+   An answer's time bounds it (the management port's 5 s at most), so it is rare. Rated should-fix,
+   as the fifth review rated that symptom; must-fix if a claim untrue in a corner counts as a false
+   claim here.
+2. Minor: the look sentences that M4's third review rewrote left out two things that make the
+   conductor look sooner. `ARCHITECTURE.md` 6.1 ("It looks when the gate's next token or the next
+   arrival is due, and otherwise 50 ms of show time after the last look began") and the Javadoc of
+   `LiveShow.TICK_MS` ("or sooner if the gate's next token or the next arrival is due"): its wait
+   also ends at once when a crowd buyer waits to be placed (`joinsWaiting`; 6.1's "HTTP buyers"
+   says a join wakes the conductor at once), and when an end is asked for (the show then ends with
+   no further look). No guarantee rests on them.
+
+Reproduced on c15e4b9 (times +08:00; logs `.tools/cu2-*`). Item 1: on 2026-12-07 at 02:05:59, the
+review's file alone, 4 tests, 4 failed with its values (`Retry-After` 57530 and 57535 with
+`reopensAt` 2026-12-05T00:00:00.000Z; known 60500 then 56000 ms, and 60000 then 55200 ms). Item 2,
+by reading c15e4b9: the Javadoc (`LiveShow.java`, lines 244 to 251) and 6.1 (lines 589 to 591)
+against the wait (lines 1505 and 1506: `awaitShowTime(nextLook(now), () -> this.ending ||
+this.endRequested != null || this.joinsWaiting)`), `ShowClock.awaitShowTime`, which looks at its
+stop before it waits, and the loop, which ends when an end cut the wait. The Javadoc of
+`endRequested` and 6.1's "Ending early" (M5) said the conductor ends the show "at its next look",
+untrue for the same reason.
+
+The same flaw was looked for wherever the object treats a time as known, and in every read that a
+later read can move. Three more cases, each reproduced by a new test (below):
+
+- An end that no later report should move was moved earlier. A show that a report no longer listed
+  ended then (as when the engine lists no ended shows, or its 10 minutes of them have passed), but
+  a report answered before that one and read after it listed the show as ended earlier: known and
+  counted 659 s, then 60.5 s. With an engine that lists no ended shows, such a stale report listing
+  the show running re-opened it with less known time than before (116.5 s, then 115 s).
+- In development the engine runs on through a stop the object believes in, so the next wake's
+  report listed a show that the stop had ended, with its earlier end: a visitor told 00:00 UTC then
+  got `201` (the show's end moved from T0 + 180 s to T0 + 30 s).
+- Not in c15e4b9 but in this round's first fix: with an ended show known only from the asking, its
+  known time stays short of its counted end by the round trip of the report that gave the end, so a
+  visitor whose count passes 30 minutes by less than that would be told a minute at each try, until
+  00:00 UTC.
+
+No other: a show's start (the `201`'s arrival, or a report's arrival less its running time) is
+never moved by a later report; the stats copy's times are shown, not counted; the hour's
+`Retry-After` comes from the counted starts; and the copy's projected idle stop and a failed
+report's time err late, which only puts a stop or the next read off.
+
+Fixed:
+
+1. `worker/src/host-store.ts`, `applyReportedShows` and `endRunningShows`: `seen_ms`, up to when a
+   show's time is known, comes from the asking of reports only. A show listed running ran until the
+   report was asked for (as since the fifth review); one listed as ended ran until that asking less
+   `endedForMs` (it ended no sooner), a show first learned from the ended list too.
+   `visitorKnownShowMsToday` counts every show up to `seen_ms`, an ended one included. No end is
+   written earlier than `seen_ms` (`MAX(started_ms, seen_ms, ...)`): a later report whose answer
+   came back sooner still moves an end earlier, but takes back no known time. An end that no later
+   report can move is final (`seen_ms` is the end): a show still open that a report no longer lists;
+   an ended show that a report asked after its end no longer lists, when the engine lists ended
+   shows (it lists each for 10 minutes after its end; a report asked before that end says nothing
+   of it); and every show at its container's exit (no report of that container is read after it,
+   and in development the next wake's report then moves no end). The review's candidate (a show
+   listed as ended known until the asking less `endedForMs`, at the `MAX`, and ends no report can
+   move counted in full) is the first part; the final ends of ended shows close the third case
+   above, which it would leave until 00:00 UTC: in that corner a retry is now told a minute until
+   the show's end is final, about 10 minutes after it while the engine runs, or at the container's
+   exit (the idle stop comes 5 minutes after the last show if no other runs). `countShow`'s Javadoc
+   no longer says that a replay is not counted (it is, since M6's third review).
+2. `LiveShow`, the Javadoc of `TICK_MS` (a crowd buyer waiting to be placed brings the look at
+   once; an end asked for cuts the wait, and the show ends with no further look) and of
+   `endRequested` (the show ends as soon as the conductor sees it: at once if it was waiting, for
+   the doors or the next look, or else when the look under way is done); `ARCHITECTURE.md` 6.1, the
+   conductor's look and M5's "Ending early", which also counted the quiet rule among the ends set
+   under the show's lock (the conductor finds a quiet page at a look). Javadoc only: the engine's
+   code did not change.
+3. The sentences: this file's Status entry of 2026-12-06 and the fifth review's fix 2 (marked), the
+   third review of M4's fix 1 (marked: its "Each sentence now says what the code does" did not hold
+   for these two), `ARCHITECTURE.md` Sections 5, 9, 10 and 12, the Javadoc of
+   `visitorKnownShowMsToday`, `applyReportedShows`, `endRunningShows` and `countShow`, and of
+   `visitorLimit` (`engine-host.ts`), and "Found in M6"'s note for M10.
+
+`ARCHITECTURE.md` says what changed and why: Section 9 (a show's end, late by the answer's time,
+moved by a sooner answer but never below the known time; the final ends; the day's stricter case of
+a stale report; the day's `Retry-After` from the asking, and its minute corner), Section 5 (As built
+in M6), Section 10's visitor limits and Section 12 (the Worker tests). D25 stays: the count is the
+same but in these corners, where an end is no longer moved below the known time (stricter, never
+looser); what changed is what the object treats as known, which decides the refusal's time.
+
+The tests: the review's four, kept as written and now committed; in `engine-host.test.ts`, under
+"the day's known show time from the askings of reports, never an answer's arrival (M6's sixth
+review)", 7 new ones: an ended show known to run until the asking less the time since its end, then
+pinned by the next report (a report asked at T0 + 64 s that reached the engine at T0 + 66 s, 6 s
+after the show's end: `Retry-After` 60 and `reopensAt` a minute away at 30 min 1 s counted and 29
+min 59 s known, then 00:00 UTC after the next report); a show its container's exit ended, counted
+in full (00:00 UTC at the crash, 30 min 3 s counted where the reports alone knew 29 min 57 s, and
+again after another container's first report); an ended show's end made final by the exit (a
+report answered at once and read 2 s later: a minute before the crash, 00:00 UTC after); the end a
+stop gave a show kept in development against the next wake's report (00:00 UTC before and after;
+the end T0 + 180 s); and three `HostStore` tests: a final end kept against a stale ended listing
+(659 s known and counted, before and after), the known time of a final end kept when a stale
+running listing re-opens the show (116.5 s, 116.5 s, then 176 s at the next report), and an ended
+show's end made final by a report asked after it that no longer lists the show, not by one asked
+before (56 s known and 58 s counted, the same after the stale report, then 58 s and 58 s).
+
+Before and after, on 2026-12-09 (all times +08:00; logs `.tools/cu2-*`):
+
+- On c15e4b9's `worker/src`, in a scratch copy with the working tree's tests
+  (`.tools/cu2-old-src.mjs`, 12:20:09, and again at 12:46:02 with the tests as committed, the same
+  result; the tree was not touched), 10 of the 177 failed: the
+  review's 4, with its values, and 6 of the 7 new ones, with the old code's values: `Retry-After`
+  57530 and 00:00 UTC where 60 and a minute away (the pinned end, and the exit's end of an ended
+  show); `201` where 00:00 UTC, and the show's end at T0 + 30 s where T0 + 180 s; 60.5 s known and
+  counted where 659 s; 115 s re-opened where 116.5 s; and 58 s known where 56 s, before and after
+  the stale report. The exit's end of an open show passes there: c15e4b9 counted every ended show
+  in full.
+- Each part of the fix removed alone in a scratch copy of the fixed code (`.tools/cu2-mutate.mjs`,
+  9 removals, started from 12:19:37 to 12:20:00, and again from 12:45:41 to 12:45:59 on the code
+  and tests as committed, the same counts): with none removed, 177 passed; each removal
+  failed at least the test written for it. A show first learned from the ended list seen at the
+  answer's arrival: 2 (the review's lost-Join tests); an ended listing raising no known time: 3; an
+  ended show known in full again: 5; a show no report lists any more, its end not final: 2; the
+  exit making no end final: 3; the exit making final only the shows it ends: 1; an ended show the
+  engine no longer lists, its end not final: 1; any report that does not list an ended show making
+  its end final, even one asked before that end: 1; ends allowed below `seen_ms`: 2.
+
+All of M6's "Done when" checks again, on the fixed code (2026-12-09). `worker/src` ran in them as
+this round commits it; the engine changed in its Javadoc only, and its clean verify ran too:
+
+- `npm test -- --reporter=default` from PowerShell, started 12:26:02.751: 14 test files, 177 tests
+  passed, Vitest's duration 2.05 s; then `npm run typecheck` (12:26:05): exit 0. The CPU lines (Node
+  v26.3.1, win32 x64): the dearest means `POST holds`, 0.328 ms CPU, and `POST /shows`, 0.284 ms
+  wall; the slowest single run 13.0 ms of wall time (an alarm), and the first request of the process
+  28.2 ms. The test files, typechecked with a scratch config like the third round's (12:26:20),
+  gave the same 7 errors of Node's and Workers' types as in the last round's re-run, none in this
+  round's code or in the review's test file.
+- `.\mvnw.cmd -B clean verify` after `. .\scripts\env.ps1`, 12:26:45.158 to 12:32:08.308: BUILD
+  SUCCESS, 256 tests and 1 integration test, 0 failures (Maven's total 05:20 min); no "terminating
+  connection" line, and at 12:32:35 no process named its PostgreSQL's data folder. Log
+  `.tools/cu2-verify-1.log`. As in M4's checks: the shuffle (master seed 20261204) chi-squared
+  367.63 with 360 degrees of freedom, p = 0.3793; 600 admissions in place order; the fast-forward's
+  360 admissions the same at both speeds, the last at 32,917 ms. The seeded show (seed 81273):
+  `sold_out`, sold 432 of 432; `secondTicketsRefused`, `seatLedgerMismatches`, `chargedTwice`,
+  `chargesWithoutTicketOrRefund`, `ticketsWithoutOneCharge` and `outOfOrderAdmissions` 0;
+  `checkComplete` true; 36,183 ms from creating the show to the checked result, peak heap in use
+  179 MiB. The concurrency test's five seeds: captured payments equal tickets (89, 93, 80, 87 and
+  85). The model test: the paying run's master seed 8659447615436717085 (300 sequences, every step
+  matched), the seat-only run's 213787226591108657 (1,000 sequences, 30,000 steps).
+- `node --test "scripts/tests/*.test.mjs"` (12:26:27): 25 tests, 25 passed.
+- `npx wrangler dev --help` (12:26:31): no option mentions containers or Docker.
+- 8787, 18080, 8081, 8090 and 8080 did not answer (12:25:57, Node `fetch`). The dev engine on 18080,
+  from a `.cmd` file under `.tools/` (started 12:32:45): "Tomcat started on ports 18080 (http), 8090
+  (http)", "Tomcat started on port 8081 (http)", "Started EngineApplication in 1.669 seconds";
+  readiness `UP` at 12:32:58.215.
+- `node scripts/make-headers.mjs --dev --out worker/dev-assets/_headers` (12:33:09), then
+  `WRANGLER_SEND_METRICS=false npx wrangler dev -c wrangler.dev.jsonc --var
+  ENGINE_URL:http://localhost:18080 --persist-to <a new folder under .tools/>` (started 12:33:14):
+  "Ready on http://127.0.0.1:8787", with the same bindings as in M6; `/api/v1/status` answered `200`
+  at 12:33:18.756.
+- The reach script (12:33:24): `GET /api/v1/status` `200` with `engine: "asleep"`; `POST
+  /api/v1/wake` `200 {"engine":"ready","prewake":true}`; `GET /api/v1/engine/stats` `200` with the
+  engine report's stats; a foreign `Origin` `403 forbidden_origin` on `/wake` and on `/shows`; `GET
+  /api/v1/test/crowds` `404`; `OPTIONS /api/v1/shows` `405` with `Allow: POST`.
+- `node scripts/play.mjs http://localhost:8787 --report http://localhost:8081 --secrets <file>`,
+  12:33:33.309 to 12:34:16.791: exit 0; `POST /shows -> 201 in 73 ms`; the first payment staged
+  (`202`), the retry `201` with the ticket, `chargeCount 1`, `recoveredFromTimeout true`, `settledBy
+  "retry"`; result `sold_out`, 432 of 432 sold, `secondTicketsRefused 0`, `chargedTwice 0`,
+  `checkComplete true`, `durationWallMs` 37958; all 10 checks "ok".
+- `node scripts/headers.mjs http://localhost:8787/` (12:34:24): `200` with the dev build's CSP, exit
+  0. On `/api/v1/status`: `cache-control: no-store`, `x-content-type-options: nosniff` and
+  `cross-origin-resource-policy: same-origin`, and no CSP (exit 1, as written).
+- `WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run` (12:34:49 to 12:34:54): as it is, exit
+  1, `game/dist` does not exist; with a temporary stand-in `game/dist` (the dev page and the
+  production `_headers`), exit 1, "The Docker CLI is needed to build the configured image before
+  deploying (even in dry-run mode)"; a temporary copy of the config without its `containers` block,
+  exit 0: "Total Upload: 72.95 KiB / gzip: 20.36 KiB" (69.48 KiB in the review's run; this round's
+  code), "--dry-run: exiting now." The stand-in and the copy were then deleted.
+- The object's own lines in `wrangler dev`'s output: "waking the engine (early wake)", "the engine
+  is ready, 10 ms after the start call", "a show ended (0 running)", "stopping the engine: no show
+  for 5 minutes" and "the engine has stopped (exited, stopped: no show for 5 minutes), awake 350 s"
+  (seen 12:39:14.511), with no request after the headers check. The play run's show started 8.633 s
+  after the reach script's early wake, so it ran in that wake. Its SQLite, read read-only at
+  12:34:30 and again after the stop (12:39:27): the one wake, from 12:33:24.812 (ready 10 ms later,
+  `show_ran` 1) to 12:39:14.457, `idle`, "exited", last seen by the alarm that stopped it at
+  12:39:14.453, 5 min 0.013 s after the visitor's show ended by its row; and the one visitor show,
+  from 12:33:33.445 (the `201`'s arrival) to 12:34:14.440. At the first read its end was
+  12:34:14.441 and it was known to run until 12:34:14.437, 4 ms short of that end (the round trip
+  of the report that gave it); a later report whose answer came back sooner moved the end to
+  12:34:14.440, 1 ms after the engine logged it (12:34:14.439), and the container's exit made that
+  end final (known until 12:34:14.440), as Section 9 now says.
+- `node scripts/check-log.mjs` with the object's own visitor hash (read from its SQLite) and with
+  `play.mjs`'s secrets, on the complete logs (12:40:07): `wrangler dev`'s output (91 lines searched)
+  and the dev engine's log (147 lines, ending with Maven's lines about the stop), none of the 8
+  values. A scratch copy of the engine log with the hash appended gave "FOUND the visitor hash" (the
+  copy was then deleted). As before, `wrangler dev`'s output had its own lines per request (54) and
+  banner lines with `127.0.0.1:8787` (13), and the engine's log the designed once-per-start line and
+  the embedded PostgreSQL's two loopback listen lines.
+- Stopped by the process ids started (each recorded while it ran): at 12:39:43.036 the wrangler
+  process of `wrangler dev`; at 12:39:46.065 the dev engine's JVM, after which its Maven JVM and
+  `cmd` exited (Maven: "Process terminated with exit code: -1"; `cmd` at 12:39:46.109); then its
+  PostgreSQL, `pg_ctl -D <its data folder> -m fast stop` at 12:39:49 ("server stopped"). At
+  12:39:51 none of the recorded ids (the dev engine's tree, its PostgreSQL and `wrangler dev`'s
+  tree) was alive and no process named the run's folders; at 12:39:55 nothing answered on 8787,
+  18080, 8081, 8090 or 8080 (Node `fetch`). The two folders this run's `wrangler dev` made under
+  `.wrangler/tmp`, and its PostgreSQL's data folder, were removed (12:42:52).
+
 ### Found in M6, for later sessions
 
 - `wrangler dev` (workerd) evicts an idle Durable Object. After the first play run, the alarm 38 s
@@ -1553,7 +1819,11 @@ it is committed with this round; the engine did not change:
   counted shows' time (an hour's oldest show, or 00:00 UTC). Since its fifth review the day's
   refusal does the same when an open show's time since the object last knew it ran tips the count
   (a visitor near their 30 minutes who has just finished a show). The limit screen should take the
-  newest answer's time, and "free in 1 minute" may be followed by a longer wait.
+  newest answer's time, and "free in 1 minute" may be followed by a longer wait. Since its sixth
+  review an ended show's time that a report answered sooner may still take back tips it too, and in
+  one corner (a count past 30 minutes by less than a report's round trip, milliseconds as a rule)
+  "a minute" comes again at each try until the show's end is final, about 10 minutes after it
+  (sooner if the container stops).
 - For M9: `hostColo` in `/status` is always `null` in M6; Section 14's `cdn-cgi/trace` fetch is
   M9's. `start()` passes no `env`: Section 4's sketch has one, but nothing is configured (Section
   11: the engine makes its token key at each start).
@@ -2625,7 +2895,10 @@ Fixed:
    every 50 ms" ("at most one per 50 ms"); a comment in `ApiContractTests` ("at least every 250
    ms"); and Appendix A's copy, "Bots see the seat map up to a second late" ("about a second").
    Comments only; the two test classes ran again in the tree on the final text (18:24:51 to
-   18:25:21, offline): 7 tests, 0 failures.
+   18:25:21, offline): 7 tests, 0 failures. (Added after M6's sixth review, which also covered
+   these changes: 6.1's look sentence and `TICK_MS`'s Javadoc still left out two things, a crowd
+   buyer waiting to be placed, who wakes the conductor at once, and an end asked for, which ends the
+   show with no further look; see "Sixth review of M6", item 2, corrected since.)
 2. `TurnTests` (new; one seat and one bot that never buys, on a wall clock moved by hand): a turn
    that runs out makes the visitor done, `turn_lost`, at the end (still `turn` at 1,450 ms, `done`
    by 1,600 ms) and lets the next buyer in (the bot's `admission_seq` 2, admitted at 1,500 ms), and
@@ -4000,8 +4273,10 @@ callbacks, the reconciler stopped mid-step and rerun) prints charges, tickets an
 ### M4. Queue, gate, show clock, estimate and bots (in-process)
 
 Built and checked 2026-12-04, then reviewed twice and fixed the same day; a third review passed it
-the same day, and its three minor problems were fixed and checked again on 2026-12-06 (Status,
-"Verified in M4", "Review of M4", "Second review of M4", "Third review of M4", "Found in M4"). Away,
+the same day, and its three minor problems were fixed and checked again on 2026-12-06; M6's sixth
+review (2026-12-07) also covered those changes, and its minor problem in them (the conductor's look
+sentences) was fixed and checked again on 2026-12-09 (Status, "Verified in M4", "Review of M4",
+"Second review of M4", "Third review of M4", "Found in M4", and "Sixth review of M6"). Away,
 quiet, the show cap and one show per visitor are M5's, as its "Do" says.
 
 Do: `shared/show-settings.json` (seats, bots, waiting, gate rate, choosing cap, speed-up, hold and
@@ -4083,14 +4358,16 @@ Built and checked 2026-12-04, then reviewed twice, fixed and checked again 2026-
 review passed it, and the one should-fix and three minor it left open were fixed and checked again
 the same day; a fourth review passed it too, and its two should-fix and three minor were fixed and
 checked again on 2026-12-06; a fifth review passed it, and its two should-fix and two minor were
-fixed and checked again the same day (Status, "Verified in M6", "Review of M6", "Second review of
-M6", "Third review of M6", "Fourth review of M6", "Fifth review of M6", "Found in M6"). One check
+fixed and checked again the same day; a sixth review (2026-12-07), which also covered M4's changes
+of 2026-12-06, passed it, and its one should-fix and one minor were fixed and checked again on
+2026-12-09 (Status, "Verified in M6", "Review of M6", "Second review of M6", "Third review of M6",
+"Fourth review of M6", "Fifth review of M6", "Sixth review of M6", "Found in M6"). One check
 could not run as written: the play runs through `wrangler dev` used the dev engine's API on 18080
 (management on 8081), because another program holds `127.0.0.1:8080`; rerun it with the engine on
 8080 when the port is free (the dev config's `ENGINE_URL` already points there). In the three
-re-runs of 2026-12-05 and the two of 2026-12-06 port 8080 did not answer, but they kept 18080,
-since that program may take its port again. The dry run needs Docker: M9's deploy from CI first
-validates the `containers` block.
+re-runs of 2026-12-05, the two of 2026-12-06 and the one of 2026-12-09 port 8080 did not answer,
+but they kept 18080, since that program may take its port again. The dry run needs Docker: M9's
+deploy from CI first validates the `containers` block.
 
 First run `npx wrangler dev --help` and record whether a switch turns containers off, then check
 that `wrangler dev` can reach `localhost:8080` and `localhost:8081`.
