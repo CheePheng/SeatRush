@@ -1,0 +1,171 @@
+# Deploy to Cloudflare (ARCHITECTURE.md Section 13 and D28; TASKS.md, M9 as re-planned in Step 2).
+#
+# Called by CI (ci.yml) once its jobs have passed on a push to main, and run by hand (workflow_dispatch) by the
+# owner; there is no approval step since 2026-12-09. A push deploys only if it changed what is deployed (the
+# Worker, the engine's image, the page and its headers, the configuration, this workflow) or its commit message
+# says [live-check]. Without the repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID it deploys
+# nothing, says so in a notice, and passes.
+#
+# After the deploy, as notices, since only the owner can read job logs: what wrangler deploy printed, what
+# `wrangler containers list` and `wrangler containers images list` show, the clean-up that keeps the two newest
+# engine images (scripts/cleanup-images.mjs), and the live checks (scripts/check-live.mjs), none of which wakes the
+# engine. With [live-check] in the commit message, or live-run chosen by hand, the live run follows
+# (scripts/live-run.mjs): the test show and two wakes with no show, about 15 of the day's 45 minutes. Every
+# wrangler command runs with WRANGLER_SEND_METRICS=false.
+#
+# Actions are pinned to full commit SHAs, as in ci.yml. cloudflare/wrangler-action v4.1.3 is the commit that its
+# v4 tag points to.
+
+name: Deploy
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      live-run:
+        description: "Also play the test show and measure the stops (about 15 of the day's 45 minutes)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to Cloudflare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      LIVE_URL: https://seat-rush.doctorwilddoctorwild.workers.dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Secrets, and whether this push changed what is deployed
+        id: plan
+        env:
+          HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+          HAS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+          BEFORE: ${{ github.event.before }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          LIVE_INPUT: ${{ inputs.live-run }}
+          DEPLOYED: >-
+            worker/src worker/placeholder worker/headers.template scripts/make-headers.mjs engine/Dockerfile
+            engine/entrypoint.sh engine/pom.xml engine/src/main shared/show-settings.json pom.xml .mvn mvnw
+            .dockerignore wrangler.jsonc package.json package-lock.json .github/workflows/deploy.yml
+        run: |
+          missing=""
+          [ "$HAS_TOKEN" = true ] || missing="CLOUDFLARE_API_TOKEN"
+          [ "$HAS_ACCOUNT" = true ] || missing="${missing:+$missing and }CLOUDFLARE_ACCOUNT_ID"
+          live=false
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            deploy=true; why="started by hand"; [ "$LIVE_INPUT" = true ] && live=true
+          elif grep -qF '[live-check]' <<<"$COMMIT_MESSAGE"; then
+            deploy=true; live=true; why="the commit message asks for the live run"
+          elif [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            deploy=true; why="no earlier commit to compare with"
+          else
+            # shellcheck disable=SC2086 # DEPLOYED is a list of paths
+            changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" -- $DEPLOYED | head -n 15 | tr '\n' ' ')
+            if [ -n "$changed" ]; then deploy=true; why="changed: $changed"; else deploy=false; why="nothing deployed changed since ${BEFORE:0:7}"; fi
+          fi
+          if [ -n "$missing" ]; then
+            echo "::notice title=Deploy skipped::The repository secrets are not all set ($missing missing), so nothing was deployed; this run would have deployed: $deploy ($why). The owner adds them (TASKS.md, Step 2)."
+            deploy=false; live=false
+          elif [ "$deploy" = false ]; then
+            echo "::notice title=No deploy::$why"
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+          echo "live=$live" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.plan.outputs.deploy == 'true'
+        with:
+          node-version: "26.3.1"
+          cache: npm
+
+      - name: Install
+        if: steps.plan.outputs.deploy == 'true'
+        run: npm ci
+
+      # Until the game exists (Step 3), the page is a placeholder, with the production headers.
+      - name: The page (the placeholder) and its headers
+        if: steps.plan.outputs.deploy == 'true'
+        run: |
+          mkdir -p game/dist
+          cp worker/placeholder/index.html game/dist/index.html
+          node scripts/make-headers.mjs --out game/dist/_headers
+
+      - name: Deploy (wrangler deploy, which builds and pushes the engine's image)
+        id: deploy
+        if: steps.plan.outputs.deploy == 'true'
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4.171.0"
+          command: deploy
+
+      - name: What wrangler deploy printed
+        if: ${{ !cancelled() && (steps.deploy.outcome == 'success' || steps.deploy.outcome == 'failure') }}
+        env:
+          OUTCOME: ${{ steps.deploy.outcome }}
+          OUTPUT: ${{ steps.deploy.outputs.command-output }}
+          ERRORS: ${{ steps.deploy.outputs.command-stderr }}
+        run: |
+          annotate() { local text=$3; text=${text//'%'/'%25'}; text=${text//$'\r'/'%0D'}; text=${text//$'\n'/'%0A'}; echo "::$1 title=$2::$text"; }
+          if [ "$OUTCOME" = success ]; then
+            annotate notice "wrangler deploy" "$(tail -n 40 <<<"$OUTPUT")"
+          else
+            annotate error "wrangler deploy failed" "$(tail -n 30 <<<"$OUTPUT"; echo '--- stderr'; tail -n 50 <<<"$ERRORS")"
+          fi
+
+      - name: What the account shows (wrangler containers list and images list)
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          annotate() { local text=$3; text=${text//'%'/'%25'}; text=${text//$'\r'/'%0D'}; text=${text//$'\n'/'%0A'}; echo "::$1 title=$2::$text"; }
+          annotate notice "wrangler containers list" "$(npx --no-install wrangler containers list --json 2>&1 | tail -n 80)"
+          annotate notice "wrangler containers images list (before the clean-up)" "$(npx --no-install wrangler containers images list --json 2>&1 | tail -n 40)"
+
+      - name: Clean-up of old engine images (scripts/cleanup-images.mjs)
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          annotate() { local text=$3; text=${text//'%'/'%25'}; text=${text//$'\r'/'%0D'}; text=${text//$'\n'/'%0A'}; echo "::$1 title=$2::$text"; }
+          if out=$(node scripts/cleanup-images.mjs 2>&1); then
+            annotate notice "Image clean-up" "$out"
+          else
+            annotate error "Image clean-up failed" "$out"
+            exit 1
+          fi
+          annotate notice "wrangler containers images list (after the clean-up)" "$(npx --no-install wrangler containers images list --json 2>&1 | tail -n 40)"
+
+      - name: Live checks (scripts/check-live.mjs)
+        id: check
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        run: |
+          annotate() { local text=$3; text=${text//'%'/'%25'}; text=${text//$'\r'/'%0D'}; text=${text//$'\n'/'%0A'}; echo "::$1 title=$2::$text"; }
+          if out=$(node scripts/check-live.mjs "$LIVE_URL" 2>&1); then
+            annotate notice "Live checks" "$out"
+          else
+            annotate error "Live checks failed" "$out"
+            exit 1
+          fi
+
+      - name: Live run (scripts/live-run.mjs, only with [live-check] or live-run)
+        if: ${{ !cancelled() && steps.check.outcome == 'success' && steps.plan.outputs.live == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: node scripts/live-run.mjs "$LIVE_URL"

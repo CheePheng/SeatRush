@@ -2,9 +2,10 @@
 #
 # On every push to main and every pull request: the engine's tests on PostgreSQL 18 in Docker
 # (Testcontainers), the Worker's type check and tests and the scripts' tests, and the engine's
-# container image, built, checked and played one show (Step 2). Each job ends by printing what
-# TASKS.md records as annotations (scripts/ci-report.mjs, scripts/check-image.sh): the run's page shows
-# them, and GitHub's public API serves them to anyone, where job logs need a signed-in account.
+# container image, built, checked and played one show (Step 2); on a push to main, once all three
+# have passed, the deploy (deploy.yml). Each job ends by printing what TASKS.md records as
+# annotations (scripts/ci-report.mjs, scripts/check-image.sh): the run's page shows them, and
+# GitHub's public API serves them to anyone, where job logs need a signed-in account.
 #
 # Every action is pinned to a full commit SHA, with its release tag in a comment; find a newer one
 # with `git ls-remote https://github.com/<owner>/<action> 'refs/tags/<tag>*'` (for an annotated
@@ -136,3 +137,13 @@ jobs:
 
       - name: Checks inside the image and the smoke-test show (scripts/check-image.sh)
         run: bash scripts/check-image.sh seat-rush-engine:ci
+
+  # Step 2 (M9, as re-planned): a push to main goes on to the deploy once every job above has passed.
+  # deploy.yml decides whether the push changed what is deployed, and passes with a notice while the
+  # repository secrets are missing.
+  deploy:
+    name: Deploy
+    needs: [engine, worker, image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/deploy.yml
+    secrets: inherit
