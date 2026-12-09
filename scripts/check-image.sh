@@ -34,6 +34,11 @@ container_log() {
 	docker logs "$name" 2>&1 | tail -n "${1:-60}"
 }
 
+# The container log's error lines without their stack frames: a stack's last lines alone do not name the error.
+container_errors() {
+	docker logs "$name" 2>&1 | grep -E "ERROR|WARN|Exception|Error|Caused by" | grep -vE "^[[:space:]]+at " | head -n "${1:-30}"
+}
+
 ms_since() {
 	echo $((($(date +%s%N) - $1) / 1000000))
 }
@@ -121,9 +126,9 @@ if node scripts/play.mjs "$api" --report "$mgmt" >"$tmp/play.log" 2>&1; then
 $(grep -E 'POST /shows|result |ticket |polls;|^play: (ok|FAILED)' "$tmp/play.log")"
 else
 	fail "Smoke-test show" "scripts/play.mjs failed:
-$(tail -n 40 "$tmp/play.log")
-The container's log:
-$(container_log 60)"
+$(tail -n 20 "$tmp/play.log")
+The container's errors:
+$(container_errors 30)"
 fi
 
 # --- docker stop: both processes end within 10 s -------------------------------------------------------
