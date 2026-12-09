@@ -18,13 +18,16 @@
 //   --maven-log <file>  counts Maven's "Downloading from" lines, each of which must name central and
 //                       a Maven Central address, and lists the containers Testcontainers started
 //                       under each plugin run
+//   --maven-repo <dir>  reads Maven's local repository: the repository each file in it came from, as
+//                       Maven's _remote.repositories files record it, must be central. This holds
+//                       whether or not the log shows the downloads.
 //
 // Exit code 1 if a test failed, a run has no test or a check above fails; each such problem is
 // also printed as an error annotation, as are the first failed tests. Exit code 2 for a usage
 // error. Tested by scripts/tests/ci-report.test.mjs: node --test "scripts/tests/*.test.mjs".
 
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const MAVEN_CENTRAL = "https://repo.maven.apache.org/maven2/";
 const DATABASE_PROPERTY = "seatrush.test.db";
@@ -39,12 +42,12 @@ try {
   if (!(error instanceof UsageError)) throw error;
   console.error(`ci-report: ${error.message}`);
   console.error("Usage: node scripts/ci-report.mjs [--database <kind>] [--require <class>] [--show <text>] " +
-    "[--maven-log <file>] <label>=<report file or folder> ...");
+    "[--maven-log <file>] [--maven-repo <dir>] <label>=<report file or folder> ...");
   process.exitCode = 2;
 }
 
 function parseArguments(args) {
-  const options = { runs: [], database: undefined, required: [], shown: [], mavenLog: undefined };
+  const options = { runs: [], database: undefined, required: [], shown: [], mavenLog: undefined, mavenRepo: undefined };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg.startsWith("--")) {
@@ -54,6 +57,7 @@ function parseArguments(args) {
       else if (arg === "--require") options.required.push(value);
       else if (arg === "--show") options.shown.push(value);
       else if (arg === "--maven-log") options.mavenLog = value;
+      else if (arg === "--maven-repo") options.mavenRepo = value;
       else throw new UsageError(`unknown option ${arg}`);
     } else {
       const equals = arg.indexOf("=");
@@ -134,8 +138,45 @@ function report(options) {
     if (log !== undefined) reportMavenLog(log, problems);
   }
 
+  if (options.mavenRepo !== undefined) reportMavenRepository(options.mavenRepo, problems);
+
   for (const [title, message] of problems) annotate("error", title, message);
   if (problems.length > 0) process.exitCode = 1;
+}
+
+/**
+ * Maven's resolver writes a _remote.repositories file next to the files it downloads, one line per
+ * file: "<file>><repository>=". The repository is the id, followed in Maven 3.10.2 by a dash and a
+ * 40-digit fingerprint ("central-8fac3e...="); a file installed by a local build has none.
+ */
+function reportMavenRepository(dir, problems) {
+  let records;
+  try {
+    records = readdirSync(dir, { recursive: true }).filter((path) => basename(path) === "_remote.repositories");
+  } catch {
+    problems.push(["Maven repository", `cannot read ${dir}`]);
+    return;
+  }
+  const sources = new Map();
+  let files = 0;
+  for (const record of records) {
+    for (const line of readFileSync(join(dir, record), "utf8").split(/\r?\n/)) {
+      const entry = line.match(/^([^#][^>]*)>([^=]*)=/);
+      if (!entry) continue;
+      files++;
+      const id = entry[2].replace(/-[0-9a-f]{40}$/, "") || "none (installed locally)";
+      sources.set(id, (sources.get(id) ?? 0) + 1);
+    }
+  }
+  const others = [...sources].filter(([id]) => id !== "central");
+  if (others.length > 0) {
+    problems.push(["Maven repository", `${others.reduce((n, [, k]) => n + k, 0)} of ${plural(files, "file")} in ${dir} ` +
+      `came from another repository: ${others.map(([id, k]) => `${id} (${k})`).join(", ")}`]);
+  } else {
+    notice("Maven repository", files === 0
+      ? `no downloaded file recorded in ${dir}`
+      : `${plural(files, "file")} in ${plural(records.length, "folder")}, every one recorded as downloaded from central`);
+  }
 }
 
 function reportMavenLog(log, problems) {

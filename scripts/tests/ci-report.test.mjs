@@ -191,6 +191,40 @@ test("a log without downloads or containers says so, and passes", () => {
   ]);
 });
 
+// _remote.repositories as Maven 3.10.2's resolver writes it (seen here on 2026-12-09).
+const record = (...lines) => `#NOTE: This is a Maven Resolver internal implementation file, its format can be changed without prior notice.
+#Wed Dec 09 17:57:56 GMT+08:00 2026
+${lines.join("\n")}
+`;
+const fingerprint = "8fac3ebd6edbaca3c794783fa38088af0aa128e7";
+
+test("a local repository whose every file came from central passes, however the log shows it", () => {
+  const result = run({
+    "r/TEST-a.B.xml": surefire("a.B", [passed("fine")]),
+    "m2/com/ethlo/time/itu/1.10.2/_remote.repositories": record(`itu-1.10.2.jar>central-${fingerprint}=`,
+      `itu-1.10.2.pom>central-${fingerprint}=`),
+    "m2/org/x/y/1.0/_remote.repositories": record("y-1.0.pom>central="),
+    "m2/org/x/y/1.0/y-1.0.pom": "<project/>",
+  }, "--maven-repo", "m2", "Run=r");
+  assert.equal(result.code, 0, result.lines.join("\n"));
+  assert.equal(result.notices[1], "::notice title=Maven repository::3 files in 2 folders, every one recorded as downloaded from central");
+});
+
+test("a file from another repository, or installed by a local build, fails the run", () => {
+  const result = run({
+    "r/TEST-a.B.xml": surefire("a.B", [passed("fine")]),
+    "m2/org/x/y/1.0/_remote.repositories": record(`y-1.0.pom>central-${fingerprint}=`, `y-1.0.jar>jitpack-${fingerprint}=`),
+    "m2/org/x/z/1.0/_remote.repositories": record("z-1.0.jar>="),
+  }, "--maven-repo", "m2", "Run=r");
+  assert.equal(result.code, 1);
+  assert.deepEqual(result.errors, ["::error title=Maven repository::2 of 3 files in m2 came from another repository: " +
+    "jitpack (1), none (installed locally) (1)"]);
+
+  const missing = run({ "r/TEST-a.B.xml": surefire("a.B", [passed("fine")]) }, "--maven-repo", "nowhere", "Run=r");
+  assert.equal(missing.code, 1);
+  assert.deepEqual(missing.errors, ["::error title=Maven repository::cannot read nowhere"]);
+});
+
 test("missing reports, a run with no test and an unreadable Maven log fail the run", () => {
   const result = run({ "failsafe-reports/failsafe-summary.xml": summary }, "--maven-log", "nowhere.log",
     "Gone=surefire-reports", "Empty=failsafe-reports");

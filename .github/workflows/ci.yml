@@ -42,6 +42,11 @@ jobs:
           docker pull postgres:18
           echo "::notice title=Docker::postgres:18 is $(docker image inspect --format '{{index .RepoDigests 0}}' postgres:18); Docker $(docker version --format '{{.Server.Version}}')"
 
+      # What Maven starts from: the first run's log showed no "Downloading from" line at all.
+      - name: Maven before the build
+        run: |
+          echo "::notice title=Maven before the build::MAVEN_ARGS=[${MAVEN_ARGS-unset}] MAVEN_OPTS=[${MAVEN_OPTS-unset}] MAVEN_CONFIG=[${MAVEN_CONFIG-unset}] JAVA_TOOL_OPTIONS=[${JAVA_TOOL_OPTIONS-unset}]; ~/.m2 holds [$(ls -A "$HOME/.m2" 2>/dev/null | tr '\n' ' ')]; $(find "$HOME/.m2/repository" -type f 2>/dev/null | wc -l) files in ~/.m2/repository"
+
       # .mvn/maven.config gives this run the Maven Central settings (.mvn/settings.xml). No -ntp:
       # every "Downloading from" line stays in the log for the report.
       - name: Verify (unit tests, then the packaged jar's integration test)
@@ -58,6 +63,7 @@ jobs:
           --show "SELECT version() = "
           --show "packaged jar: health"
           --maven-log "$RUNNER_TEMP/maven.log"
+          --maven-repo "$HOME/.m2/repository"
           "Engine tests (Surefire)=engine/target/surefire-reports"
           "Engine integration tests (Failsafe)=engine/target/failsafe-reports"
 

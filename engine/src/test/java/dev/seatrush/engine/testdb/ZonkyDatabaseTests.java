@@ -41,7 +41,9 @@ class ZonkyDatabaseTests {
 		// pid files from target/ but not its folder; the next start could then neither find nor stop it.
 		Path folder = ZonkyDatabase.directory();
 		assertThat(folder.startsWith(BUILD_DIRECTORY)).as("%s is under %s", folder, BUILD_DIRECTORY).isFalse();
-		assertThat(folder).endsWith(Path.of(".tools", "embedded-pg"));
+		// Raw: AssertJ's endsWith(Path) first resolves the folder on disk, and a fresh clone has none
+		// until zonky first starts (never, in CI's run on Testcontainers; found by M7's first run).
+		assertThat(folder).endsWithRaw(Path.of(".tools", "embedded-pg"));
 	}
 
 	/**
