@@ -2,6 +2,7 @@ package dev.seatrush.engine.report;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import jdk.management.VirtualThreadSchedulerMXBean;
@@ -22,22 +23,33 @@ public record RuntimeFacts(int processors, @Nullable String parallelism, long ma
 	static final String PARALLELISM = "jdk.virtualThreadScheduler.parallelism";
 
 	public static RuntimeFacts now() {
-		String parallelism;
-		String collectors;
+		return read(
+				() -> String.valueOf(
+						ManagementFactory.getPlatformMXBean(VirtualThreadSchedulerMXBean.class).getParallelism()),
+				() -> ManagementFactory.getGarbageCollectorMXBeans()
+					.stream()
+					.map(GarbageCollectorMXBean::getName)
+					.collect(Collectors.joining(", ")));
+	}
+
+	/**
+	 * Each fact read on its own, so a missing bean costs only its own fact. Found in Step 2: the native
+	 * image has the collectors' beans ("young generation scavenger, complete scavenger", its Serial GC)
+	 * but not the scheduler's, and one failure made both unknown.
+	 */
+	static RuntimeFacts read(Supplier<String> parallelism, Supplier<String> collectors) {
+		return new RuntimeFacts(Runtime.getRuntime().availableProcessors(),
+				orElse(parallelism, System.getProperty(PARALLELISM) + " (as set; the scheduler's bean is not available)"),
+				Runtime.getRuntime().maxMemory() / (1024 * 1024), orElse(collectors, "unknown"));
+	}
+
+	private static String orElse(Supplier<String> fact, String fallback) {
 		try {
-			parallelism = String
-				.valueOf(ManagementFactory.getPlatformMXBean(VirtualThreadSchedulerMXBean.class).getParallelism());
-			collectors = ManagementFactory.getGarbageCollectorMXBeans()
-				.stream()
-				.map(GarbageCollectorMXBean::getName)
-				.collect(Collectors.joining(", "));
+			return fact.get();
 		}
 		catch (RuntimeException | LinkageError ex) {
-			parallelism = System.getProperty(PARALLELISM) + " (as set; the scheduler's bean is not available)";
-			collectors = "unknown";
+			return fallback;
 		}
-		return new RuntimeFacts(Runtime.getRuntime().availableProcessors(), parallelism,
-				Runtime.getRuntime().maxMemory() / (1024 * 1024), collectors);
 	}
 
 }

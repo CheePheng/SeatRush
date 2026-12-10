@@ -124,6 +124,10 @@ annotate notice "Port checks" "$(printf '%s\n' "${port_lines[@]}")"
 if node scripts/play.mjs "$api" --report "$mgmt" >"$tmp/play.log" 2>&1; then
 	annotate notice "Smoke-test show" "scripts/play.mjs played one whole show in the image (exit 0):
 $(grep -E 'POST /shows|result |ticket |polls;|^play: (ok|FAILED)' "$tmp/play.log")"
+	# The container's peak memory and CPU time over the whole show (the cgroup's, PostgreSQL included),
+	# from the engine report, for Section 14's "fit in 1 GiB" row until M9 measures it on Cloudflare.
+	after=$(curl -s --max-time 5 "$mgmt/actuator/engine")
+	annotate notice "Engine report after the show" "stats.runtime: $(jq -c '.stats.runtime' <<<"$after" 2>&1)"
 else
 	fail "Smoke-test show" "scripts/play.mjs failed:
 $(tail -n 20 "$tmp/play.log")

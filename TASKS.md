@@ -17,8 +17,14 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   the deploy job, the placeholder page, `check-live.mjs`, `cleanup-images.mjs` and `live-run.mjs`.
   Tests in that run: 264 engine and 1 integration on Testcontainers `postgres:18`, 180 Vitest, 46
   `node --test`.
+- 2026-12-10: `ARCHITECTURE.md` brought in line with Step 2 (D4, D5, D15, D22, D24, D28; Sections
+  4, 5, 8, 9 with the image as built, 10, 11, 12, 13 and 14; Appendix A). The engine report now reads
+  each runtime fact on its own (in the native image one missing bean had blanked the collectors
+  too; `RuntimeFactsTests`, which fail on the old way), and the image check reads the report again
+  after its show. Section 9 listed two engine settings that were never set
+  (`spring.threads.virtual.enabled`, `spring.main.keep-alive`); it now says so.
 - Nothing is deployed: the deploy job passes with "Deploy skipped" until the secrets exist.
-- Next: Step 2's docs, then the first deploy once the owner adds the secrets; then Steps 3 and 4.
+- Next: the first deploy once the owner adds the secrets; then Steps 3 and 4.
 
 ## Owner decisions in force
 
@@ -62,10 +68,8 @@ The decisions in `CLAUDE.md`, and these (all 2026-12-09 unless dated):
 
 ## Step 2 (M8a + M9): the image and the first deploy
 
-Progress file (local): `.tools/progress-step2.md`. Open:
+Progress file (local): `.tools/progress-step2.md`. Built, pushed and documented (Status). Open:
 
-- Docs: `ARCHITECTURE.md` in line with the code (D5, the native image and why; D22, D24, D28;
-  Sections 5, 9 with the image as built and its base digests, 10, 11, 12, 13 and 14; Appendix A).
 - Owner: the limits and the alert (above); a Cloudflare API token for this account only (Account >
   Workers Scripts > Edit, Account > Containers > Edit); the token and the account ID as the
   repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Until then Step 2 stops at
@@ -86,6 +90,9 @@ Progress file (local): `.tools/progress-step2.md`. Open:
   - no tester IP in the dashboard logs; the CPU time per invocation against `limits.cpu_ms` (100);
     other apps' Durable Object duration (all share 400,000 GB-s);
   - the next day, the billing page's Containers usage (the owner reads it).
+- Rate-limit namespaces: one namespace's counters are shared by every Worker on the account that
+  names it. None of the account's other apps whose configs are on this machine uses 7301 to 7303
+  (checked 2026-12-10); a Worker deployed from elsewhere cannot be seen from here.
 
 ## Step 3 (M10 + M11): the game
 
@@ -161,8 +168,8 @@ every claim about Seat Rush outside this repository is backed by a result record
   the panel's numbers must read well at 0.
 - `play.mjs` against a sleeping engine re-sends `POST /shows` every 2 s, and the Worker allows 5
   starts a minute, so a wake over about 8 s meets `429`; `live-run.mjs` wakes through `/status` first.
-- M8b was dropped: the bank's connector keeps Tomcat's 200 threads, the API's has no virtual
-  threads (Section 9 still says M8b sizes it). zonky 2.2.3 exists; the tests use 2.2.2.
+- M8b was dropped: the bank's connector keeps Tomcat's 200 threads, and requests run on Tomcat's
+  platform threads, not virtual ones (Section 9). zonky 2.2.3 exists; the tests use 2.2.2.
 
 ## Working here
 

@@ -48,8 +48,8 @@ saying why.
 | D1 | Java 25 LTS (Temurin 25.0.5.1+2), Spring Boot 4.2.0, Maven 3.10.2 via the Maven Wrapper (script-only). | 25 is the current LTS. JDK 27 is not LTS and has no GraalVM build. Boot 4.0's free support ends 31 Dec 2026. Maven 4 is still a release candidate, and `pom.xml` gives the `-Pnative` profiles for free. |
 | D2 | One container at most: every `/api/v1` request goes to the Durable Object named by one constant, `"engine"`, through one function that also gives the location hint (D35). A unit test asserts the name never comes from request input. | Under the `durable_object` policy there is no `max_instances` and no spend limit for Containers. A fixed name is the only cap on how many containers run. One engine also means one source of truth. |
 | D3 | `scheduling_policy: "durable_object"`, a plain `DurableObject` using `ctx.container`. No `@cloudflare/containers`. | The `default` policy and the `Container` class are deprecated (the class is maintained only to 31 Dec 2026). The policy cannot be changed later without a replacement app. |
-| D4 | Instance `basic` (1/4 vCPU, 1 GiB, 4 GB disk) to start. Fallback: `standard-1` (1/2 vCPU, 4 GiB, 8 GB), or a custom size if `start()` accepts a cheaper one, chosen from measurements in M8b and M9. Each size has its own daily budget (Section 10). | The smallest preset expected to fit a native engine plus PostgreSQL (to be measured). Past the included amounts, an awake hour costs about $0.010 with the CPU mostly idle and $0.028 at full CPU. |
-| D5 | Deploy a GraalVM native image (Community edition: Serial GC, no JIT). Keep the JVM build for development and tests, and measure both images in CI under a 1/4-CPU, 1 GiB limit before the first deploy (M8b). Native-only failures first show when the container image is built, the step after M7 (changed 2026-12-09: the owner dropped the weekly `nativeTest` job planned for M7, to keep the project simple). If native blocks progress, ship the JVM build with an AOT cache and record why. The page says which one runs. | On 2 vCPU, the best JVM start was 1.4 to 2.0 s and native was 0.13 s; JVM start slows sharply with less CPU. Native also needs about half the memory. Its costs (Serial GC, no JIT, slow builds) are stated, not hidden. |
+| D4 | Instance `basic` (1/4 vCPU, 1 GiB, 4 GB disk). Each size has its own daily budget (Section 10). Since 2026-12-09 `basic` is the only size: nothing may be spent past the $5 plan, and a larger one would leave minutes a day (Section 10). If M9's measurements show it runs short, that is recorded and the owner decides; the fallbacks were `standard-1` (1/2 vCPU, 4 GiB, 8 GB) or a custom size, if `start()` accepts a cheaper one. | The smallest preset expected to fit a native engine plus PostgreSQL (to be measured). Past the included amounts, an awake hour costs about $0.010 with the CPU mostly idle and $0.028 at full CPU. |
+| D5 | Deploy a GraalVM native image (Community edition: Serial GC, no JIT). Keep the JVM build for development and tests. Native-only failures first show when the container image is built, the step after M7 (changed 2026-12-09: the owner dropped the weekly `nativeTest` job planned for M7, to keep the project simple). If native blocks progress, ship the JVM build with an AOT cache and record why. The page says which one runs. As built in Step 2 (2026-12-09): the native image. Its smoke test found two native-only failures in its first CI runs, each fixed in the code (Section 9), and on the fourth run (2717a7e) it started in 0.28 s and played a whole show in the image. M8b, which was to measure both images under a 1/4-CPU, 1 GiB limit first, was dropped with the re-plan; the JVM image was not built, and the wake time and memory on `basic` come from M9's records. | On 2 vCPU, the best JVM start was 1.4 to 2.0 s and native was 0.13 s; JVM start slows sharply with less CPU. Native also needs about half the memory. Its costs (Serial GC, no JIT, slow builds) are stated, not hidden. |
 | D6 | PostgreSQL 18 runs inside the same container, with `synchronous_commit=off`, and is thrown away when the container sleeps. The page says so. | No network hop, no secret, no outside free tier. PostgreSQL transactions, locks and constraints are what the guarantees should rest on, and what a reviewer expects to see. The disk is wiped on sleep anyway, so waiting for each commit to reach it would spend scarce CPU on nothing: the guarantees rest on isolation and constraints, not on surviving a crash. |
 | D7 | Hybrid engine: the queue and gate in memory; seats, holds, payments and tickets in PostgreSQL. | Bot numbers then never drive database load, and every guarantee that matters rests on database rules that tests can attack. |
 | D8 | Every guarantee in SQL uses explicit `JdbcClient` statements with Flyway migrations. No JPA. | Each guarantee is one visible statement that a reviewer can read. |
@@ -59,20 +59,20 @@ saying why.
 | D12 | `Idempotency-Key` header (IETF draft -09) required on every `POST` under `/api/v1/shows`, scoped to the buyer, stored with a request hash and the final response. A non-final answer (`202`, `5xx`) leaves the key free for a retry. | One rule for every action makes double taps and retries safe everywhere, not just at payment. |
 | D13 | Pretend Bank runs in the engine on a second HTTP connector bound to `127.0.0.1:8090`, with its own schema and its own pool of 3 connections. The engine calls it with `RestClient` and a 4 s read timeout, never inside a database transaction. Its key is the engine's payment id, never the client's key. | The timeout path is then a real socket timeout. The operating system, not a check of the caller's address, keeps the bank out of reach from outside. With its own pool, engine work cannot starve the bank's handlers into real timeouts. The bank never trusts client input. |
 | D14 | Polling, not a stream: the game asks `GET /state?since=` at the interval the server returns (`nextPollMs`, 1,000 ms while playing). Changes carry show-time stamps. Seat states apply as soon as an answer arrives; only movement is replayed about one second behind. | Short requests let the Durable Object go idle, make "the page went quiet" easy to detect and avoid unknowns about streaming through the container proxy. Once a second halves the requests of half-second polling and keeps the visitor's map about as fresh as the bots' snapshot (6.5). The server can slow clients down. |
-| D15 | One show per visitor at a time (432 seats, 3,000 bots): a new show from the same visitor ends their previous one. At most 2 shows at once to start. M8b measures how many fit under a 1/4-CPU limit in CI, and M14 confirms it on the live instance. | Each visitor gets a full sale. A reload or a second tab can't lock the visitor out with their own orphaned show, and one client can't take both slots. The cap protects a 1/4-vCPU instance until a measurement says more fit. |
+| D15 | One show per visitor at a time (432 seats, 3,000 bots): a new show from the same visitor ends their previous one. At most 2 shows at once to start. M14's capacity check on the live instance sets the cap (M8b, which was to measure it in CI first, was dropped on 2026-12-09). | Each visitor gets a full sale. A reload or a second tab can't lock the visitor out with their own orphaned show, and one client can't take both slots. The cap protects a 1/4-vCPU instance until a measurement says more fit. |
 | D16 | Bots are one virtual thread each, calling the booking services in-process. Their waits go through the show clock. | The bot code reads like a buyer's script, and 3,000 parked virtual threads are cheap. |
 | D17 | Waiting room shuffled at doors open with the show's seed; first come, first served after that. The gate admits at most 12 buyers a second (show time), at most 40 choosing at once, and only while free seats (free, or held with the hold run out) outnumber buyers choosing. | The shuffle removes the reward for arriving first. The seat-aware gate means nobody is let in to an empty hall. |
 | D18 | Wait estimate = people ahead / admissions per second over the last 10 s of show time. Until 2 s of history exist, the gate's set rate is used, and the page says so. When the rate is 0 there is no estimate, and the page says it can't estimate. Each buyer's first estimate and real wait are stored and published, with waits that overlapped a fast-forward reported apart. | It is the honest, checkable estimate. Publishing the error keeps it honest; reporting fast-forwarded waits apart keeps one skip from blurring the rest. |
 | D19 | Holds and turns last 2:00 of show time, extendable by 2:00 up to 10 times, with a warning at 0:30. While the visitor's page is hidden, their own turn and hold pause, for up to 3 minutes in all per show. | WCAG 2.2.1 Timing Adjustable, through its Extend option: a warning more than 20 s ahead, one simple action to extend, at least 10 extensions. The pause means answering a message doesn't cost the seat. Bots get the same lengths. |
 | D20 | A payment whose hold was lost is refunded: at once by the request that finds out, otherwise by the reconciler. Holds are never extended automatically. | One simple rule for late money. Holds stay a fixed, visible promise. |
 | D21 | A show's bots stop at sell-out or 3:00 of wall time after doors open. A show ends when the visitor has finished, when the same visitor starts another show, 60 s after the visitor's last poll (or, if the page said it was hidden, once the visitor's 3 minutes of pause per show run out), or 30 min after it was created, whichever comes first. | It bounds the container's work per show while letting a visitor with extensions, or an interruption, finish. |
-| D22 | The game asks for an early wake (`POST /api/v1/wake`) only when the portfolio frames it (1 s after the first screen is visible) or on the visitor's first tap or key press; Join always wakes. A wake that starts no show is stopped 2 minutes after it is ready, and after 20 such wakes in a UTC day only Join wakes. Static pages, `GET` requests and status checks never wake the engine. | Visitors arriving from the portfolio read the first screen for a few seconds, which hides most of the cold start. Crawlers and link previews rarely tap or arrive framed by the portfolio, and the cap bounds what stray wakes can cost: about 45 minutes of the day's budget at most. |
+| D22 | The game asks for an early wake (`POST /api/v1/wake`) only when the portfolio frames it (1 s after the first screen is visible) or on the visitor's first tap or key press; Join always wakes. A wake that starts no show is stopped 2 minutes after it is ready, and after 20 such wakes in a UTC day only Join wakes. Static pages, `GET` requests and status checks never wake the engine. | Visitors arriving from the portfolio read the first screen for a few seconds, which hides most of the cold start. Crawlers and link previews rarely tap or arrive framed by the portfolio, and the cap bounds what stray wakes can cost: about 45 minutes of the day's budget at most. Since the budget became 45 minutes (D24, 2026-12-09), 20 show-less wakes of about 2 minutes each use the 40 minutes that close the box office, so the budget, not the cap, ends a day of stray wakes, and the cap is reached only with shorter wakes (failed or exited ones). The cap is kept as it is. |
 | D23 | The engine decides idleness. The Durable Object's alarm reads the engine's report on the management port and stops the container 5 min after the last show ended (2 min after a wake that started no show). Requests for `/status` and `/engine/stats` never keep it awake. Whatever the report says, the container is also stopped after 10 min with no request for a show. `setInactivityTimeout(5 min)` stays on as the last layer. | Only the engine knows whether a show is running. An open engineer view, or a client polling an ended show, must not keep the container awake, and the platform timeout restarts with every request the Durable Object handles. The 10-minute rule catches an engine that wrongly reports a show. |
-| D24 | Daily awake budget of about 3 h per UTC day, kept as awake intervals in the Durable Object's SQLite and checked on every request and every alarm. From 2 h 50 min, no new wakes or shows; at 3 h the container is stopped, whatever is running. | It caps the worst month at about $1.90 beyond the plan on `basic`, with the CPU at full quota (Section 10), while allowing far more play than expected. Working it out from stored intervals keeps it in force if the alarm stops. |
+| D24 | Daily awake budget of 45 minutes per UTC day, kept as awake intervals in the Durable Object's SQLite and checked on every request and every alarm. From 40 minutes, no new wakes or shows; at 45 minutes the container is stopped, whatever is running. (Changed 2026-12-09, in the re-plan after M7: it was about 3 h, closing at 2 h 50 min; the review notes of M6 cite those values.) | The owner asked for nothing to be spent past the $5 plan. 45 minutes and the 70 s stop lag, 31 times, are 85,870 s, 23.9 hours a month: inside the 25 GiB-hours of memory and 375 vCPU-minutes that the plan includes, which one `basic` instance uses up in 25 hours even at full CPU (Section 10). The 3 h budget allowed about $1.90 a month past the plan. Working it out from stored intervals keeps it in force if the alarm stops. Since the budget is no longer than the 45-minute uptime limit, that limit's drain now comes only for a wake that crosses 00:00 UTC. |
 | D25 | Visitor limits keyed by a hash of the IP (IPv6 by its /64) with a daily salt that the Durable Object generates and the Worker caches for the day: 10 shows an hour and 30 minutes of shows a day per visitor; Rate Limiting binding for bursts. No cookies. | Third-party cookies are blocked in iframes (Safari). The daily salt means raw IPs are never stored and hashes cannot be linked across days. An IPv6 client controls a whole /64. The daily allowance stops one client keeping a slot, or the budget, busy all day. |
 | D26 | The API is same-origin only: no CORS headers, `POST`s must carry the Worker's own `Origin`. | Only the game should drive shows. |
 | D27 | Security headers come from `game/public/_headers` (Workers static assets). `frame-ancestors 'self' https://portfolio.doctorwilddoctorwild.workers.dev`. | Static responses stay free of Worker invocations, and the same pattern already serves another demo inside the portfolio's frame. |
-| D28 | Deploy from GitHub Actions: `cloudflare/wrangler-action@v4`, in a `production` environment the owner must approve. No Workers Builds, no deploys from this machine. | The runner has Docker 28 and Java 25; this machine has neither Docker nor WSL. Workers Builds has an open Docker bug and no Java. The approval enforces the project rule. |
+| D28 | Deploy from GitHub Actions: `.github/workflows/deploy.yml`, with `cloudflare/wrangler-action` v4.1.3 pinned by commit SHA and wrangler 4.171.0. CI calls it on a push to `main` that changes what is deployed, after the engine, Worker and image jobs pass; the owner can also run it by hand. The credentials are the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`; while either is missing, the workflow says so in a notice and passes. No approval step and no `production` environment (changed 2026-12-09, in the re-plan after M7). No Workers Builds, no deploys from this machine. | The runner has Docker 28 and Java 25; this machine has neither Docker nor WSL. Workers Builds has an open Docker bug and no Java. The owner dropped the approval when Seat Rush's own deploys stopped needing their OK (`CLAUDE.md`), so a session deploys with `git push` alone; the tests passing first, the spending limits and the daily budget are the guards. Sessions have no Cloudflare login, so what the account shows (deploy output, container and image lists) comes out of the workflow as notices. |
 | D29 | Tests: JUnit 6 against real PostgreSQL 18, through zonky embedded-postgres here and Testcontainers in CI. Property tests are seeded randomized JUnit tests that log the seed. No jqwik. | Real PostgreSQL locking is what the guarantees rest on. jqwik targets JUnit Platform 1.x and its author discourages use with AI agents. |
 | D30 | Error bodies are RFC 9457 problem details (`application/problem+json`) with a stable `code`. | Spring 7 supports it out of the box, and clients switch on `code`, not on prose. |
 | D31 | The game is Vite + TypeScript + Preact, self-hosted fonts, no third-party requests. | A few small screens; a tiny bundle loads fast on a phone in an iframe; JSX is familiar from the portfolio. |
@@ -135,7 +135,7 @@ saying why.
    then forwards to the stub that `engineStub(env)` makes:
    `env.ENGINE.get(env.ENGINE.idFromName("engine"), { locationHint: "apac" })` (D2, D35).
 2. The Durable Object re-arms its alarm if the container is running and `getAlarm()` returns
-   null, and works out today's awake time from its stored intervals (D24). From 2 h 50 min it
+   null, and works out today's awake time from its stored intervals (D24). From 40 minutes it
    answers `503 closed_for_today`. For `POST /wake` it also counts today's show-less wakes; after
    20 it answers `200 { engine: "asleep", prewake: false }` and does not wake (D22).
 3. If `ctx.container.running` is false, it calls `ctx.container.start({ image:
@@ -506,12 +506,17 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   that is not `application/json`; `429 rate_limited` with `Retry-After: 60`; and `500 internal_error`
   with an `errorId`. A route keeps only its own query parameters (`since` for `/state`).
 - `GET /status` answers `{ engine, awakeForMs, boxOffice, reopensAt, typicalWakeMs, wakesMeasured,
-  latestWakeAt, budget: { usedTodayMs, closesAtMs, stopsAtMs }, limits: { showsPerHourPerVisitor,
-  showMinutesPerDayPerVisitor, sleepsAfterLastShowMs, awakeHoursPerDay }, hostColo }`. `engine` is
-  `asleep`, `waking`, `ready` or `restarting` (draining or stopping); `awakeForMs` counts from
-  ready; `reopensAt` (the next 00:00 UTC) is set only while the box office is closed;
-  `typicalWakeMs` is the median of the last 20 measured wakes, `null` before the first; `hostColo`
-  stays `null` until M9 adds the trace (Section 14).
+  latestWakeAt, latestWakeMs, budget: { usedTodayMs, closesAtMs, stopsAtMs }, limits: {
+  showsPerHourPerVisitor, showMinutesPerDayPerVisitor, sleepsAfterLastShowMs, awakeMinutesPerDay },
+  hostColo }`. `engine` is `asleep`, `waking`, `ready` or `restarting` (draining or stopping);
+  `awakeForMs` counts from ready; `reopensAt` (the next 00:00 UTC) is set only while the box office
+  is closed; `typicalWakeMs` is the median of the last 20 measured wakes, `null` before the first,
+  and `latestWakeMs` the newest of them. `hostColo` is where the object runs: in production the
+  object fetches `COLO_TRACE_URL` (`https://www.cloudflare.com/cdn-cgi/trace`, a `vars` entry of
+  `wrangler.jsonc`) and stores the trace's `colo` line once known, asking at most once a minute
+  until then; it stays `null` in development, which sets no URL (changed in Step 2, 2026-12-09:
+  `latestWakeMs` and `hostColo` added for M9's records, `awakeHoursPerDay` became
+  `awakeMinutesPerDay` with the 45-minute budget).
 - `POST /wake` answers `202 { engine: "waking", prewake: true }`, `200 { engine: "ready", prewake:
   true }`, `200 { engine: "restarting", prewake: false }` while draining or stopping, `200 { engine:
   "asleep", prewake: false }` after 20 show-less wakes today, or `503 closed_for_today`. It answers
@@ -1490,9 +1495,10 @@ the salt that makes them unlinkable is deleted after a day.
   bounded by the gate (at most 40 choosing per show) and the engine's Hikari pool of 10
   connections. Pretend Bank has its own pool of 3 (D13), so the engine's work cannot starve it.
 - Virtual threads run on a scheduler with explicit parallelism
-  (`-Djdk.virtualThreadScheduler.parallelism=2`, tuned in M8b), so on a fractional CPU one carrier
-  stuck in native code cannot stall the bots, HTTP and the gate together. M8b looks for pinning
-  with JFR's `jdk.VirtualThreadPinned` event in the JVM image.
+  (`-Djdk.virtualThreadScheduler.parallelism=2`, set by the engine at start unless given), so on a
+  fractional CPU one carrier stuck in native code cannot stall the bots and the gate together. M8b
+  was to tune it and look for pinning with JFR's `jdk.VirtualThreadPinned` event in the JVM image;
+  it was dropped on 2026-12-09, so 2 stays.
 - On the page they are called "bots" (in the engineer view, "simulated buyers"). Every count comes
   from the server's state. A crowd graphic that cannot draw one dot per buyer says how many buyers a
   dot stands for. With reduced motion, only the numbers are shown.
@@ -1537,36 +1543,78 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
 
 - Built with the repository root as its context: `build_context: "."` in `wrangler.jsonc` (the
   default would be `engine/`, which has no `mvnw`, `.mvn/` or `shared/`). Every workflow builds
-  through one script, `scripts/build-image.sh`, with that context and command. A root
-  `.dockerignore` keeps out `.git`, `.private`, `.tools`, `node_modules` and `target`. Base images
-  are pinned by digest; M8a records them here.
-- Stage `native-build`: a GraalVM Community 25 builder runs `./mvnw -B -Pnative native:compile
-  -DskipTests` with the root `pom.xml`, `.mvn/` (the wrapper, and `maven.config` with the Maven
-  Central settings) and `shared/show-settings.json` in the context. The binary is built inside
-  the Dockerfile so that the C library it links against is chosen in the same file as the
-  runtime image. Found in M1: a goal given by prefix from the root also runs on
-  the aggregator, so either add `-pl engine` or declare `native-maven-plugin` in the root
-  `pom.xml` with the engine's version, as M1 did for `spring-boot:test-run`. Undeclared, the root
-  resolved the newest plugin (1.1.20) while the engine uses 1.1.18 from Boot's parent.
-- Stage `jvm` (measured in M8b, deployed only if D5 falls back): the same PostgreSQL base with a
-  Java 25 runtime, the extracted jar and an AOT cache from a training run. The training profile
-  turns off Flyway and database connections, because training runs start the app.
-- Final stage (deployed): the official PostgreSQL 18 image (which includes `gosu`), `tini`, the
-  binary and `entrypoint.sh`. The data directory is made by `initdb` at build time. PostgreSQL
-  listens on 127.0.0.1 only, with small memory settings (for example `shared_buffers` 64 MB,
-  `max_connections` 20; M8b tunes them), `dynamic_shared_memory_type=mmap` (so it does not depend
-  on the size of `/dev/shm` in Cloudflare's VM) and `synchronous_commit=off` (D6).
+  through one script, `scripts/build-image.sh`, with that context and command (wrangler 4.171.0
+  runs `docker build --load -t <tag> --platform linux/amd64 --provenance=false -f - <context>`,
+  the Dockerfile on standard input). The root `.dockerignore` lets in only what the Dockerfile
+  copies (`mvnw`, `pom.xml`, `.mvn/`, `shared/show-settings.json`, `engine/pom.xml`,
+  `engine/src/main/`, `engine/entrypoint.sh`), so `.git`, `.private`, `.tools`, `node_modules` and
+  `target` never reach a build.
+- Base images, pinned by the digest of each tag's index, read from the registries' APIs on
+  2026-12-09 (Step 2):
+  - `ghcr.io/graalvm/native-image-community:25i6-25.0.5.1-ol10@sha256:821333cda14e1f820a6905960f2ff415c6c8ef9fa4ee0978e5b04083bbea0feb`
+    (linux/amd64 `sha256:94d85263686595407a3de9902082d42559955a3d0d54544b01f4978545c9bbcf`;
+    GraalVM Community for JDK 25.0.5.1 on Oracle Linux 10, created 2026-11-24; the plain `:25` tag
+    was still 25.0.2, of 2026-01-20);
+  - `postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328`
+    (linux/amd64 `sha256:32f5fdbf4d27ebe0d4552313126a593400f40b21bff207e43617b2305838bce3`;
+    PostgreSQL 18.7-1.pgdg13+5 on Debian 13, created 2026-11-24; the digest that CI's
+    Testcontainers pulled in M7).
+  A newer one: read the tag's index digest from the registry's API, and change it in the
+  Dockerfile and here.
+- Stage `native-build` (as built in Step 2): the builder installs `unzip` (without it the Maven
+  Wrapper fetches Maven's `.tar.gz`, whose checksum is not the one it pins, and stops), then runs
+  `./mvnw -B -ntp -pl engine -Pnative -Dmaven.test.skip=true native:compile` with the root
+  `pom.xml`, `.mvn/` (the wrapper, and `maven.config` with the Maven Central settings),
+  `shared/show-settings.json` and the engine's `pom.xml` and `src/main/`. The whole image build
+  (`scripts/build-image.sh`) took 245 to 295 s on the 4-CPU runner in Step 2's four CI runs of
+  2026-12-09, most of it this stage. The binary is built inside the Dockerfile so that the C
+  library it links against is chosen in the same file as the runtime image. Found in M1: a goal
+  given by prefix from the root also runs on the aggregator, hence `-pl engine`.
+- Found by the native smoke test in Step 2, each fixed in the code: Tomcat's connector set its
+  address by reflection (`setProperty("address")`, a `MissingReflectionRegistrationError` at start;
+  now set on the protocol handler directly); and Flyway found no migration, since a native image
+  cannot list a classpath folder (GraalVM 25 names it `resource:/10!/db/migration`), so the engine
+  ran on an empty schema and `POST /shows` answered `500` (the migrations are now named one by one,
+  `ListedMigrations`). The same commit as the Flyway fix gave the bodies of the bank's `RestClient`
+  calls and `ResponseEntity<?>` answers `@RegisterReflectionForBinding`, as Section 14's row
+  expected, so whether the image needed them was not seen.
+- Stage `jvm`: not built. It was the fallback if native failed (D5), with M8b's measurement, which
+  was dropped.
+- Final stage (deployed), as built in Step 2: the official PostgreSQL 18 image (which includes
+  `gosu`), `tini` from Debian, the binary and `entrypoint.sh`; 581 MiB as built from 4be1ce2's
+  engine (CI run 48319265308; 663 MiB in the two runs before). The data directory is
+  `/var/lib/seatrush/postgres` (`PGDATA`; the base image declares `/var/lib/postgresql` a volume),
+  made by `initdb` at build time, with the role `engine` (no superuser) owning the database
+  `seatrush`; trust authentication, since only processes in the container reach 127.0.0.1.
+  PostgreSQL listens on 127.0.0.1 only, with `max_connections` 20, `shared_buffers` 64 MB,
+  `dynamic_shared_memory_type=mmap` (so it does not depend on the size of `/dev/shm` in
+  Cloudflare's VM) and `synchronous_commit=off` (D6). The engine runs as the user `engine` with
+  `-Xmx384m` (`ENGINE_HEAP`). `STOPSIGNAL SIGTERM` replaces the base image's `SIGINT`, so that
+  `docker stop` sends what the container gets on Cloudflare, where the Durable Object stops it with
+  `signal(15)` (below, "Waking and stopping").
 - Processes: `tini` is PID 1; it reaps zombies and passes signals on. It runs `entrypoint.sh`,
   which starts PostgreSQL as the `postgres` user through `gosu` (PostgreSQL refuses to run as
   root; `pg_ctl -w` returns once it accepts connections), then starts the engine with an explicit
   heap and waits on it. On `SIGTERM` the script stops the engine first, then PostgreSQL
   (`pg_ctl stop -m fast`). If the engine exits by itself, the script stops PostgreSQL and exits
   with the engine's code, so the container stops and `monitor()` reports it.
-- Flyway migrates the empty schema at start-up. If M8b measures more than 300 ms for that, the
-  schema is baked in at build time.
-- Engine settings: `spring.threads.virtual.enabled=true`, `spring.main.keep-alive=true`, the
-  readiness probe on, quiet logging (Section 11), `RestClient` timeouts, the engine's Hikari pool
-  of 10 and the bank's of 3, the virtual-thread parallelism (Section 8). Boot 4.2 turns the
+- What M9 reads of the container (added in Step 2): sessions see no container log on Cloudflare,
+  so before starting the engine the script records the first-wake checks (PID 1's name, the user
+  PostgreSQL runs as, the size of `/dev/shm` and the two settings above) in
+  `SEATRUSH_CONTAINER_CHECKS`, and the engine report carries them in `stats.runtime.container`,
+  with the cgroup's `memory.peak` and CPU time and `/proc/meminfo`'s total and available memory,
+  read at each report, and `stats.runtime.firstApiRequestFrom`: the remote address of the first
+  API request, shown only if it is a private, loopback or link-local one (else "a public address
+  (not shown)"). The Worker's `/engine/stats` passes the report's `stats` on.
+- Flyway migrates the empty schema at start-up, from the list in `ListedMigrations`. The plan was to
+  bake the schema in at build time if M8b measured more than 300 ms for that; M8b was dropped, and
+  the wake times that M9 records include it.
+- Engine settings, as built: the readiness probe on, quiet logging (Section 11), `RestClient`
+  timeouts, the engine's Hikari pool of 10 and the bank's of 3, the virtual-thread parallelism
+  (Section 8). Planned but not set (found 2026-12-10): `spring.threads.virtual.enabled=true`, which
+  would run Tomcat's requests on virtual threads, and `spring.main.keep-alive=true`, which only that
+  needs. M8b was to decide them with its measurements and was dropped, so both connectors run
+  requests on Tomcat's own thread pools, as in every test and in the image's smoke test. Boot 4.2 turns the
   liveness and readiness groups on by itself: M1's `/actuator/health` already listed both, and
   `/actuator/health/readiness` answered `200`, with no setting.
 
@@ -1599,9 +1647,9 @@ As built in M3 (`dev.seatrush.engine.web`):
   application as the API port. The management server is a server of its own, which this
   customizer and the filter never meet; it serves only what its exposure allows (a test checks the
   bank and API routes answer `404` there). The second connector gets Tomcat's own defaults (200
-  threads), not Boot's `server.tomcat.*` settings: M8b sizes it (the staged answer holds one of its
-  threads for 6 s). M5 did not: nothing it measured needs it, and the size depends on the capacity
-  M8b finds.
+  threads), not Boot's `server.tomcat.*` settings. M8b was to size it (the staged answer holds one
+  of its threads for 6 s) and was dropped on 2026-12-09, so the defaults stay; M5 had left it, since
+  nothing it measured needed it.
 - The filter (`LocalPortFilter`, first in the chain) decides by the port the request came in on:
   the bank's connector's port allows `/bank/**` and `/callbacks/pretend-bank`, any other port
   `/api/v1/**`. It checks the path Tomcat routes, and refuses any request whose raw path differs
@@ -1877,16 +1925,16 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Instance size | `basic`: 1/4 vCPU, 1 GiB, 4 GB disk (D4) | `ctx.container.start()` |
 | Sleep when idle | The engine reports running shows; stop 5 min after the last show ended, 2 min after a wake with no show, and after 10 min with no show request whatever the report says. Status and stats requests never count. Platform `setInactivityTimeout` 5 min as the last layer (D23) | Durable Object |
 | The alarm itself | `try`/`finally` always sets the next alarm; every request re-arms a missing one; the budget and uptime are worked out from stored intervals on every request; `monitor()` records exits | Durable Object |
-| Continuous uptime | After 45 min, drain: no new shows, stop 3 min after the last show ended, 30 min later at the latest | Durable Object |
-| Daily awake budget | About 3 h per UTC day: no new wakes or shows from 2 h 50 min; at 3 h the container stops, whatever is running (D24) | Durable Object SQLite |
-| Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, about 45 min of the budget (D22) | Game, Durable Object |
+| Continuous uptime | After 45 min, drain: no new shows, stop 3 min after the last show ended, 30 min later at the latest. With the 45-minute daily budget, only a wake that crosses 00:00 UTC gets this far | Durable Object |
+| Daily awake budget | 45 min per UTC day: no new wakes or shows from 40 min; at 45 min the container stops, whatever is running (D24; about 3 h until 2026-12-09) | Durable Object SQLite |
+| Stray wakes | Early wake only when framed by the portfolio or after a tap; a wake with no show stops after 2 min; at most 20 such wakes a day, though about 20 such wakes of 2 min already use the 40 minutes that close the box office (D22) | Game, Durable Object |
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
 | Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and the day's count is stricter, for seconds to about a minute, while that Join counts its show's time twice, while a show the engine has ended counts as running until the next report, and while a stale report re-opens an ended show until the next one (with an engine that lists no ended shows, by up to about a minute for good; in these two cases, until 00:00 UTC if the container exits before the next report); a show's end, from a report, is late by the answer's time, milliseconds as a rule); burst limits below (approximate) | Durable Object, Worker |
 | No outbound internet | `enableInternet: false` | `start()` |
 | Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.jsonc` |
 | Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |
 | Load tests | Run on GitHub runners; never against the live site without approval (D34) | Process |
-| Account alerts and blocks | Budget alerts at $1 and $3; spend limits as the owner chooses in M9 (below) | Owner, M9 |
+| Account alerts and blocks | Blocking spending limits of $0.01 a month on Workers and on Durable Objects, and a $1 budget alert for the account, which the owner sets in the dashboard before the first deploy (decided 2026-12-09; no session can see them) | Owner |
 
 Rate Limiting binding (approximate, counted per Cloudflare location; periods of 10 or 60 s), keyed
 by the salted visitor hash and checked in the Worker, so a limited request never reaches the
@@ -1909,12 +1957,14 @@ Durable Object (the day's salt comes from it once per isolate):
 - Spend limits cover Workers and Durable Objects (not Containers). Each can block or only alert,
   and a block applies to the whole account for the billing period. Reporting lags, so spend can
   pass a limit before the block takes effect.
-- The owner chooses in M9: (a) blocking spend limits on Workers and on Durable Objects at a
-  catastrophe level, for example $25 each, accepting that a block stops every Worker on the
-  account, the portfolio included, until the owner raises it or the next billing period starts;
-  (b) a separate Cloudflare account for Seat Rush (another $5 plan), so a block there cannot stop
-  the portfolio; or (c) alerts only, accepting the exposure. This design recommends (a): a flood
-  is unlikely, and an outage after $25 is better than an unbounded bill.
+- The owner chose on 2026-12-09 (`TASKS.md`, "Owner decisions in force"), since nothing
+  may be spent past the $5 plan: blocking spend limits on Workers and on Durable Objects at the
+  smallest amount Cloudflare accepts, $0.01 a month each (they count only use past the included
+  amounts), and a $1 budget alert for the whole account, since spend limits do not cover
+  Containers. A Workers block stops every Worker on the account, the portfolio included, until the
+  next billing period or a change of the limit (static assets still serve); a Durable Objects
+  block refuses new requests to every Durable Object. Not chosen: limits at a catastrophe level
+  such as $25, a separate Cloudflare account, or alerts only.
 - Whichever is chosen, a game makes few requests (polls once a second), the Worker answers every
   refusal itself, and the Durable Object answers status and stats from memory.
 
@@ -1939,19 +1989,28 @@ Memory covers the first 25 awake hours, disk the first 50, CPU the first 25 at f
 |---|---|---|---|
 | Light: 100 wakes of about 7 min (2 min play + 5 min idle) | 12 | $0.00 | $0.00 |
 | Busy: 600 wakes | 70 | about $0.43 | about $1.24 |
-| Budget used every day (3 h, plus up to 70 s of stop lag, x 31) | 93.6 | about $0.66 | about $1.90 |
+| Budget used every day (45 min, plus up to 70 s of stop lag, x 31) | 23.9 | $0.00 | $0.00 |
 | Every guard fails, awake all month | 730 | about $7.89 | about $19.72 |
 
+- Since 2026-12-09 the daily budget is 45 minutes (D24), so a month has at most 85,870 awake
+  seconds (2,770 a day, 31 days), 23.9 hours: 23.9 GiB-hours of memory of the 25 included, 357.8
+  vCPU-minutes at full quota of the 375, and 95.4 GB-hours of disk of the 200. The busy row above
+  can no longer happen: the budget closes the box office first. (With the 3 h budget, the row for
+  a budget used every day was 93.6 hours: about $0.66 with the CPU idle and $1.90 at full quota.)
 - Each instance size gets the daily budget that keeps the worst month at that budget, with CPU at
-  full quota, under $2: `basic` 3 h (about $1.90); `standard-1` 1 h (about $1.61; at 3 h it would
-  be about $6.16). A custom size, if `start()` accepts one, is worked out the same way before it is
-  used. Changing size means changing the budget in the same commit.
+  full quota, inside the included amounts (under $2 until 2026-12-09): `basic` 45 minutes. A
+  larger size needs a smaller budget, and memory binds first: `standard-1`'s 4 GiB use up the
+  25 GiB-hours in 6.25 hours, about 12 minutes a day less the stop lag. So `basic` is the only
+  size; if it runs short, that is recorded and the owner decides. A custom size, if `start()`
+  accepts one, is worked out the same way before it is used. Changing size means changing the
+  budget in the same commit.
 - These figures assume no other app on the account uses Containers, since the included amounts
   are shared. M9 checks that with `wrangler containers list`.
 - Durable Object duration is billed at 128 MB while the object is active or waiting on I/O, which
   includes a pending `monitor()` (up to 15 minutes at a time), so it follows the container's awake
-  time: about 42,000 GB-s a month at the budget, 328,500 GB-s awake all month. 400,000 GB-s are
-  included for the whole account, so this fits unless other apps use Durable Object duration. Past
+  time: about 10,700 GB-s a month at the 45-minute budget (85,870 s x 0.125 GB; about 42,000 with
+  the 3 h budget), 328,500 GB-s awake all month. 400,000 GB-s are included for the whole account,
+  so this fits unless other apps use Durable Object duration. Past
   it, $12.50 per million GB-s: at most about $4.11 even awake all month. M9 checks the account's
   other Durable Object use.
 - Requests: a game makes about 90 API requests (polls once a second for about 75 s, status checks
@@ -2029,8 +2088,11 @@ list the portfolio. Production values:
 
 - None in the repo. `.dev.vars`, `.env*` and `.tools/` are gitignored.
 - The only secrets are the deploy credentials, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`,
-  stored in the GitHub `production` environment by the owner. The token has Account > Workers
-  Scripts > Edit and Account > Containers > Edit, for this one account.
+  stored by the owner as repository secrets (no `production` environment since 2026-12-09, D28).
+  The token has Account > Workers Scripts > Edit and Account > Containers > Edit, for this one
+  account. `deploy.yml` passes them to `wrangler-action` and to the steps that run wrangler, and
+  nowhere else; the registry password that the image cleanup asks wrangler for lasts 5 minutes and
+  is masked in the log.
 - The visitor-hash salt is made by the Durable Object and the buyer-token key by the engine at
   each start. Neither is configured, so there is no app secret.
 - GitHub Actions are pinned to commit SHAs, and base images to digests. Maven versions come from
@@ -2454,6 +2516,10 @@ after it that no longer lists the show, not by one asked before.
 
 ### Load test (D33, D34)
 
+Dropped by the owner on 2026-12-09 with M13, in the re-plan after M7: the page and the README
+publish no load-test number. The design below is kept in case it is ever run; the crowd routes it
+uses exist since M5.
+
 - `loadtest/`: Java 25, `java.net.http.HttpClient`, one virtual thread per buyer. It uses a crowd
   show (Section 5, `loadtest` profile only): N seats, no bots, and HTTP buyers that join through
   `POST /test/crowds/{showId}/buyers`. In the queue they poll every 5 s (`nextPollMs`), then every
@@ -2482,13 +2548,14 @@ after it that no longer lists the show, not by one asked before.
   commits them with the result, as github-actions[bot], with the run URL in the message.
 - The engineer view shows `latest.json` from the build, or "Not run yet."
 
-### Start-up and capacity measurement (M8b)
+### Start-up and capacity measurement (M8b, dropped)
 
-CI runs each image (native and JVM) 5 times under `docker run --cpus=0.25 --memory=1g`, the size of
-`basic`. It times start to the first ready answer on the management port, records peak memory, and
-finds how many shows can run at once with the 95th-percentile hold time under 100 ms. It writes
-`results/startup/<date>-<commit>.json`. A CPU quota on a runner is not a Cloudflare instance, so
-M9 and M14 repeat the wake measurement on the real platform.
+Dropped by the owner on 2026-12-09, in the re-plan after M7, to keep the project simple: the start-up
+and memory come from what M9 records on Cloudflare (the Durable Object's measured wakes, the
+engine report's cgroup figures and the dashboard's metrics), and the cap of 2 shows at once stays
+as set. The plan was to run each image 5 times under `docker run --cpus=0.25 --memory=1g` in CI,
+time start to the first ready answer, record peak memory, find how many shows fit with the
+95th-percentile hold time under 100 ms, and commit `results/startup/<date>-<commit>.json`.
 
 ## 13. Repository, deployment and the owner's one-time actions
 
@@ -2650,9 +2717,8 @@ as the portfolio. M9 records the real one.
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| `ci.yml` | push to `main`, pull request | As built in M7, two jobs: the engine's `./mvnw -B verify -Dseatrush.test.db=testcontainers` (Temurin 25 via `setup-java`, `postgres:18` pulled first), and the Worker's type check and Vitest tests with the scripts' `node --test` tests (Node 26.3.1); each ends with `scripts/ci-report.mjs` (below). To come with the game: its tests and build, and browser checks against the engine jar and a `postgres:18` service |
-| `image.yml` | push to `main` touching `engine/`; by hand | Builds the native and JVM images with `scripts/build-image.sh`; smoke test (`scripts/play.mjs` against `docker run`) and port checks; from M8b, start-up and capacity measurement under `--cpus=0.25 --memory=1g`. By hand with `publish: true`, it commits `results/startup/*.json` |
-| `deploy.yml` | by hand only; environment `production` (owner must approve) | Builds the game; `cloudflare/wrangler-action@v4` with `command: deploy`, which builds `engine/Dockerfile` with the repository root as context, pushes it to `registry.cloudflare.com` and uploads the Worker; `WRANGLER_SEND_METRICS=false`; then deletes all but the two newest engine images; then `scripts/check-live.mjs` (headers, `/status`, no wake). With input `play: true` it also plays one show; with `record: true` it records that show and commits it to `results/replays/` |
+| `ci.yml` | push to `main`, pull request | As built in M7, two jobs: the engine's `./mvnw -B verify -Dseatrush.test.db=testcontainers` (Temurin 25 via `setup-java`, `postgres:18` pulled first), and the Worker's type check and Vitest tests with the scripts' `node --test` tests (Node 26.3.1); each ends with `scripts/ci-report.mjs` (below). Added in Step 2 (2026-12-09): the job `image`, which builds the native image with `scripts/build-image.sh` and runs `scripts/check-image.sh` (the checks inside the image, the port checks, `docker stop`, and one show played by `scripts/play.mjs`), and on a push to `main`, once all three jobs pass, the job `deploy`, which calls `deploy.yml`. The planned `image.yml` became that job, without M8b's measurement (dropped). To come with the game: its tests and build, and browser checks against the engine jar and a `postgres:18` service |
+| `deploy.yml` | called by `ci.yml` on a push to `main`; by hand (input `live-run`) | As built in Step 2 (D28): deploys only if the push changed what is deployed or its message says `[live-check]`, and only with both repository secrets (else a notice, and it passes). Writes the placeholder page and its `_headers` to `game/dist`; `cloudflare/wrangler-action` v4.1.3 with wrangler 4.171.0 and `command: deploy`, which builds `engine/Dockerfile` with the repository root as context, pushes it to `registry.cloudflare.com` and uploads the Worker; `WRANGLER_SEND_METRICS=false`. Then, each as notices: the deploy's output, `wrangler containers list` and `wrangler containers images list`, `scripts/cleanup-images.mjs` (keeps the two newest engine images by build time, and the one the app runs) and `scripts/check-live.mjs` (headers, `/status`, a foreign `Origin`; no wake). With `[live-check]` or `live-run`, `scripts/live-run.mjs` plays one show and measures the stops (three wakes). Recording a live show for the replay is left to M14 (Step 4) |
 | `load-test.yml` | by hand | Section 12 |
 
 `native.yml`, a weekly `./mvnw -PnativeTest test` planned for M7, was dropped by the owner on
@@ -2698,12 +2764,9 @@ deploy`. Test it once before relying on it.
 | Milestone | Action |
 |---|---|
 | M7 | Create the GitHub repo, public if possible (free 4-CPU, 16 GB runners; required reviewers on environments with GitHub Free). Choose the licence and confirm the first push. |
-| M8a | In the repo's Actions settings, let workflows write contents, so CI can commit measured results. |
-| M9 | Create a Cloudflare API token for this account only: Account > Workers Scripts > Edit and Account > Containers > Edit. |
-| M9 | Create the GitHub environment `production` with yourself as required reviewer, and add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` there. |
-| M9 | Set Cloudflare budget alerts at $1 and $3, and choose how request floods are bounded (Section 10): blocking spend limits on Workers and Durable Objects at a catastrophe level (recommended), a separate account, or alerts only. |
-| M9 | Confirm the Durable Object's location hint: `apac`, unless most visitors are expected from another region. |
-| M9 | Approve the first deploy (a placeholder page plus the API). |
+| Step 2 (M9) | Create a Cloudflare API token for this account only: Account > Workers Scripts > Edit and Account > Containers > Edit. Add it and the account ID as the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (no `production` environment and no approval since 2026-12-09, D28). |
+| Step 2 (M9) | Before the first deploy, set blocking spending limits of $0.01 a month on Workers and on Durable Objects, and a $1 budget alert (decided 2026-12-09, Section 10). The location hint `apac` was confirmed the same day. |
+| Step 2 (M9) | Read what only the dashboard shows: a search of the logs for the tester's IP address (the deploy run prints it), the container's CPU and memory metrics, the account's Durable Object duration from other apps, and the next day's billing page with the Containers usage. |
 | M10 | Approve the invented names and the look (Section 15). They live in one copy file, so a change later is cheap. |
 | M14 | Approve the production deploy of the game, a short live capacity check (a few scripted shows), and recording one live show for the replay. |
 | M15 | Approve the portfolio entry and the portfolio deploy, and try the game on your own phone. |
@@ -2713,31 +2776,31 @@ deploy`. Test it once before relying on it.
 
 | Unknown | Settled in | How |
 |---|---|---|
-| Wake time on `basic` for the native and JVM images | M8b, M9 | CI under a 1/4-CPU quota; then the Durable Object's measured wakes on Cloudflare |
-| Whether native engine + PostgreSQL + 2 shows fit in 1 GiB | M8b, M9 | Peak memory under `--memory=1g`; Cloudflare metrics. M4 measured one in-process show on the JVM here, not in a container: 85 MiB of heap in use at its peak, sampled every 20 ms, under G1 with a 7.9 GiB maximum heap (`TASKS.md`, "Verified in M4"); that includes uncollected garbage and leaves out the rest of the process and PostgreSQL |
-| `availableProcessors()`, the GC chosen and carrier threads on a 1/4 vCPU | M9 | The engine logs them once at start; the engineer view shows them. Since M4 the start-up line exists (`EngineApplication.logRuntime`: processors, the virtual-thread scheduler's parallelism, the maximum heap, the collectors), and falls back to the property if the scheduler's management bean is missing, as it may be in a native image |
-| Whether `start()` accepts a custom size with a fractional `vcpu` (the API page says `memoryMib` and `diskMb` must be positive integers and says nothing about `vcpu`) | M9, only if `basic` misses its targets | Try one; else `standard-1` |
+| Wake time on `basic` for the native image | M9 | The Durable Object's measured wakes on Cloudflare (`latestWakeMs`, `typicalWakeMs`). M8b's measurement in CI under a 1/4-CPU quota was dropped on 2026-12-09, and the JVM image was not built (D5). On a GitHub runner with no CPU limit, the native image answered ready 735 to 1,288 ms after `docker run` in Step 2's three runs that started it (2026-12-09) |
+| Whether native engine + PostgreSQL + 2 shows fit in 1 GiB | M9 | Cloudflare's metrics and the engine report's cgroup figures (Section 9). In CI under `--memory=1g` (no CPU limit), the container's peak was 120 MiB at the first ready answer (2717a7e, 2026-12-09); `scripts/check-image.sh` reads the report again after its one show (since 2026-12-10). M4 measured one in-process show on the JVM here, not in a container: 85 MiB of heap in use at its peak, sampled every 20 ms, under G1 with a 7.9 GiB maximum heap (`TASKS.md`, "Verified in M4"); that includes uncollected garbage and leaves out the rest of the process and PostgreSQL |
+| `availableProcessors()`, the GC chosen and carrier threads on a 1/4 vCPU | M9 | The engine logs them once at start, and its report carries them (`stats.runtime`, `RuntimeFacts`). Since M4 the start-up line exists (`EngineApplication.logRuntime`: processors, the virtual-thread scheduler's parallelism, the maximum heap, the collectors), and falls back to the property if the scheduler's management bean is missing. In the native image on a 4-CPU runner (2026-12-09): 4 processors, parallelism "2 (as set; the scheduler's bean is not available)", a 384 MiB maximum heap, and the collectors "unknown", because the missing bean blanked both facts; since 2026-12-10 each fact is read on its own |
+| Whether `start()` accepts a custom size with a fractional `vcpu` (the API page says `memoryMib` and `diskMb` must be positive integers and says nothing about `vcpu`) | Not planned | `basic` is the only size since 2026-12-09 (D4); another size is the owner's decision |
 | The exact token permissions for a container deploy | M9 | First deploy; add the permission an error names |
 | Whether `wrangler dev` can reach `localhost:8080` and `8081`, or run containers without Docker | M6 | Settled 4 Dec 2026: `wrangler dev --help` (4.171.0) shows no switch for containers, and a container needs Docker. The dev config's Durable Object reached the dev engine's management port (8081) and its API (on 18080 here, since another program holds 8080), and `scripts/play.mjs` played whole shows through it (`TASKS.md`, "Verified in M6") |
 | Exact wrangler keys (`exports`, `ratelimits`, `limits`, `build_context`, `observability.logs.invocation_logs`) | M6, M9 | M6 (4 Dec 2026): all checked against wrangler 4.171.0's schema; a dry run of the production config without its `containers` block passed, and with it needs Docker (Section 13). M9's first deploy validates the `containers` block |
 | Whether other apps on the account use Containers or Durable Object duration | M9 | `wrangler containers list`; the billing page |
-| Where the Durable Object landed | M9 | On its first start the object fetches `https://www.cloudflare.com/cdn-cgi/trace` once and stores the `colo` line as `hostColo`, shown in `/status` (best effort; else the round trip of `/status` from a phone in the hinted region) |
-| Which remote address the engine sees for Durable Object traffic | M9 | The engine's once-per-start log line; no design decision depends on it (D37) |
-| Whether requests or alarms keep the container awake | M9 | Harmless by design (D23); M9 leaves the engineer view open and checks the container stops within 7 minutes of the last show |
-| Base image digests for the GraalVM builder and PostgreSQL 18 | M8a | Pull them in CI; the binary must run in the final image |
-| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M8a | The native smoke test when the container image is built (the weekly `nativeTest` planned from M7 was dropped by the owner on 2026-12-09, D5). M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange. On those records, after M3's review: Spring's AOT step (`spring-boot:process-aot`, run on the JVM here on 4 Dec) wrote reflection hints for the controllers' declared types only (`PretendBank.ChargeRequest`, `PretendBankController.ChargeAnswer` and `PayerCharges`, `BankCallback`), none for the `RestClient` payloads (`BankClient.ChargeBody`, `BankCharge`, `BankRefund`, `BankClient.PayerCharges`, `PretendBankOutbox.Event`) or the `ResponseEntity<?>` bodies (`PretendBankController.RefundAnswer`, `BankProblem`). Whether a native image then fails was not run (no GraalVM here); if it does, `@RegisterReflectionForBinding` on those types. Added in M5, also not run natively: the buyer tokens' `HmacSHA256` and `SecureRandom` (made at run time, in a bean), the engine report's actuator endpoint, and the management server's filter, registered through `META-INF/spring/...ManagementContextConfiguration.imports`; the API writes its answers from maps, not records |
-| `/dev/shm` size, the user and signals in Cloudflare's VM | M9 | Checked on the first live wake; `mmap` shared memory and `tini` make the first two harmless |
+| Where the Durable Object landed | M9 | As built in Step 2: the object fetches `COLO_TRACE_URL` (`https://www.cloudflare.com/cdn-cgi/trace`), stores the `colo` line as `hostColo`, shown in `/status`, and asks at most once a minute until it knows (Section 5; best effort; else the round trip of `/status` from a phone in the hinted region) |
+| Which remote address the engine sees for Durable Object traffic | M9 | The engine report's `stats.runtime.firstApiRequestFrom`, shown only if private, loopback or link-local (built in Step 2, since sessions see no container log); no design decision depends on it (D37) |
+| Whether requests or alarms keep the container awake | M9 | Harmless by design (D23); M9's live run (`scripts/live-run.mjs`) polls `/engine/stats` and `/status` every 5 s after its show, as an open engineer view would, and checks the container stops within 7 minutes of the show's end |
+| Base image digests for the GraalVM builder and PostgreSQL 18 | M8a (Step 2) | Settled 2026-12-09: both pinned by digest in `engine/Dockerfile` and listed in Section 9; the binary runs in the final image (CI's smoke test) |
+| Native-image hints for Flyway, the JDBC driver, `JdbcClient` row mapping, `@Retryable` proxies, the management server on its own port and the second connector | M8a (Step 2) | Settled 2026-12-09 for what one show reaches: the native image built and played a whole show in CI (run 48319265308) after the two fixes in Section 9 (the connector's address, Flyway's migrations), with `@RegisterReflectionForBinding` added on the bank's payloads before any failure showed. Paths the show did not reach, such as refunds (it had none), have not run natively. The planning notes follow. The native smoke test when the container image is built (the weekly `nativeTest` planned from M7 was dropped by the owner on 2026-12-09, D5). M3 registered `db/bank/**` (Pretend Bank's migrations) itself; also to check: `@EnableResilientMethods`, the bank's hand-made Hikari pool, the JDK HTTP client, Jackson 3 on the records the bank and the engine exchange. On those records, after M3's review: Spring's AOT step (`spring-boot:process-aot`, run on the JVM here on 4 Dec) wrote reflection hints for the controllers' declared types only (`PretendBank.ChargeRequest`, `PretendBankController.ChargeAnswer` and `PayerCharges`, `BankCallback`), none for the `RestClient` payloads (`BankClient.ChargeBody`, `BankCharge`, `BankRefund`, `BankClient.PayerCharges`, `PretendBankOutbox.Event`) or the `ResponseEntity<?>` bodies (`PretendBankController.RefundAnswer`, `BankProblem`). Whether a native image then fails was not run (no GraalVM here); if it does, `@RegisterReflectionForBinding` on those types. Added in M5, also not run natively: the buyer tokens' `HmacSHA256` and `SecureRandom` (made at run time, in a bean), the engine report's actuator endpoint, and the management server's filter, registered through `META-INF/spring/...ManagementContextConfiguration.imports`; the API writes its answers from maps, not records |
+| `/dev/shm` size, the user and signals in Cloudflare's VM | M9 | Checked on the first live wake, from the engine report's `stats.runtime.container` (Section 9); `mmap` shared memory and `tini` make the first two harmless. In CI's image (2026-12-09): PID 1 `tini`, PostgreSQL as `postgres`, `/dev/shm` 64 MiB (Docker's default), `mmap`, `synchronous_commit` off |
 | Registry storage price and limit | M9 | `wrangler containers images list` and the billing page |
 | zonky's Windows PostgreSQL 18 binaries on this machine | M1 | Settled 3 Dec 2026: PostgreSQL 18.7 (binaries 18.7.0, zonky 2.2.2) ran here, and the database tests pass |
-| Tomcat connection defaults on Boot 4.2 | M13 | Read the 4.2 property reference; set both values explicitly |
-| How many shows run at once within targets | M8b, M14 | Measured; the cap follows |
+| Tomcat connection defaults on Boot 4.2 | Not planned | M13 was dropped on 2026-12-09; Tomcat's defaults stay (Section 9) |
+| How many shows run at once within targets | M14 | Step 4's capacity check on the live instance; the cap follows, and is 2 until then (D15; M8b was dropped) |
 | Feel numbers: 360 waiting, 12 a second, 8 times, 1 to 4 s think time | M11 | Play-tests; tuned in `shared/show-settings.json` |
 | Tabular figures in the two fonts | M10 | Inspect the font features; else fixed-width digit cells |
 | One dot per buyer legible at 390 px | M10 | Screenshot; else "each dot = N buyers" |
 | Reduced motion and `dvh` inside a cross-origin frame | M10, M14 | Browser checks in a cross-origin frame; a real phone |
 | Whether `away` and `leave` with `keepalive` reach the server when a phone locks or a frame reloads | M11, M14 | Network log in the frame harness; a real phone |
 | Rate Limiting binding price | M14 | The billing page after a week |
-| Real CPU use while awake (worst cases assume full quota) | M9, M14 | Container metrics (`cpuTimeSec`) |
+| Real CPU use while awake (worst cases assume full quota) | M9, M14 | Container metrics (`cpuTimeSec`); the engine report's cgroup CPU time (Section 9) |
 
 Not pursued: CRaC (needs platform support; container snapshots keep only the disk, not a running
 process, so they don't help start-up), Neon or another outside database (D6), jqwik (D29),
@@ -2992,8 +3055,8 @@ All copy lives in one file in the game, so names can change in one place.
   after {8:00 am}. *(review; `visitor_daily_limit`, the visitor's local time)*
 - You're offline. Seat Rush needs the internet to reach its ticket server.
 - The box office has closed for today. *(new)*
-- The ticket server runs for about {3} hours a day to keep its bill small. It opens again at
-  {8:00 am}. *(new; the visitor's local time)*
+- The ticket server runs for {45} minutes a day to keep its bill small. It opens again at
+  {8:00 am}. *(new; the visitor's local time; hours became minutes on 2026-12-09, D24)*
 
 ### Waiting room and doors
 
@@ -3230,7 +3293,7 @@ What runs where:
   processor and uses the {Serial} garbage collector. *(new; from the engine's start-up log)*
 - Limits that keep the bill bounded: 1 container, at most {2} shows at once and one per visitor,
   {10} shows an hour and {30} minutes a day per visitor, bots stop within 3 minutes, the server
-  sleeps {5} minutes after the last show, and it runs for about {3} hours a day at most. *(changed:
+  sleeps {5} minutes after the last show, and it runs for {45} minutes a day at most. *(changed:
   "every show ends within 3 minutes" is untrue once a visitor asks for more time)*
 
 Live from the server:
