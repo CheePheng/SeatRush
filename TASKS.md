@@ -1,6 +1,6 @@
 # TASKS
 
-Last updated: 2026-12-10, when this file was trimmed at the owner's request. The old Status
+Last updated: 2026-12-10, with Step 3's build. Trimmed the same day at the owner's request. The old Status
 entries, the Verified, Review and Found logs of M1 to M7 and the done milestones are in git history
 (`git show 7c2916b:TASKS.md`); `ARCHITECTURE.md`, the code and the tests cite those sections by name.
 
@@ -37,7 +37,15 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   `if` tested `tee`'s exit code, so the failed build passed and only `docker run` failed, finding no
   image. The step now sets `pipefail`; under `bash -e` here, a failing stand-in build now reaches the
   step's error annotation.
-- Next: Step 3, the browser game.
+- CI green on ac7e9a3 (2026-12-10, https://github.com/CheePheng/SeatRush/actions/runs/48505355788):
+  266 engine tests and 1 integration test, 180 Vitest, 46 `node --test`; the image built in 399 s
+  (0cc1dc8's step took 405 s, so Section 9's 245-295 s is no longer the whole range), 581 MiB,
+  ready 843 ms after `docker run` (native start 0.318 s); its show sold 432 of 432 with
+  `chargedTwice` 0, peak 180 MiB with 7.80 s of CPU, `docker stop` 307 ms. 72236eb's failure was
+  transient (the same inputs built on the retry); its cause is not known.
+- Step 3 built (2026-12-10, below): the game in `game/`, its model's tests, its browser checks
+  (12 of 12) and `scripts/ci-show.mjs`. Waiting for the owner: the names and the look (from the
+  screenshots), then 5 play-tests for the feel numbers.
 
 ## Owner decisions in force
 
@@ -110,6 +118,53 @@ Done when:
   finds the hold still yours with the same time left; a reduced-motion run has no animation;
 - after 5 play-tests the feel numbers (360 waiting, 12 a second, 8 times) are tuned in
   `shared/show-settings.json` and recorded with the measured show lengths.
+
+### Built 2026-12-10, and what is left
+
+- `game/` is its own npm package (Vite 8, TypeScript 7, Preact 11). `src/model/` is the show: the
+  hall and seat ranks of `Hall.java`, the seeded shuffle at doors open, the gate (12 a second,
+  40 choosing, free seats above buyers choosing), the wait estimate of 6.2 (gate rate for the
+  first 2 s, then the last 10 s), bots as Section 8 plans them (think 1-4 s, first pick at u
+  squared of a snapshot refreshed each second, 3 attempts, 8 in 100 payments staged), holds with
+  More time, Pretend Bank by idempotency key (staged first payment: the money is taken, the answer
+  is late, the retry finds it; the bank's message settles it 16 s after Pay if nobody retries; a
+  hold lost after paying is refunded) and the end-of-show check from the seat records, tickets and
+  charges. 18 Vitest tests, among them four whole shows (seed 278627 included) with every check 0,
+  at most 12 admissions in any second, the same places for the same seed, Skip keeping the order.
+  The model's step is 10 ms; an admission is timed at its token's due time, which the first gate
+  test caught (13 in 990 ms when timed at the step).
+- Model runs on this PC (2026-12-10, a scripted visitor who waits 5 s, then pays and retries,
+  6 seeds): sold out in 43.0 to 46.1 s of wall time, bots tried taken seats 50 to 83 times,
+  29 to 40 payments retried. CI's engine show (seed 278627): 83 and 36.
+- The panel's CI numbers come from `game/src/ci-show.json`, written by `scripts/ci-show.mjs` from
+  the run's "Smoke-test show" notice (three API calls; it refuses a show with any money or seat
+  check above 0 or an unfinished check; 3 `node --test` tests). Now: run 48505355788 (ac7e9a3).
+- Copy: `game/src/copy.ts` holds every word and the four names. Lines of Appendix A that spoke of
+  a live server now say what is true of the static game (ARCHITECTURE.md 15, "As built in Step 3").
+- Browser checks (`npm run check`, 12 of 12 on 2026-12-10, Edge 158 on Windows 11, on the
+  build, served by `vite preview` with `dist/_headers` and framed by `checks/harness.mjs` on
+  another origin with the portfolio's sandbox): screenshots of the first screen, waiting room,
+  queue, seat map and ticket at 390x844, 844x390 and 1440x900, in normal and reduced motion, plus
+  the open block, the panel and the four end screens, checked by eye; no console errors, CSP
+  violations, failed requests or requests to another site; keyboard only to the ticket (one tab
+  stop for the map, arrows between blocks, Home and End in the seat grid, focus on the headings at
+  your turn, the hold, the timeout and the ticket, focus rings 3 px, Escape returns focus) and
+  the game's own focus moves never scrolled the harness page (it was scrolled to 120 before each);
+  pointer to the ticket with the status region and the page titles recorded; Skip hiding with
+  focus sends it to the queue heading; the end screens reached through `?test` hooks; hidden 90 s
+  mid-hold, the hold kept 119.99 s and no seat sold meanwhile; in reduced motion no animation
+  longer than 120 ms and no crowd.
+- Recorded for Section 15: gzipped, the JS is 21.17 kB, the CSS 3.52 kB and the HTML 0.53 kB; the
+  three WOFF2 subsets are 39.1 kB. Tabular figures: Big Shoulders 900 has none ("111" is 97.11 px,
+  "888" 174.39 px at 112 px, with `tabular-nums`), Atkinson Hyperlegible Next 700 has them
+  (36.03 px each at 19 px); the big numbers stay in Big Shoulders because each stands alone on its
+  line, left-aligned, so a change of width moves nothing else. Crowd strip at 390 px: one dot per
+  buyer, a snake of 12 lanes of 29 (348 buyers) from the gate, the rest as "N bots behind you";
+  rows that wrapped made dots streak across the grid, so each lane runs back the other way; hidden
+  in reduced motion.
+- Left: the owner approves the names and the look from the screenshots; 5 play-tests, then the
+  feel numbers tuned and recorded with the measured show lengths. CI builds the game and runs its
+  model tests; the browser checks run here only.
 
 ## Step 4: online and on the portfolio
 

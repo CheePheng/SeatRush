@@ -71,7 +71,7 @@ jobs:
           "Engine integration tests (Failsafe)=engine/target/failsafe-reports"
 
   worker:
-    name: Worker and scripts
+    name: Worker, scripts and game
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -84,6 +84,9 @@ jobs:
         with:
           node-version: "26.3.1"
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            game/package-lock.json
 
       - run: npm ci
 
@@ -100,12 +103,25 @@ jobs:
           --test-reporter=junit "--test-reporter-destination=$RUNNER_TEMP/node-tests.xml"
           "scripts/tests/*.test.mjs"
 
+      # The game (game/, its own package): the browser's model of the engine's rules, tested, then the
+      # page type-checked and built to static files. Its browser checks (game/checks/run.mjs) run on the
+      # development machine, in Edge.
+      - name: Game install
+        run: npm ci --prefix game
+
+      - name: Game model tests (Vitest)
+        run: npm test --prefix game -- --reporter=default --reporter=github-actions --reporter=junit "--outputFile.junit=$RUNNER_TEMP/game.xml"
+
+      - name: Game build
+        run: npm run build --prefix game
+
       - name: Report
         if: ${{ !cancelled() }}
         run: >-
           node scripts/ci-report.mjs
           "Worker tests (Vitest)=$RUNNER_TEMP/vitest.xml"
           "Script tests (node --test)=$RUNNER_TEMP/node-tests.xml"
+          "Game model tests (Vitest)=$RUNNER_TEMP/game.xml"
 
   # The engine's container image (TASKS.md, M8a as re-planned in Step 2; ARCHITECTURE.md Section 9): built
   # by scripts/build-image.sh with the command wrangler deploy runs, then checked inside and played one

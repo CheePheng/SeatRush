@@ -1,0 +1,23 @@
+{
+  "name": "seat-rush-game",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "node ../scripts/make-headers.mjs && tsc -p tsconfig.json && vite build",
+    "preview": "vite preview --port 4173 --strictPort",
+    "test": "vitest run",
+    "check": "node checks/run.mjs"
+  },
+  "dependencies": {
+    "@fontsource/atkinson-hyperlegible-next": "5.3.1",
+    "@fontsource/big-shoulders": "5.3.1",
+    "preact": "11.3.0"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.2",
+    "typescript": "7.0.2",
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
+  }
+}

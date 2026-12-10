@@ -4,12 +4,15 @@
 
 A ticket rush built to be played as a small game: one visitor and a queue of bots go after the
 same seats at once, and the booking engine must never sell a seat twice, however the requests
-race. Work in progress: the engine is built and tested; the game comes next.
+race. Work in progress: the engine and the game are built; putting the game online comes next.
 
 ## What runs where
 
-- **The game** (next to be built) will run in the visitor's browser and be hosted as plain files.
-  It is a portfolio demo: no live server takes part in it.
+- **The game** (`game/`) runs in the visitor's browser and is hosted as plain files. It is a
+  portfolio demo: no live server takes part in it. The show it plays (the queue, 3,000 bots,
+  432 seats and Pretend Bank) is a small TypeScript model of the engine's rules, with the
+  engine's own settings (`shared/show-settings.json`). Its "How it works" panel says so, and
+  shows the numbers of the latest show the real engine played in CI, with the run's link.
 - **The engine** (`engine/`) is Java 25 and Spring Boot 4.2 on PostgreSQL 18. It does not run
   live. On every push, CI builds it into a native container image, with PostgreSQL inside, and
   plays a whole show in it, checking that no seat is sold twice and no payment is charged twice.
@@ -44,8 +47,20 @@ The Worker and the scripts need Node.js:
     npm run typecheck
     node --test "scripts/tests/*.test.mjs"
 
+The game is its own package:
+
+    cd game
+    npm ci
+    npm test          # the model of the engine's rules
+    npm run dev       # http://localhost:5173
+    npm run build     # static files in game/dist
+    npm run check     # browser checks on the build, in the installed Edge or Chrome
+
+`node scripts/ci-show.mjs` refreshes the CI show the game's panel quotes (`game/src/ci-show.json`)
+from the latest green run on `main`.
+
 CI ([`ci.yml`](.github/workflows/ci.yml)) runs all of these on every push to `main` and every pull
-request, the engine's tests on Docker.
+request, apart from the game's browser checks, and the engine's tests on Docker.
 
 ## Licence
 

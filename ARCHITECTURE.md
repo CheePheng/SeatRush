@@ -2925,6 +2925,37 @@ count updates. With reduced motion the seats change without movement and only th
   recorded real show (`results/replays/`, with its date), under a banner that says it is a
   recording.
 
+### As built in Step 3 (2026-12-10, the static game, D39)
+
+The section above was written for a live engine. The static game keeps its look, flow, words and
+access rules, and departs from it where nothing runs behind the page (`TASKS.md`, Step 3, has the
+checks and numbers):
+
+- The show runs in the page: `game/src/model/` plays the queue, the gate, the bots, the holds,
+  Pretend Bank and the end-of-show check by the rules of 6.1 to 6.6 and Section 8, with the
+  numbers of `shared/show-settings.json`. There is no polling, waking, away or leave call, no
+  replay of recorded shows and no box-office or limit screen.
+- "For engineers" became a short "How it works" panel (`TASKS.md`, 2026-12-09): this show runs in
+  your browser; the Java engine is tested and built on GitHub, where it plays a whole show on every
+  push; that show's numbers with its date, commit and link (from `scripts/ci-show.mjs`, never
+  typed in); the five promises; what is staged; the code. It is a full-height sheet on phones and
+  a 480 px column from 960 px, and not a modal `<dialog>`: the game behind it is made `inert`, and
+  Escape or Close gives focus back to what opened it.
+- Hidden page: the whole show pauses, not only the visitor's turn and hold, and with no 3-minute
+  limit: nothing runs anywhere else, so there is nothing to bound.
+- Words: the copy deck's lines that spoke of a live server now say what is true here. "Everyone
+  else in line is a bot run by the server" lost "run by the server"; the staged timeout says "what
+  happens next follows the booking engine's rules" instead of "the real server at work"; the bug
+  lines end "That's a bug." The link preview no longer claims a live Java server.
+- The queue is drawn as a snake of barrier lanes (12 of 29 at 390 px), one dot per buyer, so that
+  each step forward is to the next spot: in rows that wrapped, dots streaked across the grid.
+- The visitor's map redraws about 10 times a second from the model, so a suggested seat is rarely
+  stale; the next-best fallback is still there for when it is.
+- The big numbers stay in Big Shoulders though it has no tabular figures: each stands alone,
+  left-aligned, so a change of width moves nothing else.
+- `?seed=<n>` fixes the bots' plans; `?test` adds the hooks the browser checks use to reach the end
+  screens (`window.seatRush`). Neither is linked from the page.
+
 ## 16. Sources
 
 Checked by the research on 3 Dec 2026, and some again by the review the same day; dates are the
