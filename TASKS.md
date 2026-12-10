@@ -261,6 +261,11 @@ Done when:
   old page. `npm run check:portfolio` now also checks the first screen as a visitor sees it, that no
   hooks are exposed and that the game asks no other site for anything (it sees the game's five
   requests, all to its own address): 10 of 10 (7CC-D6 after 13 s, RKW-A9 after 11 s).
+  The portfolio's viewer then dropped its "Open in a new tab" for Seat Rush, which could only reopen
+  the entry (`viewerOnly` in its `meta.ts`; the owner approved; portfolio version
+  86796b39-a886-4856-97ca-96872a6adb85). Against the live portfolio, its Integrations check confirms
+  the button is gone for Seat Rush and kept for Bothways at 1440 and 390, and
+  `npm run check:portfolio`: 10 of 10 (UDC-A2 after 13 s, XCK-E11 after 12 s).
 
 ## Carried over from M1 to M7 (still open)
 
