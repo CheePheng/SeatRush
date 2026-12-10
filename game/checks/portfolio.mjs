@@ -1,6 +1,7 @@
-// The game inside the portfolio's viewer (TASKS.md Step 4): open the Seat Rush entry's deep link, then
-// play the live game in the viewer's frame to the ticket, by pointer, with no hooks, at 1440x900 and
-// 390x844, watching for errors and CSP violations.
+// The game inside the portfolio's viewer (TASKS.md Step 4), where visitors play it: open the Seat Rush
+// entry's deep link, check the first screen as a visitor sees it, then play the live game in the
+// viewer's frame to the ticket, by pointer, with no hooks, at 1440x900 and 390x844, watching for errors,
+// CSP violations and requests from the game to other sites.
 //
 //   npm run check:portfolio                       the live portfolio
 //   npm run check:portfolio -- http://localhost:4180   a local build of the portfolio (`vite preview`)
@@ -45,6 +46,13 @@ try {
     p.on("console", (m) => m.type() === "error" && problems.push(`console: ${m.text().slice(0, 200)}`));
     p.on("pageerror", (e) => problems.push(`page error: ${e.message}`));
     p.on("response", (r) => r.status() >= 400 && !r.url().includes("/api/") && problems.push(`${r.status()} for ${r.url()}`));
+    p.on("request", (r) => {
+      let from = "";
+      try {
+        from = r.frame().url();
+      } catch {}
+      if (from.startsWith(GAME_LIVE) && !r.url().startsWith(GAME_LIVE) && !r.url().startsWith("data:")) problems.push(`the game asked another site: ${r.url()}`);
+    });
 
     await p.goto(`${portfolio}/#/integrations/seat-rush`, { waitUntil: "load" });
     await p.waitForSelector("[role=dialog] iframe", { timeout: 20_000 });
@@ -56,6 +64,9 @@ try {
       if (!frame) await p.waitForTimeout(100);
     }
     await frame.waitForSelector("text=Join the queue", { timeout: 20_000 });
+    const first = await frame.evaluate(() => ({ title: document.title, band: document.querySelector("h1")?.textContent?.trim() }));
+    check(`${w}x${h}: the first screen as a visitor sees it`, first.title.startsWith("Seat Rush") && /Pocket Thunder/.test(first.band ?? ""), `${first.title}; ${first.band}`);
+    check(`${w}x${h}: no hooks without ?test`, (await frame.evaluate(() => typeof window.seatRush)) === "undefined");
     await frame.evaluate(() => {
       window.__violations = [];
       document.addEventListener("securitypolicyviolation", (e) => window.__violations.push(`${e.violatedDirective} ${e.blockedURI}`));
@@ -90,7 +101,7 @@ try {
     }));
     await p.locator("[role=dialog] iframe").screenshot({ path: resolve(root, `test-results/screens/portfolio-${w}x${h}-2-ticket.png`) });
     check(`${w}x${h}: played to the ticket in the viewer`, /None sold twice/.test(end.stub ?? ""), `${end.code}, ticket after ${ticketAt.toFixed(0)} s; stub: ${end.stub}`);
-    check(`${w}x${h}: no errors or CSP violations`, problems.length + end.violations.length === 0, [...problems, ...end.violations].join("; "));
+    check(`${w}x${h}: no errors, CSP violations or requests to other sites`, problems.length + end.violations.length === 0, [...problems, ...end.violations].join("; "));
     await context.close();
   }
 } finally {

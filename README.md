@@ -4,13 +4,15 @@
 
 A ticket rush built to be played as a small game: one visitor and a queue of bots go after the
 same seats at once, and the booking engine must never sell a seat twice, however the requests
-race. Play it at https://seat-rush.doctorwilddoctorwild.workers.dev, on a phone or a computer.
+race. Play it in the portfolio it was made for, on a phone or a computer:
+https://portfolio.doctorwilddoctorwild.workers.dev/#/integrations/seat-rush
 
 ## What runs where
 
 - **The game** (`game/`) runs in the visitor's browser and is hosted as plain files, by an
-  assets-only Cloudflare Worker (`wrangler.jsonc`) that runs no code. It is a portfolio demo: no
-  live server takes part in it. The show it plays (the queue, 3,000 bots,
+  assets-only Cloudflare Worker (`wrangler.jsonc`) that runs no code. It is a portfolio demo,
+  played inside the portfolio's viewer (opened on its own address, it sends the visitor there),
+  and no live server takes part in it. The show it plays (the queue, 3,000 bots,
   432 seats and Pretend Bank) is a small TypeScript model of the engine's rules, with the
   engine's own settings (`shared/show-settings.json`). Its "How it works" panel says so, and
   shows the numbers of the latest show the real engine played in CI, with the run's link.
@@ -57,8 +59,8 @@ The game is its own package:
     npm run build     # static files in game/dist
     npm run check     # browser checks on the build, in the installed Edge or Chrome
     npm run playtest  # five timed players and frame times on a slowed CPU, on the build
-    npm run check:live  # the deployed game: its headers, a game to the ticket, other sites' frames refused
-    npm run check:portfolio  # the deployed game played to the ticket in the portfolio's viewer
+    npm run check:live  # the deployed game: its headers, the forward to the portfolio, a game to the ticket, other sites' frames refused
+    npm run check:portfolio  # the deployed game as visitors play it, to the ticket in the portfolio's viewer
 
 `node scripts/ci-show.mjs` refreshes the CI show the game's panel quotes (`game/src/ci-show.json`)
 from the latest green run on `main`. To deploy the game: `npm run build` in `game/`, then

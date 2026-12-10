@@ -2982,7 +2982,14 @@ checks and numbers):
 - `game/dist/_headers` (from `worker/headers.template`) gives every response the CSP, with
   `frame-ancestors 'self' https://portfolio.doctorwilddoctorwild.workers.dev`, and the hashed files
   a year's cache. `npm run check:live` in `game/` compares the live headers and files with the
-  build, plays to the ticket there, and checks that another site's frame is refused.
+  build, plays to the ticket there (under `?test`), and checks that another site's frame is refused.
+- The game lives in the portfolio (the owner's call, 2026-12-11): visitors play it in the portfolio's
+  viewer, which frames this address. Opened on its own address, outside any frame, `game/src/main.tsx`
+  sends the visitor to the entry, https://portfolio.doctorwilddoctorwild.workers.dev/#/integrations/seat-rush,
+  with `location.replace`, before anything renders; other addresses (local runs) and `?test` (the
+  checks) are left alone. A forward in `_headers` or `_redirects` could not tell the viewer's frame
+  from a visitor's tab, so it is done in the page. `npm run check:portfolio` checks a visitor's first
+  screen and a whole game inside the viewer.
 
 ## 16. Sources
 

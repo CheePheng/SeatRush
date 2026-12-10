@@ -11,4 +11,14 @@ const options = {
   test: params.has("test"),
 };
 
-render(<App options={options} />, document.getElementById("app")!);
+// The game lives in the portfolio (the owner's call, 2026-12-11): opened on its own address, outside
+// any frame, it sends the visitor to its entry there, whose viewer frames it. Other addresses (local
+// runs) and ?test (the checks) are left alone.
+const HOME = "seat-rush.doctorwilddoctorwild.workers.dev";
+const PORTFOLIO_ENTRY = "https://portfolio.doctorwilddoctorwild.workers.dev/#/integrations/seat-rush";
+
+if (window.top === window.self && location.hostname === HOME && !options.test) {
+  location.replace(PORTFOLIO_ENTRY);
+} else {
+  render(<App options={options} />, document.getElementById("app")!);
+}

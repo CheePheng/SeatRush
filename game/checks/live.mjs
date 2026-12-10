@@ -1,6 +1,7 @@
 // Checks of the deployed game (TASKS.md Step 4): the live address serves this build with the headers of
-// dist/_headers, the game plays to the ticket there, and its CSP refuses a frame on any site but the
-// portfolio (here, the local harness).
+// dist/_headers, opened on its own it sends the visitor to the game's portfolio entry, the game plays to
+// the ticket there under ?test, and its CSP refuses a frame on any site but the portfolio (here, the
+// local harness). A visitor's first screen, in the portfolio's frame, is checked by checks/portfolio.mjs.
 //
 //   npm run check:live                     https://seat-rush.doctorwilddoctorwild.workers.dev
 //   npm run check:live -- <address>
@@ -13,6 +14,7 @@ import { HEADER_PX, SANDBOX, ALLOW, startHarness } from "./harness.mjs";
 import { HARNESS, SEED, launch, root } from "./lib.mjs";
 
 const LIVE = (process.argv[2] ?? "https://seat-rush.doctorwilddoctorwild.workers.dev").replace(/\/+$/, "");
+const PORTFOLIO_ENTRY = "https://portfolio.doctorwilddoctorwild.workers.dev/#/integrations/seat-rush";
 const results = [];
 const check = (name, ok, extra = "") => {
   results.push(ok);
@@ -70,20 +72,19 @@ try {
     p.on("request", (r) => !r.url().startsWith(LIVE) && !r.url().startsWith("data:") && problems.push(`request to another site: ${r.url()}`));
   };
 
-  // As a visitor arrives: no hooks, no seed.
+  // Opened on its own, as a visitor might: the game lives in the portfolio, so the address sends the
+  // visitor to its entry there, whose viewer frames the game.
   {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
     const p = await context.newPage();
-    const problems = [];
-    watch(p, problems);
     await p.goto(`${LIVE}/`);
-    await p.waitForSelector("text=Join the queue");
-    await p.evaluate(() => document.fonts.ready);
-    const first = await p.evaluate(() => ({ title: document.title, band: document.querySelector("h1")?.textContent?.trim() }));
-    check("the first screen as a visitor sees it", first.title.startsWith("Seat Rush") && /Pocket Thunder/.test(first.band ?? ""), `${first.title}; ${first.band}`);
-    check("no hooks without ?test", (await p.evaluate(() => typeof window.seatRush)) === "undefined");
-    await p.screenshot({ path: resolve(root, "test-results/screens/live-390x844-first.png") });
-    check("no errors, failed requests or other sites", problems.length === 0, problems.join("; "));
+    await p.waitForURL(PORTFOLIO_ENTRY, { timeout: 20_000 }).catch(() => {});
+    check("opened on its own, it sends the visitor to the portfolio's entry", p.url() === PORTFOLIO_ENTRY, p.url());
+    const src = await p
+      .locator("[role=dialog] iframe")
+      .getAttribute("src", { timeout: 20_000 })
+      .catch(() => null);
+    check("there, the portfolio's viewer frames the game", (src ?? "").startsWith(LIVE), src ?? "no frame");
     await context.close();
   }
 

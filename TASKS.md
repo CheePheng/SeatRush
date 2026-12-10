@@ -52,9 +52,10 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   seat check 0, peak 177 MiB with 5.61 s of CPU, `docker stop` 269 ms.
 - Step 3 done (2026-12-10, below): the game in `game/`, its model's tests, its browser checks
   (12 of 12), five play-tests and `scripts/ci-show.mjs`. The feel numbers stay as planned.
-- Step 4 (2026-12-11, below): the game is online at https://seat-rush.doctorwilddoctorwild.workers.dev
-  (19 of 19 live checks) and on the portfolio under Integrations, which the owner approved (6 of 6
-  in its viewer, live). Left: the owner tries it on their phone.
+- Step 4 (2026-12-11, below): the game is played in the portfolio, under Integrations, which the
+  owner approved: https://portfolio.doctorwilddoctorwild.workers.dev/#/integrations/seat-rush (10 of
+  10 in its viewer, live). Its own address, which the viewer frames, sends visitors there (18 of 18
+  live checks). Left: the owner tries it on their phone.
 - 6906d08's CI run (48598326246) failed in the image job: all four tries of the Maven download, 15 s
   apart, failed at once ("curl: Failed to fetch ... apache-maven-3.10.2-bin.zip"); the engine tests
   and the game's steps passed. The image build now gives the wrapper's curl a `~/.curlrc`: up to 8
@@ -79,6 +80,9 @@ The decisions in `CLAUDE.md`, and these:
   static demo).
 - 2026-12-10: the owner left the names and the look to Claude, who kept them: Pocket Thunder,
   Ninefold Hall, Pretend Bank, coins, and the look of Step 3's screenshots.
+- 2026-12-11: the game lives in the portfolio, not on its own ("just keep it in portfolio").
+  Opened on its own address, it sends the visitor to its portfolio entry; the README links that
+  entry. The address stays, as the one the portfolio's viewer frames.
 
 ## Settled by the design
 
@@ -247,6 +251,16 @@ Done when:
   after 13 s) with no errors or CSP violations. The portfolio's own Integrations check passes against
   the live site too (on its second try: the first timed out on a fixed 400 ms wait for the viewer to
   close).
+- Only in the portfolio, 2026-12-11 (Owner decisions): opened on its own address, outside any frame,
+  the game sends the visitor to its portfolio entry (`game/src/main.tsx`; ARCHITECTURE.md, As built
+  in Step 4); the README links the entry. Deployed as version f660c9ee-5413-42b3-a0dd-1e5315246506;
+  18 model tests and 12 of 12 local browser checks pass (local addresses are not forwarded).
+  `npm run check:live`: 18 of 18. It now checks the forward and that the portfolio's viewer frames the
+  game there, in place of the first screen at the bare address. Its first run, about a minute after
+  the deploy, failed those two: the browser stayed on the game's address, probably still served the
+  old page. `npm run check:portfolio` now also checks the first screen as a visitor sees it, that no
+  hooks are exposed and that the game asks no other site for anything (it sees the game's five
+  requests, all to its own address): 10 of 10 (7CC-D6 after 13 s, RKW-A9 after 11 s).
 
 ## Carried over from M1 to M7 (still open)
 
