@@ -226,7 +226,8 @@ button {
   stroke: var(--ink);
   stroke-width: 1.5px;
   vector-effect: non-scaling-stroke;
-  transition: fill 300ms ease;
+  /* No fade on fill: with seats selling every few frames a fade was always running, so the whole
+     hall repainted every frame, the largest cost on a slowed CPU (play-tests, 2026-12-10). */
 }
 .hall .seat.taken {
   fill: var(--ink);
@@ -371,17 +372,20 @@ button {
   gap: 6px;
   min-height: 200px;
 }
+.crowd-box {
+  position: relative;
+}
 .crowd svg {
   display: block;
   width: 100%;
   height: auto;
 }
-.crowd .dot {
-  fill: var(--ink);
-  transition: transform 600ms cubic-bezier(0.3, 0.7, 0.2, 1);
-}
-.crowd .dot.you {
-  fill: var(--you);
+/* The dots, drawn over the SVG's box by Crowd.tsx. */
+.crowd canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 .crowd .gate line {
   stroke: var(--ink);
@@ -887,5 +891,8 @@ button {
   }
   .hall .pulse {
     display: none;
+  }
+  .hall .seat {
+    transition: none !important;
   }
 }

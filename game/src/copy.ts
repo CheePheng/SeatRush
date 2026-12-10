@@ -121,7 +121,7 @@ export const COPY = {
   },
 
   result: {
-    selling: (left: number) => `Selling the last seats… ${n(left)} left.`,
+    selling: (left: number) => `Still selling… ${n(left)} seats left.`,
     soldIn: (seats: number, s: number) => `${n(seats)} seats sold in ${n(Math.round(s))} seconds.`,
     soldInSkipped: (seats: number, s: number) =>
       `${n(seats)} seats sold in ${n(Math.round(s))} seconds, part of it fast-forwarded.`,

@@ -1,6 +1,6 @@
 # TASKS
 
-Last updated: 2026-12-10, with Step 3's build. Trimmed the same day at the owner's request. The old Status
+Last updated: 2026-12-10, with Step 3's play-tests. Trimmed the same day at the owner's request. The old Status
 entries, the Verified, Review and Found logs of M1 to M7 and the done milestones are in git history
 (`git show 7c2916b:TASKS.md`); `ARCHITECTURE.md`, the code and the tests cite those sections by name.
 
@@ -43,9 +43,16 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   ready 843 ms after `docker run` (native start 0.318 s); its show sold 432 of 432 with
   `chargedTwice` 0, peak 180 MiB with 7.80 s of CPU, `docker stop` 307 ms. 72236eb's failure was
   transient (the same inputs built on the retry); its cause is not known.
-- Step 3 built (2026-12-10, below): the game in `game/`, its model's tests, its browser checks
-  (12 of 12) and `scripts/ci-show.mjs`. Waiting for the owner: the names and the look (from the
-  screenshots), then 5 play-tests for the feel numbers.
+- a31f1ad's CI run (48517301903) failed: the image build stopped after 34 s, when the Maven
+  Wrapper's one download of Maven failed ("curl: Failed to fetch ... apache-maven-3.10.2-bin.zip");
+  the game's steps passed. 72236eb's build stopped at the same point, so probably for the same
+  reason. 9ff19df fetches Maven in a Dockerfile step of its own with up to four tries, 15 s apart.
+  Its run 48518742074 passed (09:50 to 09:56 UTC): the image built in 291 s, ready 793 ms after
+  `docker run` (native start 0.324 s); its show (seed 29622) sold 432 of 432 with every money and
+  seat check 0, peak 177 MiB with 5.61 s of CPU, `docker stop` 269 ms.
+- Step 3 done (2026-12-10, below): the game in `game/`, its model's tests, its browser checks
+  (12 of 12), five play-tests and `scripts/ci-show.mjs`. The feel numbers stay as planned. Next:
+  Step 4.
 
 ## Owner decisions in force
 
@@ -61,8 +68,8 @@ The decisions in `CLAUDE.md`, and these:
 - 2026-12-09: commits use GitHub's noreply address. Agents do not change the git identity, rewrite
   history or edit `CLAUDE.md` unless the owner asks (on 2026-12-10 they asked for the trim and the
   static demo).
-- The invented names (Pocket Thunder, Ninefold Hall, Pretend Bank, coins) stay unless the owner
-  changes them when shown the first screens.
+- 2026-12-10: the owner left the names and the look to Claude, who kept them: Pocket Thunder,
+  Ninefold Hall, Pretend Bank, coins, and the look of Step 3's screenshots.
 
 ## Settled by the design
 
@@ -135,10 +142,10 @@ Done when:
   test caught (13 in 990 ms when timed at the step).
 - Model runs on this PC (2026-12-10, a scripted visitor who waits 5 s, then pays and retries,
   6 seeds): sold out in 43.0 to 46.1 s of wall time, bots tried taken seats 50 to 83 times,
-  29 to 40 payments retried. CI's engine show (seed 278627): 83 and 36.
+  29 to 40 payments retried. ac7e9a3's CI show (seed 278627): 83 and 36.
 - The panel's CI numbers come from `game/src/ci-show.json`, written by `scripts/ci-show.mjs` from
   the run's "Smoke-test show" notice (three API calls; it refuses a show with any money or seat
-  check above 0 or an unfinished check; 3 `node --test` tests). Now: run 48505355788 (ac7e9a3).
+  check above 0 or an unfinished check; 3 `node --test` tests). Now: run 48518742074 (9ff19df).
 - Copy: `game/src/copy.ts` holds every word and the four names. Lines of Appendix A that spoke of
   a live server now say what is true of the static game (ARCHITECTURE.md 15, "As built in Step 3").
 - Browser checks (`npm run check`, 12 of 12 on 2026-12-10, Edge 158 on Windows 11, on the
@@ -154,17 +161,48 @@ Done when:
   focus sends it to the queue heading; the end screens reached through `?test` hooks; hidden 90 s
   mid-hold, the hold kept 119.99 s and no seat sold meanwhile; in reduced motion no animation
   longer than 120 ms and no crowd.
-- Recorded for Section 15: gzipped, the JS is 21.17 kB, the CSS 3.52 kB and the HTML 0.53 kB; the
-  three WOFF2 subsets are 39.1 kB. Tabular figures: Big Shoulders 900 has none ("111" is 97.11 px,
-  "888" 174.39 px at 112 px, with `tabular-nums`), Atkinson Hyperlegible Next 700 has them
-  (36.03 px each at 19 px); the big numbers stay in Big Shoulders because each stands alone on its
-  line, left-aligned, so a change of width moves nothing else. Crowd strip at 390 px: one dot per
+- Recorded for Section 15: gzipped, the JS is 21.71 kB (21.17 kB before the canvas crowd), the
+  CSS 3.51 kB and the HTML 0.53 kB; the three WOFF2 subsets are 39.1 kB. Tabular figures: Big
+  Shoulders 900 has none ("111" is 97.11 px, "888" 174.39 px at 112 px, with `tabular-nums`),
+  Atkinson Hyperlegible Next 700 has them (36.03 px each at 19 px); the big numbers stay in Big
+  Shoulders because each stands alone on its line, left-aligned, so a change of width moves
+  nothing else. Crowd strip at 390 px: one dot per
   buyer, a snake of 12 lanes of 29 (348 buyers) from the gate, the rest as "N bots behind you";
   rows that wrapped made dots streak across the grid, so each lane runs back the other way; hidden
   in reduced motion.
-- Left: the owner approves the names and the look from the screenshots; 5 play-tests, then the
-  feel numbers tuned and recorded with the measured show lengths. CI builds the game and runs its
-  model tests; the browser checks run here only.
+- Play-tests (`npm run playtest`, 2026-12-10, Edge 158 on this PC, the build at 390x844 in
+  the harness): five players with set reading and tapping times, each place chosen through a seed
+  found by running the model to doors open. Times from Join; "result" is when the stub shows the
+  end-of-show check, which waits for the show to sell out.
+
+  | Player | Place | Queue | Ticket | Result | Sold out after doors |
+  |---|---|---|---|---|---|
+  | Quick tapper (1.2-1.5 s a screen) | 120 | 9.9 s | 23.1 s | 46.3 s | 43.2 s |
+  | Skipper (Skip 1.5 s after the doors banner) | 250 | 6.1 s | 22.9 s | 33.2 s | 30.2 s |
+  | Map picker (opens a block, picks a seat) | 184 | 15.3 s | 35.2 s | 46.5 s | 43.5 s |
+  | Last in line, no Skip | 361 | 30.0 s | 46.7 s | 51.9 s | 48.9 s |
+  | Keyboard only, 4-5 s a screen, waits for the bank | 200 | 16.6 s | 48.8 s | 48.1 s | 45.1 s |
+
+  Every show sold 432 of 432 with every check 0; for the four who did not skip, the first estimate
+  was within 0.1 s of the wait; the bank's message settled the player who did not retry 16 s
+  after Pay. Against Section 15 (ticket at 0:39 from place 184, about 50 s a game, about 35 s with
+  Skip, about 65 s at worst), the place-184 ticket came at 35 s and its result at 46.5 s, Skip
+  gave 33 s and the worst case 52 s. So the feel numbers stay: 360 waiting, 12 a second, Skip at 8 times
+  (`shared/show-settings.json` unchanged, so the engine is untouched). The longest wait is on the
+  stub for an early place (23 s at place 120, the show still selling), so its line now reads
+  "Still selling… N seats left." rather than "Selling the last seats…", which was untrue with
+  200 left.
+- Frame times on a slowed CPU (the same script, CDP CPU throttling, 8 s of the queue from place
+  300, then 4 s of the hold after Skip and Pay; headless, so frames are not capped at 60 a second):
+  with the crowd as SVG circles, each with a CSS transition, 10 s of the queue at 4 times ran 22.5
+  frames a second with 62 long tasks (longest 255 ms) and the show's clock at 78% of real time,
+  and the main thread was 58% busy at full speed, mostly restyling and repainting. With the dots
+  drawn on a canvas by one loop the queue had at most 2 long tasks (64 ms), but in five runs at 6
+  times the hold had 1 to 10 long tasks (longest 330 ms); a trace of it put painting first
+  (1,171 ms in 3 s), as the seats' 300 ms fill fades kept the hall repainting every frame. With seats filling at once, the
+  final build had no long task in the queue or the hold at 4 or 6 times (one run each, and three
+  more of the hold at 6 times), at most one frame over 50 ms, and the show's clock at 100%.
+- CI builds the game and runs its model tests; the browser checks and play-tests run here only.
 
 ## Step 4: online and on the portfolio
 

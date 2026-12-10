@@ -7,7 +7,8 @@
     "build": "node ../scripts/make-headers.mjs && tsc -p tsconfig.json && vite build",
     "preview": "vite preview --port 4173 --strictPort",
     "test": "vitest run",
-    "check": "node checks/run.mjs"
+    "check": "node checks/run.mjs",
+    "playtest": "node checks/playtest.mjs"
   },
   "dependencies": {
     "@fontsource/atkinson-hyperlegible-next": "5.3.1",

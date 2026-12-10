@@ -55,12 +55,13 @@ The game is its own package:
     npm run dev       # http://localhost:5173
     npm run build     # static files in game/dist
     npm run check     # browser checks on the build, in the installed Edge or Chrome
+    npm run playtest  # five timed players and frame times on a slowed CPU, on the build
 
 `node scripts/ci-show.mjs` refreshes the CI show the game's panel quotes (`game/src/ci-show.json`)
 from the latest green run on `main`.
 
 CI ([`ci.yml`](.github/workflows/ci.yml)) runs all of these on every push to `main` and every pull
-request, apart from the game's browser checks, and the engine's tests on Docker.
+request, apart from the game's browser checks and play-tests, and the engine's tests on Docker.
 
 ## Licence
 

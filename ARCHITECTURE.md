@@ -2951,7 +2951,16 @@ checks and numbers):
   happens next follows the booking engine's rules" instead of "the real server at work"; the bug
   lines end "That's a bug." The link preview no longer claims a live Java server.
 - The queue is drawn as a snake of barrier lanes (12 of 29 at 390 px), one dot per buyer, so that
-  each step forward is to the next spot: in rows that wrapped, dots streaked across the grid.
+  each step forward is to the next spot: in rows that wrapped, dots streaked across the grid. The
+  dots are drawn on a canvas by one animation loop: as SVG circles with a CSS transition each, they
+  saturated a CPU slowed 4 times (the play-tests, `TASKS.md` Step 3).
+- Seats fill with ink at once, with no fade: a fill transition was almost always running while
+  bots bought, so the whole hall repainted every frame. They still fill seat by seat.
+- The feel numbers stay as planned (360 waiting at the doors, 12 a second, Skip at 8 times):
+  five play-tests on 2026-12-10 measured Join to ticket at 23 to 49 s and Join to the stub's
+  result at 33 to 52 s, inside this section's 35, 50 and 65 s. The stub waits for the show to
+  sell out, so an early place waits there longest (23 s at place 120); it says "Still selling…
+  N seats left." while it waits.
 - The visitor's map redraws about 10 times a second from the model, so a suggested seat is rarely
   stale; the next-best fallback is still there for when it is.
 - The big numbers stay in Big Shoulders though it has no tabular figures: each stands alone,
@@ -3208,7 +3217,7 @@ All copy lives in one file in the game, so names can change in one place.
 
 ### Result (on the stub)
 
-- Selling the last seats… {23} left.
+- Still selling… {23} seats left.
 - {432} seats sold in {46} seconds. *(wall-clock time, `durationWallMs`)*
 - None sold twice. *(only when the check found no second ticket refused and no seat record that
   disagrees with its ticket)*
