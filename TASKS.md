@@ -53,12 +53,15 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
 - Step 3 done (2026-12-10, below): the game in `game/`, its model's tests, its browser checks
   (12 of 12), five play-tests and `scripts/ci-show.mjs`. The feel numbers stay as planned.
 - Step 4 (2026-12-11, below): the game is online at https://seat-rush.doctorwilddoctorwild.workers.dev
-  (19 of 19 live checks). Next: the portfolio entry.
+  (19 of 19 live checks) and on the portfolio under Integrations, which the owner approved (6 of 6
+  in its viewer, live). Left: the owner tries it on their phone.
 - 6906d08's CI run (48598326246) failed in the image job: all four tries of the Maven download, 15 s
   apart, failed at once ("curl: Failed to fetch ... apache-maven-3.10.2-bin.zip"); the engine tests
   and the game's steps passed. The image build now gives the wrapper's curl a `~/.curlrc`: up to 8
   retries with backoff (honouring Retry-After) within 4 minutes, with its error shown; the step runs
-  twice.
+  twice. With it, 83eac5b's run 48600885590 passed (17:06 to 17:14 UTC): the image built in 387 s,
+  ready 1,047 ms after `docker run` (native start 0.322 s); its show (seed 850740) sold 432 of 432
+  with every money and seat check 0, peak 178 MiB with 7.08 s of CPU, `docker stop` 287 ms.
 
 ## Owner decisions in force
 
@@ -233,12 +236,17 @@ Done when:
   owner picks); the portfolio's build and checks pass; in its viewer, at desktop size and 390x844,
   the game plays to the ticket with no frame or CSP errors; every claim about Seat Rush outside this
   repository is backed by a result recorded here.
-- Portfolio entry prepared 2026-12-11, not yet deployed (it waits for the owner): `meta.ts` and a
-  `thumb.jpg` of the live game's bank-timeout screen, under Integrations; the portfolio's build and
-  checks pass. `npm run check:portfolio -- http://localhost:4180` against its local build (`vite
-  preview`, the game's `frame-ancestors` widened in the browser only): 6 of 6. At 1440x900 and
-  390x844 the deep link `#/integrations/seat-rush` opens the viewer on the live game, which plays to
-  the ticket by pointer (3NA-B17 after 12 s, U3W-A12 after 11 s) with no errors or CSP violations.
+- Portfolio entry, 2026-12-11: `meta.ts` and a `thumb.jpg` of the live game's bank-timeout screen,
+  under Integrations; the portfolio's build and checks pass. Before the deploy,
+  `npm run check:portfolio -- http://localhost:4180` against its local build (`vite preview`, the
+  game's `frame-ancestors` widened in the browser only): 6 of 6 (3NA-B17 after 12 s, U3W-A12 after
+  11 s). The owner approved the text and the deploy; the portfolio went live as version
+  2aac8777-c3dd-4480-858d-28ba7a5fd01c. `npm run check:portfolio` against the live portfolio, with the
+  game's own headers: 6 of 6. At 1440x900 and 390x844 the deep link `#/integrations/seat-rush` opens
+  the viewer on the live game, which plays to the ticket by pointer (PVX-A15 after 10 s, 3PR-D18
+  after 13 s) with no errors or CSP violations. The portfolio's own Integrations check passes against
+  the live site too (on its second try: the first timed out on a fixed 400 ms wait for the viewer to
+  close).
 
 ## Carried over from M1 to M7 (still open)
 
