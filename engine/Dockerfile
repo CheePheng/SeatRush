@@ -16,11 +16,13 @@ WORKDIR /build
 # .mvn/ whole: its maven.config gives ./mvnw the Maven Central settings here too (M1's second review).
 COPY mvnw pom.xml ./
 COPY .mvn/ .mvn/
-# Maven itself, fetched by the wrapper before the sources come in, with up to four tries: on
-# 2026-12-10 this one download failed at once in CI ("curl: Failed to fetch ... apache-maven-3.10.2-
-# bin.zip", a31f1ad's run) and stopped the build, and the wrapper never retries. 72236eb's build
-# stopped at the same point that day, so probably for the same reason.
-RUN for try in 1 2 3 4; do ./mvnw -B -ntp --version && exit 0; sleep 15; done; exit 1
+# Maven itself, fetched by the wrapper before the sources come in. The wrapper calls curl once, silently,
+# and never retries. That call failed at once in a31f1ad's and 6906d08's CI builds (2026-12-10 UTC, "curl:
+# Failed to fetch ... apache-maven-3.10.2-bin.zip"; in 6906d08's, four tries 15 s apart all failed), and
+# 72236eb's stopped at the same point. curl reads ~/.curlrc on every call, so it gets retries with backoff
+# (honouring Retry-After) for up to 4 minutes and shows its error, and the step runs twice.
+RUN printf 'retry = 8\nretry-all-errors\nretry-max-time = 240\nconnect-timeout = 20\nshow-error\n' > "$HOME/.curlrc"
+RUN for try in 1 2; do ./mvnw -B -ntp --version && exit 0; sleep 30; done; exit 1
 COPY shared/show-settings.json shared/
 COPY engine/pom.xml engine/
 COPY engine/src/main/ engine/src/main/

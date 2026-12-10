@@ -54,6 +54,11 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   (12 of 12), five play-tests and `scripts/ci-show.mjs`. The feel numbers stay as planned.
 - Step 4 (2026-12-11, below): the game is online at https://seat-rush.doctorwilddoctorwild.workers.dev
   (19 of 19 live checks). Next: the portfolio entry.
+- 6906d08's CI run (48598326246) failed in the image job: all four tries of the Maven download, 15 s
+  apart, failed at once ("curl: Failed to fetch ... apache-maven-3.10.2-bin.zip"); the engine tests
+  and the game's steps passed. The image build now gives the wrapper's curl a `~/.curlrc`: up to 8
+  retries with backoff (honouring Retry-After) within 4 minutes, with its error shown; the step runs
+  twice.
 
 ## Owner decisions in force
 

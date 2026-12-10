@@ -1570,9 +1570,10 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
   Dockerfile and here.
 - Stage `native-build` (as built in Step 2): the builder installs `unzip` (without it the Maven
   Wrapper fetches Maven's `.tar.gz`, whose checksum is not the one it pins, and stops), fetches
-  Maven through `./mvnw --version` with up to four tries 15 s apart (the wrapper's one download
-  failed at once in a31f1ad's CI run on 2026-12-10, "curl: Failed to fetch", and the wrapper does
-  not retry), then runs
+  Maven through `./mvnw --version`, twice at most, with a `~/.curlrc` that gives the wrapper's curl
+  up to 8 retries with backoff within 4 minutes and makes it show its error (the wrapper calls curl
+  once, silently, and does not retry: that call failed at once in a31f1ad's and 6906d08's CI runs on
+  2026-12-10, "curl: Failed to fetch", the second time through four tries 15 s apart), then runs
   `./mvnw -B -ntp -pl engine -Pnative -Dmaven.test.skip=true native:compile` with the root
   `pom.xml`, `.mvn/` (the wrapper, and `maven.config` with the Maven Central settings),
   `shared/show-settings.json` and the engine's `pom.xml` and `src/main/`. The whole image build
