@@ -16,6 +16,11 @@ WORKDIR /build
 # .mvn/ whole: its maven.config gives ./mvnw the Maven Central settings here too (M1's second review).
 COPY mvnw pom.xml ./
 COPY .mvn/ .mvn/
+# Maven itself, fetched by the wrapper before the sources come in, with up to four tries: on
+# 2026-12-10 this one download failed at once in CI ("curl: Failed to fetch ... apache-maven-3.10.2-
+# bin.zip", a31f1ad's run) and stopped the build, and the wrapper never retries. 72236eb's build
+# stopped at the same point that day, so probably for the same reason.
+RUN for try in 1 2 3 4; do ./mvnw -B -ntp --version && exit 0; sleep 15; done; exit 1
 COPY shared/show-settings.json shared/
 COPY engine/pom.xml engine/
 COPY engine/src/main/ engine/src/main/

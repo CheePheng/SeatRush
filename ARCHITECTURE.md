@@ -1569,7 +1569,10 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
   A newer one: read the tag's index digest from the registry's API, and change it in the
   Dockerfile and here.
 - Stage `native-build` (as built in Step 2): the builder installs `unzip` (without it the Maven
-  Wrapper fetches Maven's `.tar.gz`, whose checksum is not the one it pins, and stops), then runs
+  Wrapper fetches Maven's `.tar.gz`, whose checksum is not the one it pins, and stops), fetches
+  Maven through `./mvnw --version` with up to four tries 15 s apart (the wrapper's one download
+  failed at once in a31f1ad's CI run on 2026-12-10, "curl: Failed to fetch", and the wrapper does
+  not retry), then runs
   `./mvnw -B -ntp -pl engine -Pnative -Dmaven.test.skip=true native:compile` with the root
   `pom.xml`, `.mvn/` (the wrapper, and `maven.config` with the Maven Central settings),
   `shared/show-settings.json` and the engine's `pom.xml` and `src/main/`. The whole image build
