@@ -4,6 +4,12 @@ Seat Rush, designed 2026-12-03 from three research reports (Cloudflare Container
 the game) and revised the same day after a design review. Sources are listed in Section 16. This
 file says what is built, where it runs and why. `TASKS.md` says what is done and what is next.
 
+Since 2026-12-10 the demo is static (D39): the game runs in the visitor's browser and the engine
+runs only in CI, where its tests run and its native image plays a whole show. What this file says
+about running the engine live on Cloudflare (the Worker, the Durable Object, waking and stopping
+the container, the daily budget, the cost bounds, the deploy) describes the shelved design, kept
+with its code in `worker/` for running it live again.
+
 Sections 1 to 14 are for every session. Section 15 and Appendix A (the game screens and the copy
 deck) are only needed for work on the game. The Review notes at the end record where this design
 departs from its review, and why.
@@ -83,6 +89,7 @@ saying why.
 | D36 | All four paths that can finish a payment (the bank's answer, the visitor's retry, the bank's callback, the reconciler) call one `settle()`, which locks the payment row first and changes nothing if the payment is already settled. Bank voids are tombstones. | Without one gate, a slower path can take the refund branch for a payment a faster path already turned into a ticket, or a charge can land after a void. |
 | D37 | Three ports in the container: `8080` serves only `/api/v1/**`; `8081` is the management port (health, and the engine report the Durable Object reads); Pretend Bank and its callback route are on `127.0.0.1:8090`. | Cloudflare does not document which address the container sees for Durable Object traffic, so nothing may depend on it. A loopback bind is enforced by the operating system, and each port serves only its own routes. |
 | D38 | Workers invocation logs are off. The Worker forwards an allowlist of headers, never IP or location data. | Invocation logs record request headers, including the visitor's IP, and keep them for 7 days. The page promises that IPs are used only as a salted hash. |
+| D39 | The demo is static (the owner, 2026-12-10). The game runs in the visitor's browser with a small model of the engine's rules and the numbers of `shared/show-settings.json`, and is hosted as plain files. The engine does not run live: CI runs its tests and plays a whole show in its native image on every push, and the game's "How it works" panel shows that show's numbers with their date and run, saying plainly what runs where. The live hosting (D2 to D4, D22 to D28, D35; Sections 4, 9's "Waking and stopping", 10 and 13's deploy) is shelved with its code in `worker/`; CI no longer calls `deploy.yml`. | It is a portfolio demo. A live engine needed the owner's API token, two secrets and spending limits, made visitors wait for a wake, and, inside the free amounts, allowed only about five or six separate visits a day before closing (estimated from D23's 5-minute idle stop and D24's 40 minutes, not measured). A static game opens at once, is never closed, costs nothing, and the engine's guarantees are still shown by real runs. |
 
 ## 3. Components and what runs where
 

@@ -1,5 +1,9 @@
 # Deploy to Cloudflare (ARCHITECTURE.md Section 13 and D28; TASKS.md, M9 as re-planned in Step 2).
 #
+# SHELVED on 2026-12-10: the owner made the demo static, so the engine does not run live (TASKS.md, D39).
+# ci.yml no longer calls this workflow, and without the repository secrets it deploys nothing. It is kept,
+# with the Worker and the Durable Object, for running the engine live again; what follows describes that.
+#
 # Called by CI (ci.yml) once its jobs have passed on a push to main, and run by hand (workflow_dispatch) by the
 # owner; there is no approval step since 2026-12-09. A push deploys only if it changed what is deployed (the
 # Worker, the engine's image, the page and its headers, the configuration, this workflow) or its commit message

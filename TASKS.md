@@ -10,9 +10,9 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   in the same container), the Worker and its Durable Object, run locally, and CI. M1 to M6 had
   independent reviews; each problem they found was reproduced, then fixed. Public repository:
   https://github.com/CheePheng/SeatRush (MIT).
-- Step 2 (M8a + M9) is built, short of the first deploy: the native engine image and its CI job;
-  the Worker's 45-minute daily budget and new `/status` facts; the deploy job, the placeholder page,
-  `check-live.mjs`, `cleanup-images.mjs` and `live-run.mjs` (2026-12-09). On 2026-12-10 the engine
+- Step 2 (M8a + M9) is closed: the native engine image and its CI job; the Worker's 45-minute daily
+  budget and new `/status` facts; the deploy job, the placeholder page, `check-live.mjs`,
+  `cleanup-images.mjs` and `live-run.mjs` (2026-12-09; shelved since, below). On 2026-12-10 the engine
   report began reading each runtime fact on its own (in the native image one missing bean had
   blanked the collectors too; `RuntimeFactsTests` fail on the old way), the image check began
   reading the report after its show, and `ARCHITECTURE.md` was brought in line (D4, D5, D15, D22,
@@ -26,153 +26,108 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   payment charged twice; the container's peak memory over start-up and the show was 176 MiB, with
   5.09 s of CPU (`--memory=1g`, no CPU limit). Locally the same tree's `clean verify` passed
   (15:31 to 15:36, 266 and 1).
-- Nothing is deployed: the deploy job passes with "Deploy skipped" until the secrets exist.
-- Next: the first deploy once the owner adds the secrets; then Steps 3 and 4.
+- 2026-12-10: the owner made the demo static (D39): the game will run in the visitor's browser,
+  hosted as plain files, and the engine runs only in CI, which builds the native image and plays a
+  whole show in it on every push. The deploy job is gone from `ci.yml`; the Worker, the Durable
+  Object, `deploy.yml`, `check-live.mjs`, `cleanup-images.mjs`, `live-run.mjs` and the placeholder
+  page are shelved, not deleted, and their tests still run. Nothing is deployed.
+- Next: Step 3, the browser game.
 
 ## Owner decisions in force
 
-The decisions in `CLAUDE.md`, and these (all 2026-12-09 unless dated):
+The decisions in `CLAUDE.md`, and these:
 
-- Nothing is spent past the $5 plan. Before the first deploy the owner sets blocking spending
-  limits on Workers and on Durable Objects at $0.01 a month each (the smallest Cloudflare accepts;
-  they count only use past the included amounts) and a $1 budget alert, since spending limits do
-  not cover Containers. A Workers block stops every Worker on the account until the next billing
-  period (static assets still serve); a Durable Objects block refuses new requests to every
-  Durable Object.
-- The daily awake budget is 45 minutes, closing to new shows at 40 (45 minutes plus the 70 s stop
-  lag, 31 times, is 23.9 hours a month, inside the 25 hours the plan's included memory and CPU cover
-  for one `basic` instance at full CPU). `basic` only: if it runs short, record it and ask the
-  owner. Test shows count against it.
-- The location hint is `apac` (D35); it cannot change without renaming the object.
-- The rest is three steps, each one builder session that runs its own checks, with no separate
-  review. M8b, M12, M13 and `native.yml` are dropped; the page and the README publish no load-test
-  numbers.
-- Deploys run in GitHub Actions on pushes to `main` that change what is deployed, after the tests;
-  no `production` environment, no approval; `workflow_dispatch` stays for the owner. Sessions have
-  no Cloudflare login: what needs the account runs in that workflow and prints notices.
-- Commits use GitHub's noreply address. Agents do not change the git identity, rewrite history or
-  edit `CLAUDE.md` unless the owner asks (they asked for the trim of 2026-12-10).
+- 2026-12-10: the static demo (`CLAUDE.md`, D39). It ends what only a live engine needed: the
+  spending limits and the budget alert, the API token and the two secrets, the 45-minute daily
+  awake budget, the location hint and deploys from GitHub Actions (their terms are in this file's
+  history, at 0cc1dc8).
+- 2026-12-09: the rest is done in steps, each one builder session that runs its own checks, with no
+  separate review. M8b, M12, M13 and `native.yml` are dropped; the page and the README publish no
+  load-test numbers.
+- 2026-12-09: commits use GitHub's noreply address. Agents do not change the git identity, rewrite
+  history or edit `CLAUDE.md` unless the owner asks (on 2026-12-10 they asked for the trim and the
+  static demo).
 - The invented names (Pocket Thunder, Ninefold Hall, Pretend Bank, coins) stay unless the owner
-  changes them when shown the first screens. The billing page is the owner's to read.
+  changes them when shown the first screens.
 
 ## Settled by the design
 
-- Build and deploy from this Docker-less machine through GitHub Actions with
-  `cloudflare/wrangler-action@v4`, not Workers Builds (D28).
-- Cloudflare Containers: `durable_object` scheduling, one container whose Durable Object is made
-  with a location hint, a `basic` instance, an idle stop decided from the engine's report, the daily
-  budget, a 45-minute uptime drain, prices and worst cases at full CPU (D2 to D4, D22 to D24, D35,
-  Section 10).
 - Java 25, Spring Boot 4.2.0, the Maven Wrapper, PostgreSQL 18 inside the container, the native
   image, tests on real PostgreSQL without Docker here (D1, D5 to D11, D29).
 - Payments: one `settle()` for the bank's answer, the retry, the callback and the reconciler; void
   tombstones; Pretend Bank on its own loopback port and pool (D13, D36, D37, 6.4).
-- The game: `ARCHITECTURE.md` Section 15 and Appendix A (the copy deck).
+- The game: `ARCHITECTURE.md` Section 15 and Appendix A (the copy deck), written for the live game;
+  Step 3 keeps what a static game needs.
+- Shelved since 2026-12-10 (D39): the live hosting on Cloudflare (D2 to D4, D22 to D28, D35, and
+  Sections 4, 9's "Waking and stopping", 10 and 13's deploy). Its code and tests stay in `worker/`.
 
-## Step 2 (M8a + M9): the image and the first deploy
+## Step 2 (M8a + M9): closed 2026-12-10
 
-Progress file (local): `.tools/progress-step2.md`. Built, pushed and documented (Status). Open:
+Done: the native engine image and its CI job, the check inside it and its smoke-test show (Status),
+which is the proof the demo links to. Dropped with the live engine (D39): the first deploy and M9's
+live checks.
 
-- Owner: the limits and the alert (above); a Cloudflare API token for this account only (Account >
-  Workers Scripts > Edit, Account > Containers > Edit); the token and the account ID as the
-  repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Until then Step 2 stops at
-  "waiting for the secrets".
-- The first deploy and M9's live checks, recorded here with dates:
-  - the deploy run is green; `wrangler containers list` shows the app (other container apps on the
-    account recorded: they share the included amounts); `wrangler containers images list` shows at
-    most two engine images;
-  - `check-live.mjs` passes: the portfolio in the CSP's `frame-ancestors`, `/api/v1/status` asleep,
-    `403` for a `POST` from a foreign `Origin`;
-  - `hostColo` lies in the hinted region (else rename the object's constant and deploy again);
-  - the test show completes, with each wake's time (start to ready), `availableProcessors`, the GC,
-    peak memory and CPU from the metrics, the instance type, the public URL, the address the engine
-    saw for Durable Object traffic and the first-wake checks (PID 1, the PostgreSQL user,
-    `/dev/shm`, the PostgreSQL settings);
-  - nothing runs 7 minutes after the show's end with polling left open, and a wake with no show
-    stops within 4 minutes;
-  - no tester IP in the dashboard logs; the CPU time per invocation against `limits.cpu_ms` (100);
-    other apps' Durable Object duration (all share 400,000 GB-s);
-  - the next day, the billing page's Containers usage (the owner reads it).
-- Rate-limit namespaces: one namespace's counters are shared by every Worker on the account that
-  names it. None of the account's other apps whose configs are on this machine uses 7301 to 7303
-  (checked 2026-12-10); a Worker deployed from elsewhere cannot be seen from here.
-
-## Step 3 (M10 + M11): the game
+## Step 3: the game, in the browser
 
 The owner approves the invented names and the look from the first-screen screenshots (one copy
 file holds the names).
 
-Do: `game/` (Vite, TypeScript, Preact); self-hosted font subsets; the copy file from Appendix A;
-the hall drawing (SVG); the first screen, waking, waiting room, doors open and the queue with Skip
-(focus moves to the queue heading before Skip hides); the early-wake rule (portfolio referrer, or
-the first tap or key press); polling once a second (seat states at once, movement replayed a second
-behind); `away` when hidden and `leave` on `pagehide`, both `keepalive`; focus moves with
-`preventScroll`; reduced motion; a cross-origin frame harness on port 5174 with the portfolio's
-sandbox attributes. Then the map and seat grid; the suggested seat and its fallback; the hold sheet
-with its timer and More time; paying, the staged and unstaged timeout copy, Try again and each
-`settledBy`'s copy; `refunded` and `will_refund`; the ticket and result stub; the problem screens
-(lost connection, ended while away, replaced, server full and restarting with automatic retry,
-hourly and daily limits, closed for today, time limit, sold out, turn or hold ran out); the
-recorded-show player, hidden until a recording exists; a screen-reader status region and page
-titles; a short "How it works" panel (plain sentences and the proof numbers from the show's own
-result) in place of M12's "For engineers" view.
-
-First, settle M5's protocol gap: a poll sent before `away` but handled after it ends the pause,
-since the engine takes every `GET /state` as the page coming back. Choose an explicit back signal
-or a sequence number on polls that the away carries (an engine change, and the Worker's allowlist
-if it adds a header).
+Do: `game/` (Vite, TypeScript, Preact), built to static files; self-hosted font subsets; the copy
+file from Appendix A, cut to what a static game shows; the hall drawing (SVG). The show runs in the
+browser: a small model with the engine's rules and the numbers of `shared/show-settings.json` (the
+queue with an honest wait estimate, the gate, bots taking seats, the visitor's turn, a hold with
+its timer and More time, a first payment that times out, a retry that finds the charge, so the
+visitor is charged once, and the ticket). The crowd's moves may instead be replayed from a real
+show the engine played (`scripts/play.mjs` sees its whole stream; record one with its date, commit
+and machine), if that stays simple. The screens: first screen, waiting room and queue with Skip
+(focus moves to the queue heading before Skip hides), doors open, the map and seat grid with the
+suggested seat, the hold sheet, paying with Try again, the ticket, the result, sold out, and turn
+or hold ran out; the show pauses while the page is hidden; focus moves with `preventScroll`;
+reduced motion; a screen-reader status region and page titles; a cross-origin frame harness with
+the portfolio's sandbox attributes. A short "How it works" panel says what runs where in plain
+words: the show here runs in your browser; the Java engine behind its rules is tested and built on
+GitHub, where it plays a whole show on every push. It shows that show's numbers (seats sold, none
+sold twice, no payment charged twice) with the date and the run's link, taken from CI by a script,
+never typed in.
 
 Done when:
 
-- screenshots at 390x844, 844x390 and 1440x900 of the first screen, waking and queue, in normal and
-  reduced motion, inside the cross-origin frame, are checked by eye, and the first screen renders
-  with the engine stopped;
-- no console errors or CSP violations; no wake from the page opened on its own until a tap, and one
-  wake 1 s after the first screen inside the harness (dev builds only);
+- screenshots at 390x844, 844x390 and 1440x900 of the first screen, the queue, the seat map and the
+  ticket, in normal and reduced motion, inside the cross-origin frame, are checked by eye;
+- no console errors or CSP violations, and the network log shows the page's own files only;
 - focus moves do not scroll the harness page; Tab reaches the main button and the panel's control,
   with the focus ring visible;
 - the gzipped JS size, the tabular-figures check and the crowd-strip decision at 390 px are
   recorded (Section 15);
-- a browser check plays the whole flow at 390x844 against `wrangler dev` plus the engine, by
-  keyboard only and by pointer, to the ticket and the server's result lines; each problem screen is
-  reached through dev settings or test hooks and screenshotted;
-- the player plays a local fixture under the recording banner (none ships); hiding the page 90 s
-  mid-hold finds the hold still yours with the same time left; a reduced-motion run has no animation;
+- a browser check plays the whole flow at 390x844 by keyboard only and by pointer, to the ticket;
+  each end screen is reached through test hooks and screenshotted; hiding the page 90 s mid-hold
+  finds the hold still yours with the same time left; a reduced-motion run has no animation;
 - after 5 play-tests the feel numbers (360 waiting, 12 a second, 8 times) are tuned in
   `shared/show-settings.json` and recorded with the measured show lengths.
 
-## Step 4 (M14 + M15): live and on the portfolio
+## Step 4: online and on the portfolio
 
-M14, inside the daily budget: the game live with `check-live.mjs` passing; "usually wakes in about
-N seconds" from the measured median, dated; a short capacity check from parallel GitHub jobs (one
-show per address; `replaced` means two jobs shared one) gives the 95th-percentile hold time with N
-shows at once, and sets the show cap and D15; `deploy.yml` with `record: true` records one live
-show into `results/replays/<date>.json`, offered by the closed, full and failed-wake screens; on a
-real phone, a screen locked mid-hold for under 2 minutes keeps the hold; a week later, the billing
-page's Containers, Workers and Durable Objects usage compared with Section 10.
-
-M15, in `../WebsiteShowcase` under its own `CLAUDE.md` (the owner approves the entry text and the
-portfolio deploy, and tries the game on their phone): `integrations/seat-rush/meta.ts` and a static
-`thumb.jpg`, under Integrations only (the showcase's cards load live previews and would wake the
-engine); the portfolio's build and checks pass; in its viewer, at desktop size and 390x844, the game
-plays to the ticket with no frame or CSP errors, and two reloads mid-show never give `server_full`;
-every claim about Seat Rush outside this repository is backed by a result recorded here.
+- Hosting: an assets-only Worker named `seat-rush` (static files only, so no Worker invocations and
+  nothing billed), deployed from this machine with `npx wrangler deploy`, `WRANGLER_SEND_METRICS=false`
+  and the login the portfolio uses (if it has expired, the owner clicks Allow once). `_headers` gives
+  the CSP, with the portfolio in `frame-ancestors`. The shelved live config moves out of
+  `wrangler.jsonc` first.
+- Checks: the live page's headers; the game plays to the ticket on the live address.
+- Portfolio entry, in `../WebsiteShowcase` under its own `CLAUDE.md` (the owner approves the entry
+  text and the portfolio deploy, and tries the game on their phone): `meta.ts` and a static
+  `thumb.jpg`, under Integrations, or in the Website showcase now that a preview wakes nothing (the
+  owner picks); the portfolio's build and checks pass; in its viewer, at desktop size and 390x844,
+  the game plays to the ticket with no frame or CSP errors; every claim about Seat Rush outside this
+  repository is backed by a result recorded here.
 
 ## Carried over from M1 to M7 (still open)
 
-- Step 3 (M6): a lost `201` on a visitor's 10th show in an hour gives `429 visitor_hourly_limit` on
-  the retry; limit screens take the newest answer's time ("free in 1 minute" may grow).
-- Step 3 (M4): `/state` can say `paying` with `heldUntilMs` past while the open payment may still
-  buy the seat (say it is being settled); a captured payment shows `paying` until the conductor's
-  next look, and a hold asked for meanwhile answers `already_holding`: the ticket comes from `/state`.
-- Step 3 (M3): a `202` with `reason: "bank_error"` needs its own words; `settledBy: "retry"` needs a
-  line for `retryFoundCharge` true and one for false; a non-zero `chargesWithoutTicketOrRefund` too.
-- Step 3 (M4): races and taken seats are often 0, and the estimate figures come from few buyers:
-  the panel's numbers must read well at 0.
-- `play.mjs` against a sleeping engine re-sends `POST /shows` every 2 s, and the Worker allows 5
-  starts a minute, so a wake over about 8 s meets `429`; `live-run.mjs` wakes through `/status` first.
+- Step 3 (M4): races and taken seats are often 0 in a show, as in CI's (`races` 0), so the panel's
+  numbers must read well at 0.
 - M8b was dropped: the bank's connector keeps Tomcat's 200 threads, and requests run on Tomcat's
   platform threads, not virtual ones (Section 9). zonky 2.2.3 exists; the tests use 2.2.2.
+- The items that only a live engine needed (limit screens, `/state` timing, `play.mjs` against a
+  sleeping engine) were dropped with it (this file's history, at 0cc1dc8).
 
 ## Working here
 
@@ -195,6 +150,5 @@ number; if something was not run, say so. LF endings; nothing from `.private/` i
 ## Later (not planned)
 
 - "Save ticket"; a "Break it" show with one protection switched off, to show what it prevents.
-- Durable show history in an outside database (Neon Free in Singapore; needs approval and a secret).
-- Faster wakes with CRaC, if Cloudflare Containers ever supports checkpoint and restore.
-- Deploy the image CI tested, by digest (`images.engine.image`), instead of rebuilding it.
+- Run the engine live again, with the shelved Worker, Durable Object and `deploy.yml`: it needs the
+  owner's API token, the two secrets and the spending limits (this file's history, at 0cc1dc8).

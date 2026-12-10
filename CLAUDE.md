@@ -1,8 +1,9 @@
 # CLAUDE.md
 
-Seat Rush is a one-minute concert-ticket rush played on a phone, backed by a live Java booking
-engine (Java 25, Spring Boot, on Cloudflare Containers). It is an independent, open-source showcase
-project. Public-facing docs and pages describe it as that, and nothing else.
+Seat Rush is a one-minute concert-ticket rush played on a phone: a static portfolio demo whose game
+runs in the browser, with a Java booking engine (Java 25, Spring Boot) that is proven in CI, not run
+live. It is an independent, open-source showcase project. Public-facing docs and pages describe it
+as that, and nothing else.
 
 Start here: `.tools/HANDOVER.md` (local, gitignored; its "Now" section says where to pick up), then
 `TASKS.md` (status, the decisions in force, what is next). Keep both up to date as you work.
@@ -25,9 +26,11 @@ Start here: `.tools/HANDOVER.md` (local, gitignored; its "Now" section says wher
 
 ## Decisions by the owner
 
-- Seat Rush costs nothing past the $5 Workers Paid plan: no other spend is approved. It stays
-  inside the plan's included amounts and uses no Workers AI, with blocking spending limits on
-  Workers and Durable Objects and a budget alert (2026-12-09; TASKS.md, "Owner decisions in force").
+- Seat Rush costs nothing past the $5 Workers Paid plan: no other spend is approved (2026-12-09).
+- The demo is static (2026-12-10): the game runs in the visitor's browser and is hosted as plain
+  files; the engine runs only in CI (its tests, and the native image playing a whole show), and the
+  page says so. No container, no Workers AI, and so no spending limits, API token or secrets. The
+  Worker, Durable Object and deploy workflow built to run the engine live are shelved.
 - The game must be friendly to a first-time, non-technical visitor: one obvious action per screen,
   portrait phone first, plain words, technical detail behind a "How it works" panel, reduced motion
   respected, no sign-up, and it must work inside an iframe on the owner's portfolio
