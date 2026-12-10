@@ -520,7 +520,7 @@ whole show played over HTTP by `scripts/play.mjs` are in `TASKS.md` ("Verified i
   is closed; `typicalWakeMs` is the median of the last 20 measured wakes, `null` before the first,
   and `latestWakeMs` the newest of them. `hostColo` is where the object runs: in production the
   object fetches `COLO_TRACE_URL` (`https://www.cloudflare.com/cdn-cgi/trace`, a `vars` entry of
-  `wrangler.jsonc`) and stores the trace's `colo` line once known, asking at most once a minute
+  `wrangler.live.jsonc`) and stores the trace's `colo` line once known, asking at most once a minute
   until then; it stays `null` in development, which sets no URL (changed in Step 2, 2026-12-09:
   `latestWakeMs` and `hostColo` added for M9's records, `awakeHoursPerDay` became
   `awakeMinutesPerDay` with the 45-minute budget).
@@ -1548,7 +1548,7 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
 
 ### The image (`engine/Dockerfile`, linux/amd64)
 
-- Built with the repository root as its context: `build_context: "."` in `wrangler.jsonc` (the
+- Built with the repository root as its context: `build_context: "."` in `wrangler.live.jsonc` (the
   default would be `engine/`, which has no `mvnw`, `.mvn/` or `shared/`). Every workflow builds
   through one script, `scripts/build-image.sh`, with that context and command (wrangler 4.171.0
   runs `docker build --load -t <tag> --platform linux/amd64 --provenance=false -f - <context>`,
@@ -1942,7 +1942,7 @@ within the included amounts costs nothing beyond the $5 plan; past them it is bi
 | Work per show | Bots stop by 3:00; show ceiling 30 min; at most 2 shows at once; one running show per visitor (D15, D21) | Engine |
 | Visitor limits | 10 shows an hour and 30 min of shows a day per visitor (exact, Durable Object, but for the rare cases accepted in Section 9, "Joins whose answer was lost": stricter by one while a Join on its way is counted twice, or while a lost Join that made no show waits for the next report; looser in two rarer cases, until a later report lists the show; and the day's count is stricter, for seconds to about a minute, while that Join counts its show's time twice, while a show the engine has ended counts as running until the next report, and while a stale report re-opens an ended show until the next one (with an engine that lists no ended shows, by up to about a minute for good; in these two cases, until 00:00 UTC if the container exits before the next report); a show's end, from a report, is late by the answer's time, milliseconds as a rule); burst limits below (approximate) | Durable Object, Worker |
 | No outbound internet | `enableInternet: false` | `start()` |
-| Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.jsonc` |
+| Worker CPU | `limits.cpu_ms: 100` per invocation, set in M6 from measured use (Section 13) | `wrangler.live.jsonc` |
 | Quiet logs | Invocation logs off; one line per wake, stop and show end; no per-request lines | Engine, Worker |
 | Load tests | Run on GitHub runners; never against the live site without approval (D34) | Process |
 | Account alerts and blocks | Blocking spending limits of $0.01 a month on Workers and on Durable Objects, and a $1 budget alert for the account, which the owner sets in the dashboard before the first deploy (decided 2026-12-09; no session can see them) | Owner |
@@ -2585,7 +2585,8 @@ scripts/           setup-jdk.ps1, env.ps1, build-image.sh, play.mjs, check-log.m
 .github/workflows/ ci.yml, image.yml, deploy.yml, load-test.yml
 pom.xml            Maven aggregator (engine, loadtest), with mvnw, mvnw.cmd and .mvn/
 .dockerignore      keeps .git, .private, .tools, node_modules and target out of image builds
-wrangler.jsonc     production config; wrangler.dev.jsonc for local work
+wrangler.jsonc     the static game (assets only, Step 4); wrangler.live.jsonc the shelved live
+                   config; wrangler.dev.jsonc for local work
 ```
 
 Since M4 the engine's build copies `shared/show-settings.json` into its jar as the classpath
@@ -2665,7 +2666,8 @@ cannot show a number the engine does not use. The constants of the earlier miles
 
 From the containers research (Cloudflare's get-started template of 19 Nov 2026), with the keys
 checked against wrangler's configuration reference on 3 Dec 2026, then, in M6, against the schema of
-wrangler 4.171.0 (`node_modules/wrangler/config-schema.json`). `wrangler.jsonc`, comments left out:
+wrangler 4.171.0 (`node_modules/wrangler/config-schema.json`). `wrangler.live.jsonc` (shelved since
+D39; `wrangler.jsonc` until Step 4), comments left out:
 
 ```jsonc
 {
@@ -2967,6 +2969,19 @@ checks and numbers):
   left-aligned, so a change of width moves nothing else.
 - `?seed=<n>` fixes the bots' plans; `?test` adds the hooks the browser checks use to reach the end
   screens (`window.seatRush`). Neither is linked from the page.
+
+### As built in Step 4 (2026-12-11, the static game online)
+
+- The game is served by an assets-only Worker, `seat-rush`, at
+  https://seat-rush.doctorwilddoctorwild.workers.dev. `wrangler.jsonc` names `game/dist` and nothing
+  else, so no Worker script runs and nothing is billed. It is deployed from the owner's machine
+  (`npm run build` in `game/`, then `npx wrangler deploy` with `WRANGLER_SEND_METRICS=false`), not
+  by CI. The live engine's config, shelved, is `wrangler.live.jsonc`, under the same name; the
+  shelved `deploy.yml` passes it with `-c`.
+- `game/dist/_headers` (from `worker/headers.template`) gives every response the CSP, with
+  `frame-ancestors 'self' https://portfolio.doctorwilddoctorwild.workers.dev`, and the hashed files
+  a year's cache. `npm run check:live` in `game/` compares the live headers and files with the
+  build, plays to the ticket there, and checks that another site's frame is refused.
 
 ## 16. Sources
 

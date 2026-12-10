@@ -1,6 +1,7 @@
 # Deploy to Cloudflare (ARCHITECTURE.md Section 13 and D28; TASKS.md, M9 as re-planned in Step 2).
 #
 # SHELVED on 2026-12-10: the owner made the demo static, so the engine does not run live (TASKS.md, D39).
+# Its config is wrangler.live.jsonc; wrangler.jsonc is the static game's, deployed from the owner's machine.
 # ci.yml no longer calls this workflow, and without the repository secrets it deploys nothing. It is kept,
 # with the Worker and the Durable Object, for running the engine live again; what follows describes that.
 #
@@ -62,7 +63,7 @@ jobs:
           DEPLOYED: >-
             worker/src worker/placeholder worker/headers.template scripts/make-headers.mjs engine/Dockerfile
             engine/entrypoint.sh engine/pom.xml engine/src/main shared/show-settings.json pom.xml .mvn mvnw
-            .dockerignore wrangler.jsonc package.json package-lock.json .github/workflows/deploy.yml
+            .dockerignore wrangler.live.jsonc package.json package-lock.json .github/workflows/deploy.yml
         run: |
           missing=""
           [ "$HAS_TOKEN" = true ] || missing="CLOUDFLARE_API_TOKEN"
@@ -114,7 +115,7 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: "4.171.0"
-          command: deploy
+          command: deploy -c wrangler.live.jsonc
 
       - name: What wrangler deploy printed
         if: ${{ !cancelled() && (steps.deploy.outcome == 'success' || steps.deploy.outcome == 'failure') }}

@@ -20,7 +20,7 @@
   ],
   "vars": { "ENGINE_URL": "http://localhost:8080", "ENGINE_MGMT_URL": "http://localhost:8081" },
   "observability": { "enabled": true, "logs": { "invocation_logs": false } },
-  // The same cap as production (wrangler.jsonc says where it comes from); worker/test/cpu.test.ts keeps them equal.
+  // The same cap as production (wrangler.live.jsonc says where it comes from); worker/test/cpu.test.ts keeps them equal.
   "limits": { "cpu_ms": 100 },
   "dev": { "port": 8787 }
 }

@@ -10,7 +10,7 @@ import { HOST } from "./settings";
 export const API_PORT = 8080;
 export const MANAGEMENT_PORT = 8081;
 
-/** The image name the container starts from (`images.engine` in wrangler.jsonc). */
+/** The image name the container starts from (`images.engine` in wrangler.live.jsonc). */
 export const IMAGE_NAME = "engine";
 
 export interface EnginePorts {
@@ -185,7 +185,7 @@ export class HttpPorts implements EnginePorts {
 
 /**
  * The transport for this Durable Object: its container when it has one (production always does, since
- * wrangler.jsonc gives the class a container), else HTTP when ENGINE_URL and ENGINE_MGMT_URL are set
+ * wrangler.live.jsonc gives the class a container), else HTTP when ENGINE_URL and ENGINE_MGMT_URL are set
  * (wrangler.dev.jsonc). A config with a container never uses ENGINE_URL, even if it is set.
  */
 export function enginePorts(container: Container | undefined,

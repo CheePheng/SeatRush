@@ -1,6 +1,6 @@
 # TASKS
 
-Last updated: 2026-12-10, with Step 3's play-tests. Trimmed the same day at the owner's request. The old Status
+Last updated: 2026-12-11, with Step 4's deploy. Trimmed the same day at the owner's request. The old Status
 entries, the Verified, Review and Found logs of M1 to M7 and the done milestones are in git history
 (`git show 7c2916b:TASKS.md`); `ARCHITECTURE.md`, the code and the tests cite those sections by name.
 
@@ -51,8 +51,9 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   `docker run` (native start 0.324 s); its show (seed 29622) sold 432 of 432 with every money and
   seat check 0, peak 177 MiB with 5.61 s of CPU, `docker stop` 269 ms.
 - Step 3 done (2026-12-10, below): the game in `game/`, its model's tests, its browser checks
-  (12 of 12), five play-tests and `scripts/ci-show.mjs`. The feel numbers stay as planned. Next:
-  Step 4.
+  (12 of 12), five play-tests and `scripts/ci-show.mjs`. The feel numbers stay as planned.
+- Step 4 (2026-12-11, below): the game is online at https://seat-rush.doctorwilddoctorwild.workers.dev
+  (19 of 19 live checks). Next: the portfolio entry.
 
 ## Owner decisions in force
 
@@ -206,12 +207,21 @@ Done when:
 
 ## Step 4: online and on the portfolio
 
-- Hosting: an assets-only Worker named `seat-rush` (static files only, so no Worker invocations and
-  nothing billed), deployed from this machine with `npx wrangler deploy`, `WRANGLER_SEND_METRICS=false`
-  and the login the portfolio uses (if it has expired, the owner clicks Allow once). `_headers` gives
-  the CSP, with the portfolio in `frame-ancestors`. The shelved live config moves out of
-  `wrangler.jsonc` first.
-- Checks: the live page's headers; the game plays to the ticket on the live address.
+- Hosting, done 2026-12-11: the assets-only Worker `seat-rush` (`wrangler.jsonc` names `game/dist`
+  and nothing else, so no Worker invocations and nothing billed), deployed from this machine with
+  `npx wrangler deploy` (wrangler 4.171.0, `WRANGLER_SEND_METRICS=false`, the portfolio's login):
+  version 3260a8ef-b5d6-4fb3-ac11-b1c2e4cad4e4, at https://seat-rush.doctorwilddoctorwild.workers.dev.
+  The shelved live config moved to `wrangler.live.jsonc` (the shelved `deploy.yml` passes it with
+  `-c`, and `worker/test/cpu.test.ts` reads it); 180 Vitest, the typecheck and 49 `node --test`
+  pass.
+- Checks, 2026-12-11 (`npm run check:live` in `game/`, Edge 158): 19 of 19. The page and a hashed
+  file carry exactly the headers of `dist/_headers` (the CSP with the portfolio in
+  `frame-ancestors`, a year's cache on `/assets/*`); the live page is this build (the same hashed
+  files); an unknown path is a 404 and `/index.html` redirects to `/`; a visitor's first screen
+  loads with no hooks, errors or requests to other sites; at 390x844 and 1440x900 the game plays to
+  the ticket by pointer (ticket 3W4-C11, 432 of 432 sold, every check 0) with no errors or CSP
+  violations; framed by another site (the local harness, with the portfolio's sandbox and allow
+  attributes), the browser refuses it under `frame-ancestors`.
 - Portfolio entry, in `../WebsiteShowcase` under its own `CLAUDE.md` (the owner approves the entry
   text and the portfolio deploy, and tries the game on their phone): `meta.ts` and a static
   `thumb.jpg`, under Integrations, or in the Website showcase now that a preview wakes nothing (the

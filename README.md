@@ -4,12 +4,13 @@
 
 A ticket rush built to be played as a small game: one visitor and a queue of bots go after the
 same seats at once, and the booking engine must never sell a seat twice, however the requests
-race. Work in progress: the engine and the game are built; putting the game online comes next.
+race. Play it at https://seat-rush.doctorwilddoctorwild.workers.dev, on a phone or a computer.
 
 ## What runs where
 
-- **The game** (`game/`) runs in the visitor's browser and is hosted as plain files. It is a
-  portfolio demo: no live server takes part in it. The show it plays (the queue, 3,000 bots,
+- **The game** (`game/`) runs in the visitor's browser and is hosted as plain files, by an
+  assets-only Cloudflare Worker (`wrangler.jsonc`) that runs no code. It is a portfolio demo: no
+  live server takes part in it. The show it plays (the queue, 3,000 bots,
   432 seats and Pretend Bank) is a small TypeScript model of the engine's rules, with the
   engine's own settings (`shared/show-settings.json`). Its "How it works" panel says so, and
   shows the numbers of the latest show the real engine played in CI, with the run's link.
@@ -24,7 +25,7 @@ race. Work in progress: the engine and the game are built; putting the game onli
 - **Bots** are virtual threads that call the same booking code as a buyer.
 - **A Cloudflare Worker and a Durable Object** (`worker/`) were built and tested to run the engine
   live on Cloudflare Containers. They have been shelved since the demo became static
-  (2026-12-10), and their tests still run in CI.
+  (2026-12-10), with their config in `wrangler.live.jsonc`, and their tests still run in CI.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) says what is built, where it runs and why.
 [TASKS.md](TASKS.md) records what is done and what comes next; its git history keeps the full
@@ -56,12 +57,15 @@ The game is its own package:
     npm run build     # static files in game/dist
     npm run check     # browser checks on the build, in the installed Edge or Chrome
     npm run playtest  # five timed players and frame times on a slowed CPU, on the build
+    npm run check:live  # the deployed game: its headers, a game to the ticket, other sites' frames refused
 
 `node scripts/ci-show.mjs` refreshes the CI show the game's panel quotes (`game/src/ci-show.json`)
-from the latest green run on `main`.
+from the latest green run on `main`. To deploy the game: `npm run build` in `game/`, then
+`npx wrangler deploy` at the root, with `WRANGLER_SEND_METRICS=false`.
 
 CI ([`ci.yml`](.github/workflows/ci.yml)) runs all of these on every push to `main` and every pull
-request, apart from the game's browser checks and play-tests, and the engine's tests on Docker.
+request, apart from the game's browser checks, play-tests and live checks, and the engine's tests
+on Docker.
 
 ## Licence
 

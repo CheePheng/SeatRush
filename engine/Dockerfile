@@ -1,5 +1,5 @@
 # The engine's container image, linux/amd64 (ARCHITECTURE.md Section 9; D5, D6, D37). Built with the
-# repository root as its context, by `wrangler deploy` (wrangler.jsonc: build_context ".") and by
+# repository root as its context, by `wrangler deploy` (wrangler.live.jsonc: build_context ".") and by
 # scripts/build-image.sh, which runs the same command; the root .dockerignore lets in only what this
 # file copies.
 #

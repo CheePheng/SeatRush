@@ -8,7 +8,8 @@
     "preview": "vite preview --port 4173 --strictPort",
     "test": "vitest run",
     "check": "node checks/run.mjs",
-    "playtest": "node checks/playtest.mjs"
+    "playtest": "node checks/playtest.mjs",
+    "check:live": "node checks/live.mjs"
   },
   "dependencies": {
     "@fontsource/atkinson-hyperlegible-next": "5.3.1",

@@ -106,12 +106,12 @@ describe("CPU per invocation (limits.cpu_ms)", () => {
       + `(waking, code not yet compiled): ${coldWallMs.toFixed(1)} ms wall\n${lines.join("\n")}`);
 
     const dearest = Math.max(...Object.values(results).map((result) => Math.max(result.cpuMs, result.wallMs)));
-    for (const file of ["wrangler.jsonc", "wrangler.dev.jsonc"]) {
+    for (const file of ["wrangler.live.jsonc", "wrangler.dev.jsonc"]) {
       const limit = configuredCpuMs(file);
       expect(limit, `${file} limits.cpu_ms`).not.toBeNull();
       expect(limit, `${file} limits.cpu_ms`).toBeGreaterThanOrEqual(LIMIT_MARGIN * dearest);
     }
-    expect(configuredCpuMs("wrangler.dev.jsonc")).toBe(configuredCpuMs("wrangler.jsonc"));
+    expect(configuredCpuMs("wrangler.dev.jsonc")).toBe(configuredCpuMs("wrangler.live.jsonc"));
     // Its own time limit (added in M6's review): with another program busy on the development machine, its 11,000
     // runs, warm-ups included, took longer than Vitest's default of 5 s, and the test failed with nothing wrong in
     // what it measures (TASKS.md, "Found in M6").
