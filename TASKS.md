@@ -10,19 +10,22 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   in the same container), the Worker and its Durable Object, run locally, and CI. M1 to M6 had
   independent reviews; each problem they found was reproduced, then fixed. Public repository:
   https://github.com/CheePheng/SeatRush (MIT).
-- Step 2 (M8a + M9) is under way. Pushed with CI green on 2717a7e (2026-12-09,
-  https://github.com/CheePheng/SeatRush/actions/runs/48319265308): the native engine image (built in
-  245 s on 4 CPUs, ready 735 ms after `docker run`, and its smoke-test show sold 432 of 432 seats
-  with nothing sold or charged twice); the Worker's 45-minute daily budget and new `/status` facts;
-  the deploy job, the placeholder page, `check-live.mjs`, `cleanup-images.mjs` and `live-run.mjs`.
-  Tests in that run: 264 engine and 1 integration on Testcontainers `postgres:18`, 180 Vitest, 46
-  `node --test`.
-- 2026-12-10: `ARCHITECTURE.md` brought in line with Step 2 (D4, D5, D15, D22, D24, D28; Sections
-  4, 5, 8, 9 with the image as built, 10, 11, 12, 13 and 14; Appendix A). The engine report now reads
-  each runtime fact on its own (in the native image one missing bean had blanked the collectors
-  too; `RuntimeFactsTests`, which fail on the old way), and the image check reads the report again
-  after its show. Section 9 listed two engine settings that were never set
-  (`spring.threads.virtual.enabled`, `spring.main.keep-alive`); it now says so.
+- Step 2 (M8a + M9) is built, short of the first deploy: the native engine image and its CI job;
+  the Worker's 45-minute daily budget and new `/status` facts; the deploy job, the placeholder page,
+  `check-live.mjs`, `cleanup-images.mjs` and `live-run.mjs` (2026-12-09). On 2026-12-10 the engine
+  report began reading each runtime fact on its own (in the native image one missing bean had
+  blanked the collectors too; `RuntimeFactsTests` fail on the old way), the image check began
+  reading the report after its show, and `ARCHITECTURE.md` was brought in line (D4, D5, D15, D22,
+  D24, D28; Sections 4, 5, 8, 9 with the image as built, 10, 11, 12, 13 and 14; Appendix A).
+  Section 9 had listed two engine settings that were never set (`spring.threads.virtual.enabled`,
+  `spring.main.keep-alive`); it now says so.
+- CI green on f874e7d (2026-12-10, https://github.com/CheePheng/SeatRush/actions/runs/48497166156):
+  266 engine tests and 1 integration test on Testcontainers `postgres:18`, 180 Vitest, 46 `node
+  --test`; the image built in 276 s on 4 CPUs, answered ready 992 ms after `docker run` (engine
+  started in 0.201 s), and its smoke-test show sold 432 of 432 seats with no seat sold twice and no
+  payment charged twice; the container's peak memory over start-up and the show was 176 MiB, with
+  5.09 s of CPU (`--memory=1g`, no CPU limit). Locally the same tree's `clean verify` passed
+  (15:31 to 15:36, 266 and 1).
 - Nothing is deployed: the deploy job passes with "Deploy skipped" until the secrets exist.
 - Next: the first deploy once the owner adds the secrets; then Steps 3 and 4.
 

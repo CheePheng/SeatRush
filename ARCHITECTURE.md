@@ -1566,8 +1566,8 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
   `./mvnw -B -ntp -pl engine -Pnative -Dmaven.test.skip=true native:compile` with the root
   `pom.xml`, `.mvn/` (the wrapper, and `maven.config` with the Maven Central settings),
   `shared/show-settings.json` and the engine's `pom.xml` and `src/main/`. The whole image build
-  (`scripts/build-image.sh`) took 245 to 295 s on the 4-CPU runner in Step 2's four CI runs of
-  2026-12-09, most of it this stage. The binary is built inside the Dockerfile so that the C
+  (`scripts/build-image.sh`) took 245 to 295 s on the 4-CPU runner in Step 2's six CI runs of
+  2026-12-09 and 2026-12-10, most of it this stage. The binary is built inside the Dockerfile so that the C
   library it links against is chosen in the same file as the runtime image. Found in M1: a goal
   given by prefix from the root also runs on the aggregator, hence `-pl engine`.
 - Found by the native smoke test in Step 2, each fixed in the code: Tomcat's connector set its
@@ -1581,8 +1581,9 @@ As built in M4 (`dev.seatrush.engine.bots`: `BotPlan`, `Bot`; every number from
 - Stage `jvm`: not built. It was the fallback if native failed (D5), with M8b's measurement, which
   was dropped.
 - Final stage (deployed), as built in Step 2: the official PostgreSQL 18 image (which includes
-  `gosu`), `tini` from Debian, the binary and `entrypoint.sh`; 581 MiB as built from 4be1ce2's
-  engine (CI run 48319265308; 663 MiB in the two runs before). The data directory is
+  `gosu`), `tini` from Debian, the binary and `entrypoint.sh`; 663 MiB in four of Step 2's CI runs
+  (`docker image inspect`), and 581 MiB once (2717a7e), from the same Dockerfile and code as the
+  next run's 663 MiB (d2125f8 changed only docs); the cause was not looked into. The data directory is
   `/var/lib/seatrush/postgres` (`PGDATA`; the base image declares `/var/lib/postgresql` a volume),
   made by `initdb` at build time, with the role `engine` (no superuser) owning the database
   `seatrush`; trust authentication, since only processes in the container reach 127.0.0.1.
@@ -2776,9 +2777,9 @@ deploy`. Test it once before relying on it.
 
 | Unknown | Settled in | How |
 |---|---|---|
-| Wake time on `basic` for the native image | M9 | The Durable Object's measured wakes on Cloudflare (`latestWakeMs`, `typicalWakeMs`). M8b's measurement in CI under a 1/4-CPU quota was dropped on 2026-12-09, and the JVM image was not built (D5). On a GitHub runner with no CPU limit, the native image answered ready 735 to 1,288 ms after `docker run` in Step 2's three runs that started it (2026-12-09) |
-| Whether native engine + PostgreSQL + 2 shows fit in 1 GiB | M9 | Cloudflare's metrics and the engine report's cgroup figures (Section 9). In CI under `--memory=1g` (no CPU limit), the container's peak was 120 MiB at the first ready answer (2717a7e, 2026-12-09); `scripts/check-image.sh` reads the report again after its one show (since 2026-12-10). M4 measured one in-process show on the JVM here, not in a container: 85 MiB of heap in use at its peak, sampled every 20 ms, under G1 with a 7.9 GiB maximum heap (`TASKS.md`, "Verified in M4"); that includes uncollected garbage and leaves out the rest of the process and PostgreSQL |
-| `availableProcessors()`, the GC chosen and carrier threads on a 1/4 vCPU | M9 | The engine logs them once at start, and its report carries them (`stats.runtime`, `RuntimeFacts`). Since M4 the start-up line exists (`EngineApplication.logRuntime`: processors, the virtual-thread scheduler's parallelism, the maximum heap, the collectors), and falls back to the property if the scheduler's management bean is missing. In the native image on a 4-CPU runner (2026-12-09): 4 processors, parallelism "2 (as set; the scheduler's bean is not available)", a 384 MiB maximum heap, and the collectors "unknown", because the missing bean blanked both facts; since 2026-12-10 each fact is read on its own |
+| Wake time on `basic` for the native image | M9 | The Durable Object's measured wakes on Cloudflare (`latestWakeMs`, `typicalWakeMs`). M8b's measurement in CI under a 1/4-CPU quota was dropped on 2026-12-09, and the JVM image was not built (D5). On a GitHub runner with no CPU limit, the native image answered ready 735 to 1,288 ms after `docker run` in Step 2's five runs that started it (2026-12-09 and 2026-12-10) |
+| Whether native engine + PostgreSQL + 2 shows fit in 1 GiB | M9 | Cloudflare's metrics and the engine report's cgroup figures (Section 9). In CI under `--memory=1g` (no CPU limit), the container's peak (the cgroup's `memory.peak`, PostgreSQL included) was 176 MiB over start-up and one whole show, with 5.09 s of CPU (f874e7d, CI run 48497166156, 2026-12-10); two shows at once were not run. M4 measured one in-process show on the JVM here, not in a container: 85 MiB of heap in use at its peak, sampled every 20 ms, under G1 with a 7.9 GiB maximum heap (`TASKS.md`, "Verified in M4"); that includes uncollected garbage and leaves out the rest of the process and PostgreSQL |
+| `availableProcessors()`, the GC chosen and carrier threads on a 1/4 vCPU | M9 | The engine logs them once at start, and its report carries them (`stats.runtime`, `RuntimeFacts`). Since M4 the start-up line exists (`EngineApplication.logRuntime`: processors, the virtual-thread scheduler's parallelism, the maximum heap, the collectors), and falls back to the property if the scheduler's management bean is missing. In the native image on a 4-CPU runner (2026-12-09): 4 processors, parallelism "2 (as set; the scheduler's bean is not available)", a 384 MiB maximum heap, and the collectors "unknown", because the missing bean blanked both facts. Since 2026-12-10 each fact is read on its own, and the native image reports its collectors as "young generation scavenger, complete scavenger", the Serial GC's (CI run 48497166156) |
 | Whether `start()` accepts a custom size with a fractional `vcpu` (the API page says `memoryMib` and `diskMb` must be positive integers and says nothing about `vcpu`) | Not planned | `basic` is the only size since 2026-12-09 (D4); another size is the owner's decision |
 | The exact token permissions for a container deploy | M9 | First deploy; add the permission an error names |
 | Whether `wrangler dev` can reach `localhost:8080` and `8081`, or run containers without Docker | M6 | Settled 4 Dec 2026: `wrangler dev --help` (4.171.0) shows no switch for containers, and a container needs Docker. The dev config's Durable Object reached the dev engine's management port (8081) and its API (on 18080 here, since another program holds 8080), and `scripts/play.mjs` played whole shows through it (`TASKS.md`, "Verified in M6") |
