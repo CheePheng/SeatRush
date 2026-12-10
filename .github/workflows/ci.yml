@@ -126,6 +126,9 @@ jobs:
 
       - name: Build the image (scripts/build-image.sh)
         run: |
+          # GitHub's default shell (bash -e) has no pipefail: without it the if tests tee's exit code, and
+          # a failed build passed here, unreported, until docker run found no image (72236eb's run).
+          set -o pipefail
           started=$(date +%s)
           if bash scripts/build-image.sh seat-rush-engine:ci 2>&1 | tee "$RUNNER_TEMP/build.log"; then
             echo "::notice title=Image build::scripts/build-image.sh built seat-rush-engine:ci in $(( $(date +%s) - started )) s on $(nproc) CPUs; Docker $(docker version --format '{{.Server.Version}}'); image $(docker image inspect -f '{{.Id}}' seat-rush-engine:ci)"

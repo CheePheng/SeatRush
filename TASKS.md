@@ -31,6 +31,12 @@ entries, the Verified, Review and Found logs of M1 to M7 and the done milestones
   whole show in it on every push. The deploy job is gone from `ci.yml`; the Worker, the Durable
   Object, `deploy.yml`, `check-live.mjs`, `cleanup-images.mjs`, `live-run.mjs` and the placeholder
   page are shelved, not deleted, and their tests still run. Nothing is deployed.
+- 72236eb's CI run (https://github.com/CheePheng/SeatRush/actions/runs/48503702938) failed in the
+  image job: the build stopped after 23 s, before the native compile (6 min 45 s on 0cc1dc8). Its
+  cause went unreported: without `pipefail` (GitHub's default shell is `bash -e`) the build step's
+  `if` tested `tee`'s exit code, so the failed build passed and only `docker run` failed, finding no
+  image. The step now sets `pipefail`; under `bash -e` here, a failing stand-in build now reaches the
+  step's error annotation.
 - Next: Step 3, the browser game.
 
 ## Owner decisions in force
