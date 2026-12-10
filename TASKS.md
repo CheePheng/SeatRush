@@ -233,6 +233,12 @@ Done when:
   owner picks); the portfolio's build and checks pass; in its viewer, at desktop size and 390x844,
   the game plays to the ticket with no frame or CSP errors; every claim about Seat Rush outside this
   repository is backed by a result recorded here.
+- Portfolio entry prepared 2026-12-11, not yet deployed (it waits for the owner): `meta.ts` and a
+  `thumb.jpg` of the live game's bank-timeout screen, under Integrations; the portfolio's build and
+  checks pass. `npm run check:portfolio -- http://localhost:4180` against its local build (`vite
+  preview`, the game's `frame-ancestors` widened in the browser only): 6 of 6. At 1440x900 and
+  390x844 the deep link `#/integrations/seat-rush` opens the viewer on the live game, which plays to
+  the ticket by pointer (3NA-B17 after 12 s, U3W-A12 after 11 s) with no errors or CSP violations.
 
 ## Carried over from M1 to M7 (still open)
 

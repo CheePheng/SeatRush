@@ -9,7 +9,8 @@
     "test": "vitest run",
     "check": "node checks/run.mjs",
     "playtest": "node checks/playtest.mjs",
-    "check:live": "node checks/live.mjs"
+    "check:live": "node checks/live.mjs",
+    "check:portfolio": "node checks/portfolio.mjs"
   },
   "dependencies": {
     "@fontsource/atkinson-hyperlegible-next": "5.3.1",

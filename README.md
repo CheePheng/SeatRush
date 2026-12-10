@@ -58,6 +58,7 @@ The game is its own package:
     npm run check     # browser checks on the build, in the installed Edge or Chrome
     npm run playtest  # five timed players and frame times on a slowed CPU, on the build
     npm run check:live  # the deployed game: its headers, a game to the ticket, other sites' frames refused
+    npm run check:portfolio  # the deployed game played to the ticket in the portfolio's viewer
 
 `node scripts/ci-show.mjs` refreshes the CI show the game's panel quotes (`game/src/ci-show.json`)
 from the latest green run on `main`. To deploy the game: `npm run build` in `game/`, then
